@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ModelManager, parseConfigOptionsModels } from "./model.js";
+import { ModelManager, parseConfigOptionsModels, decomposeCompositeModel } from "./model.js";
 
 function modelSetup() {
   const manager = new ModelManager();
@@ -95,6 +95,142 @@ describe("session model switching", () => {
     const noOptionsAgent = { ...agent, getConfigOptions: () => null };
     await assert.rejects(manager.setForSession("swe-2-high", "s1", noOptionsAgent, "claude"), /unknown model/);
     assert.equal(prefs.s1, "gemini-4-argon-high");
+  });
+});
+
+describe("composite model alias decomposition", () => {
+  function compositeSetup() {
+    const manager = new ModelManager();
+    const prefs: Record<string, string> = {};
+    const configPrefs: Record<string, Record<string, string>> = {};
+    const catalog = parseConfigOptionsModels([{
+      id: "model",
+      options: [
+        { value: "swe-2-1-medium", name: "SWE-2.1" },
+        { value: "swe-2-high", name: "SWE-2" },
+        { value: "glm-5-2", name: "GLM" },
+      ],
+    }], "devin");
+    Object.assign(manager, {
+      list: async () => catalog,
+      loadSessionPreferences: () => prefs,
+      writeSessionPreference: (id: string, uid: string) => { prefs[id] = uid; },
+      loadSessionConfigPreferences: () => JSON.parse(JSON.stringify(configPrefs)) as Record<string, Record<string, string>>,
+      writeSessionConfigPreferences: (p: Record<string, Record<string, string>>) => {
+        for (const k of Object.keys(configPrefs)) delete configPrefs[k];
+        Object.assign(configPrefs, p);
+      },
+    });
+    return { manager, prefs, configPrefs, catalog };
+  }
+
+  function compositeAgent(withThought = true, tlValues = ["low", "medium", "high", "xhigh", "max"]) {
+    const current: Record<string, string> = { model: "swe-2-1-medium", thought_level: "medium" };
+    const calls: { configId: string; value: string }[] = [];
+    const agent = {
+      calls,
+      getConfigOptions: (_id: string) => {
+        const opts: unknown[] = [{
+          id: "model", currentValue: current.model,
+          options: [
+            { value: "swe-2-1-medium", name: "SWE-2.1" },
+            { value: "swe-2-high", name: "SWE-2" },
+            { value: "glm-5-2", name: "GLM" },
+          ],
+        }];
+        if (withThought) {
+          opts.push({
+            id: "thought_level", currentValue: current.thought_level,
+            options: tlValues.map((v) => ({ value: v, name: v })),
+          });
+        }
+        return opts;
+      },
+      setConfigOption: async (_id: string, configId: string, value: string) => {
+        calls.push({ configId, value });
+        current[configId] = value;
+      },
+    };
+    return agent;
+  }
+
+  it("decomposes replace-pattern alias and double-applies with two-layer persistence", async () => {
+    const { manager, prefs, configPrefs } = compositeSetup();
+    const agent = compositeAgent();
+    const result = await manager.setForSession("swe-2-1-high", "s1", agent as never);
+    assert.equal(result.uid, "swe-2-1-medium");
+    assert.deepEqual(agent.calls, [
+      { configId: "model", value: "swe-2-1-medium" },
+      { configId: "thought_level", value: "high" },
+    ]);
+    assert.equal(prefs.s1, "swe-2-1-medium");
+    assert.equal(configPrefs.s1?.thought_level, "high");
+  });
+
+  it("decomposes append-pattern alias for tierless base uids", async () => {
+    const { manager, prefs } = compositeSetup();
+    const agent = compositeAgent();
+    const result = await manager.setForSession("glm-5-2-high", "s1", agent as never);
+    assert.equal(result.uid, "glm-5-2");
+    assert.deepEqual(agent.calls[0], { configId: "model", value: "glm-5-2" });
+    assert.equal(prefs.s1, "glm-5-2");
+  });
+
+  it("never decomposes a valid picker uid that ends in a tier suffix", async () => {
+    const { manager, configPrefs } = compositeSetup();
+    const agent = compositeAgent();
+    await manager.setForSession("swe-2-high", "s1", agent as never);
+    assert.deepEqual(agent.calls, [{ configId: "model", value: "swe-2-high" }]);
+    assert.equal(configPrefs.s1, undefined);
+  });
+
+  it("rejects invalid suffix without touching ACP", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent();
+    await assert.rejects(manager.setForSession("swe-2-1-ultra", "s1", agent as never), /unknown model/);
+    assert.equal(agent.calls.length, 0);
+  });
+
+  it("rejects invalid prefix without touching ACP", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent();
+    await assert.rejects(manager.setForSession("nonexistent-high", "s1", agent as never), /unknown model/);
+    assert.equal(agent.calls.length, 0);
+  });
+
+  it("rejects decomposition when the session has no thought_level option", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent(false);
+    await assert.rejects(manager.setForSession("swe-2-1-high", "s1", agent as never), /unknown model/);
+    assert.equal(agent.calls.length, 0);
+  });
+
+  it("rejects levels outside the session's thought_level value domain", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent(true, ["low", "medium", "high"]);
+    await assert.rejects(manager.setForSession("swe-2-1-xhigh", "s1", agent as never), /unknown model/);
+    assert.equal(agent.calls.length, 0);
+  });
+
+  it("reports failure when the thought_level acknowledgement does not match", async () => {
+    const { manager, configPrefs } = compositeSetup();
+    const agent = compositeAgent();
+    const realSet = agent.setConfigOption;
+    agent.setConfigOption = async (id: string, configId: string, value: string) => {
+      if (configId !== "thought_level") await realSet(id, configId, value);
+    };
+    await assert.rejects(manager.setForSession("swe-2-1-high", "s1", agent as never), /thought_level switch not applied/);
+    assert.equal(configPrefs.s1, undefined);
+  });
+
+  it("catalog-level decomposition accepts composites and rejects garbage (batch path building block)", async () => {
+    const { catalog } = compositeSetup();
+    const hit = decomposeCompositeModel("swe-2-1-high", catalog, null);
+    assert.equal(hit?.base.uid, "swe-2-1-medium");
+    assert.equal(hit?.level, "high");
+    assert.equal(decomposeCompositeModel("swe-2-1-ultra", catalog, null), null);
+    assert.equal(decomposeCompositeModel("nonexistent-high", catalog, null), null);
+    assert.equal(decomposeCompositeModel("gemini", catalog, null), null);
   });
 });
 

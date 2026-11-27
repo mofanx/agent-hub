@@ -27,7 +27,7 @@ import { startTunnel } from "./tunnel.js";
 import { webSocketStream, multiplexWebSocketStream, isControlFrame, isAnnounceFrame, type ControlFrame } from "./stream.js";
 import { startPerfMonitor } from "./monitor.js";
 import { AGENT_DEFS, spawnAgentProcess, capsForType } from "./agent-defs.js";
-import { ModelManager, modelConfigOption, type ModelInfo, type BackendConfig, type ModelBackend } from "./model.js";
+import { ModelManager, modelConfigOption, decomposeCompositeModel, type ModelInfo, type BackendConfig, type ModelBackend } from "./model.js";
 import {
   getDevinQuota,
   validateQuotaReport,
@@ -3716,7 +3716,15 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
 
       // 未指定 sessionId：保持原有批量行为（后端级全局切换）
       await modelManager.list();
-      const model = modelManager.find(name);
+      let model = modelManager.find(name);
+      let compositeLevel: string | null = null;
+      if (!model) {
+        const composite = decomposeCompositeModel(name, await modelManager.list(), null);
+        if (composite) {
+          model = composite.base;
+          compositeLevel = composite.level;
+        }
+      }
       if (!model) throw new Error(`unknown model: ${name}`);
       const syncErrors: { sessionId: string; error: string }[] = [];
       const syncTasks: Promise<void>[] = [];
@@ -3726,7 +3734,7 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
         const agent = agents.get(connectionId);
         if (!agent) continue;
         syncTasks.push(
-          modelManager.setForSession(model.uid, sessionId, agent, model.backend).then(() => {}).catch((err) => {
+          modelManager.setForSession(compositeLevel ? name : model.uid, sessionId, agent, model.backend).then(() => {}).catch((err) => {
             const msg = String(err);
             logWarn("model.set", `sync to ${sessionId} failed: ${msg}`);
             syncErrors.push({ sessionId, error: msg });
@@ -3734,7 +3742,10 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
         );
       }
       await Promise.all(syncTasks);
-      if (!syncErrors.length) await modelManager.set(model.uid);
+      if (!syncErrors.length) {
+        await modelManager.set(model.uid);
+        if (compositeLevel) modelManager.setBackendConfig(model.backend, "thought_level", compositeLevel);
+      }
       return { set: syncErrors.length === 0, model, syncErrors };
     }
     case "model.usage": {

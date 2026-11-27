@@ -44,6 +44,55 @@ export function modelConfigOption(options: unknown[] | null | undefined): Record
     !!o && typeof o === "object" && ("id" in o && o.id === "model" || "category" in o && o.category === "model"));
 }
 
+export const THOUGHT_LEVEL_VALUES = ["low", "medium", "high", "xhigh", "max"] as const;
+
+export function thoughtLevelOption(options: unknown[] | null | undefined): Record<string, unknown> | undefined {
+  return options?.find((o): o is Record<string, unknown> =>
+    !!o && typeof o === "object" && "id" in o && o.id === "thought_level");
+}
+
+function configOptionValues(opt: Record<string, unknown> | undefined): string[] {
+  const list = (opt?.options ?? opt?.values) as unknown;
+  if (!Array.isArray(list)) return [];
+  return list.map((o) => String((o as Record<string, unknown>)?.value ?? (o as Record<string, unknown>)?.id ?? o ?? "")).filter(Boolean);
+}
+
+function matchModelByName(models: ModelInfo[], q: string): ModelInfo | undefined {
+  return models.find((m) => m.uid.toLowerCase() === q)
+    ?? models.find((m) => m.slug.toLowerCase() === q || m.aliases.some((a) => a.toLowerCase() === q));
+}
+
+/**
+ * 拆解组合别名（如 swe-2-1-high）为基座模型 + thought_level。
+ * 调用方必须先尝试精确匹配——本身是合法 uid 的（swe-2-high、gemini-4-neon-high）不会走到这里。
+ * 拆解两种构型：append（glm-5-2 + high）与 replace（swe-2-1-medium 的 medium 替换为 high）。
+ * 会话有 configOptions 但无 thought_level 选项、或值域不含该 level 时返回 null（组合无法兑现）。
+ */
+export function decomposeCompositeModel(
+  name: string,
+  models: ModelInfo[],
+  options?: unknown[] | null,
+): { base: ModelInfo; level: string } | null {
+  const q = name.trim().toLowerCase();
+  for (const level of THOUGHT_LEVEL_VALUES) {
+    const suffix = `-${level}`;
+    if (!q.endsWith(suffix)) continue;
+    const stem = q.slice(0, -suffix.length);
+    if (!stem) continue;
+    const candidates = [stem, ...THOUGHT_LEVEL_VALUES.map((t) => `${stem}-${t}`)];
+    const base = candidates.map((c) => matchModelByName(models, c)).find(Boolean);
+    if (!base) continue;
+    if (options && options.length) {
+      const tlOpt = thoughtLevelOption(options);
+      if (!tlOpt) return null;
+      const values = configOptionValues(tlOpt).map((v) => v.toLowerCase());
+      if (values.length && !values.includes(level)) return null;
+    }
+    return { base, level };
+  }
+  return null;
+}
+
 export class ModelManager {
   private all: ModelInfo[] | null = null;
   private backends: BackendConfig[] = [];
@@ -172,22 +221,38 @@ export class ModelManager {
     });
   }
 
-  /** 按 session 切换模型，只影响该 session，不影响同后端其他 session */
+  /** 按 session 切换模型，只影响该 session，不影响同后端其他 session；支持组合别名（swe-2-1-high 拆为基座 + thought_level） */
   async setForSession(name: string, sessionId: string, agent: ModelSession, backend: ModelBackend = "devin"): Promise<ModelInfo> {
     const options = agent.getConfigOptions(sessionId);
     const models = await this.listForSession(backend, options);
     const q = name.trim().toLowerCase();
-    const match = models.find(m => m.uid.toLowerCase() === q)
-      ?? models.find(m => m.slug.toLowerCase() === q || m.aliases.some(a => a.toLowerCase() === q));
-    if (!match) throw new Error(`unknown model: ${name}`);
+    const match = matchModelByName(models, q);
     const configId = String(modelConfigOption(options)?.id ?? "model");
-    await agent.setConfigOption(sessionId, configId, match.uid);
-    const actual = modelConfigOption(agent.getConfigOptions(sessionId))?.currentValue;
-    if (typeof actual === "string" && actual !== match.uid) {
-      throw new Error(`model switch not applied: requested ${match.uid}, current ${actual}`);
+    if (match) {
+      await agent.setConfigOption(sessionId, configId, match.uid);
+      const actual = modelConfigOption(agent.getConfigOptions(sessionId))?.currentValue;
+      if (typeof actual === "string" && actual !== match.uid) {
+        throw new Error(`model switch not applied: requested ${match.uid}, current ${actual}`);
+      }
+      this.writeSessionPreference(sessionId, match.uid);
+      return match;
     }
-    this.writeSessionPreference(sessionId, match.uid);
-    return match;
+    const composite = decomposeCompositeModel(name, models, options);
+    if (!composite) throw new Error(`unknown model: ${name}`);
+    await agent.setConfigOption(sessionId, configId, composite.base.uid);
+    const actualBase = modelConfigOption(agent.getConfigOptions(sessionId))?.currentValue;
+    if (typeof actualBase === "string" && actualBase !== composite.base.uid) {
+      throw new Error(`model switch not applied: requested ${composite.base.uid}, current ${actualBase}`);
+    }
+    const tlConfigId = String(thoughtLevelOption(options)?.id ?? "thought_level");
+    await agent.setConfigOption(sessionId, tlConfigId, composite.level);
+    const actualLevel = thoughtLevelOption(agent.getConfigOptions(sessionId))?.currentValue;
+    if (typeof actualLevel === "string" && actualLevel !== composite.level) {
+      throw new Error(`thought_level switch not applied: requested ${composite.level}, current ${actualLevel}`);
+    }
+    this.writeSessionPreference(sessionId, composite.base.uid);
+    this.setSessionConfigForSession(sessionId, tlConfigId, composite.level);
+    return composite.base;
   }
 
   /** 读取某 session 保存的非模型 config 偏好（如 thought_level/mode） */
