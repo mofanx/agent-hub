@@ -4244,6 +4244,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             quote = null
             flow = null
             chatItems.clear()
+            resetFileTree()
             scopeKey()?.let { key -> chatCache[key]?.let { chatItems.addAll(it) } }
         }
         PerfTrace.mark("open.paint", "scope=session:${session.sessionId} n=${chatItems.size}")
@@ -4295,6 +4296,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     helpReplyTo = null
                     flow = flowCache[updatedRoom.roomId]
                     chatItems.clear()
+                    resetFileTree()
                     scopeKey()?.let { key -> chatCache[key]?.let { chatItems.addAll(it) } }
                 }
                 restoreScopeCounts()
@@ -6778,6 +6780,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 fileTreeLoading = false
             }
         }
+    }
+
+    fun resetFileTree() {
+        fileTreeRoots = emptyList()
+        fileTreePath = null
+        fileTreeNodes.clear()
+        fileTreeRootPath = null
+        fileTreeRootName = null
     }
 
     fun enterFileTreeRoot(root: FileTreeRoot) {

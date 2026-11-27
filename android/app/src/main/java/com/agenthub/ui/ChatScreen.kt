@@ -60,6 +60,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.LazyRow
@@ -144,6 +145,7 @@ import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInWindow
@@ -426,6 +428,8 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     val S = LocalStrings.current
     val sessionKey = vm.composerKey()
     var input by remember(sessionKey) { mutableStateOf(vm.draftFor(sessionKey)) }
+    // 建议菜单（@/#//）被点击空白处收起时记录当时的输入文本，输入变化后允许再次弹出
+    var suggestDismissedInput by remember(sessionKey) { mutableStateOf<String?>(null) }
     fun submitInput(queued: Boolean) {
         val before = input
         val key = sessionKey
@@ -1003,7 +1007,9 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                         }
                     }
                 }
-                Box(Modifier.weight(1f).fillMaxWidth()) {
+                Box(Modifier.weight(1f).fillMaxWidth().pointerInput(sessionKey) {
+                    detectTapGestures(onTap = { suggestDismissedInput = input })
+                }) {
                 LazyColumn(
                     reverseLayout = true,
                     state = listState,
@@ -1458,11 +1464,19 @@ pendingClarification?.let { clarFlow ->
                 }
                 Box(Modifier.weight(1f)) {
                     LaunchedEffect(fileRefQuery) {
-                        if (fileRefQuery == null || vm.fileTreeLoading) return@LaunchedEffect
+                        if (fileRefQuery == null) return@LaunchedEffect
+                        // 等待在途的刷新完成——快速输入时若直接放弃会丢失目录导航；
+                        // 效果随查询变化取消重启，不会无限等待
+                        while (vm.fileTreeLoading) delay(80)
                         if (fileRefQuery.endsWith("/")) {
                             val dir = fileRefQuery.removeSuffix("/")
                             if (dir.isNotBlank() && vm.fileTreePath != dir) {
                                 vm.refreshFileTree(dir)
+                            }
+                        } else if (!fileRefQuery.contains("/")) {
+                            // 根级查询：始终回到 roots，避免停留在文件树此前浏览的深层目录
+                            if (vm.fileTreePath != null || vm.fileTreeRoots.isEmpty()) {
+                                vm.refreshFileTree(null)
                             }
                         } else if (vm.fileTreeRoots.isEmpty() && vm.fileTreePath == null) {
                             vm.refreshFileTree(null)
@@ -1513,8 +1527,8 @@ pendingClarification?.let { clarFlow ->
                         }
                         val matches = memberMatches.isNotEmpty()
                         DropdownMenu(
-                            expanded = memberMatches.isNotEmpty() || aliasMatches.isNotEmpty() || artifactMatches.isNotEmpty(),
-                            onDismissRequest = { },
+                            expanded = (memberMatches.isNotEmpty() || aliasMatches.isNotEmpty() || artifactMatches.isNotEmpty()) && suggestDismissedInput != input,
+                            onDismissRequest = { suggestDismissedInput = input },
                             properties = PopupProperties(focusable = false),
                         ) {
                             aliasMatches.forEach { alias ->
@@ -1564,8 +1578,8 @@ pendingClarification?.let { clarFlow ->
                         val localMatches = allMatches.filter { it.name !in skillNames }
                         val skillMatches = allMatches.filter { it.name in skillNames }
                         DropdownMenu(
-                            expanded = allMatches.isNotEmpty(),
-                            onDismissRequest = { },
+                            expanded = allMatches.isNotEmpty() && suggestDismissedInput != input,
+                            onDismissRequest = { suggestDismissedInput = input },
                             properties = PopupProperties(focusable = false),
                         ) {
                             Column(Modifier.heightIn(max = 320.dp).verticalScroll(rememberScrollState())) {
@@ -1659,8 +1673,8 @@ pendingClarification?.let { clarFlow ->
                                 it.path.contains(fileRefQuery, ignoreCase = true)
                         }.take(20)
                         DropdownMenu(
-                            expanded = matches.isNotEmpty(),
-                            onDismissRequest = { },
+                            expanded = matches.isNotEmpty() && suggestDismissedInput != input,
+                            onDismissRequest = { suggestDismissedInput = input },
                             properties = PopupProperties(focusable = false),
                         ) {
                             matches.forEach { item ->

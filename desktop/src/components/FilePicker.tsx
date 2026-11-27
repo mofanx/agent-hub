@@ -23,6 +23,8 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
   const [files, setFiles] = useState<FileNode[]>([]);
   const [selectedIndex, setSelectedIndex] = useState(0);
   const [loading, setLoading] = useState(false);
+  // 进入的根目录（root 的 path 是绝对 cwd，面包屑用其显示名替代首段）
+  const [rootBase, setRootBase] = useState<{ name: string; path: string } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
 
@@ -61,6 +63,7 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
     if (open) {
       setCurrentPath("");
       setSearchQuery("");
+      setRootBase(null);
       loadFiles("");
       setTimeout(() => searchRef.current?.focus(), 50);
     }
@@ -75,9 +78,22 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
     ? files.filter(f => f.name.toLowerCase().includes(searchQuery.toLowerCase()))
     : files;
 
-  // 面包屑路径
-  const breadcrumbs = currentPath.split("/").filter(Boolean);
-  const breadcrumbPaths = breadcrumbs.map((_, i) => breadcrumbs.slice(0, i + 1).join("/"));
+  // 面包屑路径：root 内用根显示名开头，其后逐段累加绝对路径
+  const breadcrumbs: { label: string; path: string }[] = [];
+  if (currentPath) {
+    const inRoot = rootBase && (currentPath === rootBase.path || currentPath.startsWith(rootBase.path + "/"));
+    const baseLabel = inRoot ? rootBase.name : "";
+    const basePath = inRoot ? rootBase.path : "";
+    if (inRoot) breadcrumbs.push({ label: baseLabel, path: basePath });
+    const rest = inRoot
+      ? currentPath.slice(basePath.length).split("/").filter(Boolean)
+      : currentPath.split("/").filter(Boolean);
+    let acc = basePath;
+    for (const seg of rest) {
+      acc += "/" + seg;
+      breadcrumbs.push({ label: seg, path: acc });
+    }
+  }
 
   // 键盘导航
   const onKeyDown = (e: React.KeyboardEvent) => {
@@ -96,17 +112,23 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
     } else if (e.key === "Backspace" && !searchQuery) {
       e.preventDefault();
       if (currentPath) {
-        const parentPath = currentPath.split("/").slice(0, -1).join("/");
-        setCurrentPath(parentPath);
+        const parentPath = currentPath.split("/").slice(0, -1).join("/") || "/";
+        if (rootBase && parentPath !== rootBase.path && !parentPath.startsWith(rootBase.path + "/")) {
+          setRootBase(null);
+          setCurrentPath("");
+        } else {
+          setCurrentPath(parentPath);
+        }
       }
     }
   };
 
   const handleSelect = (file: FileNode) => {
     const isDir = file.kind === "dir";
-    const newPath = currentPath ? `${currentPath}/${file.name}` : file.name;
     if (isDir) {
-      setCurrentPath(newPath);
+      // root 与 node 的 path 均为绝对路径，直接以其导航——用显示名拼接会让 hub 解析失败
+      if (!currentPath) setRootBase({ name: file.name, path: file.path });
+      setCurrentPath(file.path);
       setSearchQuery("");
     } else {
       onSelect(file.path);
@@ -115,6 +137,7 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
   };
 
   const handleBreadcrumbClick = (path: string) => {
+    if (!path) setRootBase(null);
     setCurrentPath(path);
     setSearchQuery("");
   };
@@ -156,10 +179,10 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
           {breadcrumbs.map((crumb, i) => (
             <button
               key={i}
-              className={breadcrumbPaths[i] === currentPath ? "breadcrumb active" : "breadcrumb"}
-              onClick={() => handleBreadcrumbClick(breadcrumbPaths[i])}
+              className={crumb.path === currentPath ? "breadcrumb active" : "breadcrumb"}
+              onClick={() => handleBreadcrumbClick(crumb.path)}
             >
-              {crumb}
+              {crumb.label}
             </button>
           ))}
         </div>

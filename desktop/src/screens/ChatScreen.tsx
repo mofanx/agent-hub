@@ -686,6 +686,17 @@ export function ChatScreen() {
     }
   }, [mention, slash, fileRef]);
 
+  // 点击弹窗外任意位置收起建议菜单（输入变化时由上面的 effect 重新打开）
+  useEffect(() => {
+    if (!suggestOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement).closest(".suggest-popup")) return;
+      setSuggestOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [suggestOpen]);
+
   const insertCommand = (text: string) => {
     setInput(text);
     setCmdOpen(false);
