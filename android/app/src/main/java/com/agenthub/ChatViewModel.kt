@@ -5,7 +5,12 @@ import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
 import android.content.pm.ApplicationInfo
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.util.Base64
 import android.util.Log
@@ -6920,6 +6925,58 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     )
     private val attachMaxBytes = 20 * 1024 * 1024L
     private val attachMaxTotal = 32 * 1024 * 1024L
+    /** 图片原始输入硬顶：压缩前先全量读入内存，防爆顶；正式上限对压缩后字节执行 */
+    private val attachImageInputCeiling = 64 * 1024 * 1024L
+    private val imageCompressMaxEdge = 2048
+    private val imageCompressQuality = 85
+
+    /**
+     * 图片压缩：长边 ≤2048px + WebP q85（透明通道保留；三大家都在用的模型 API 全支持 webp）。
+     * gif（动画帧会丢）/svg（矢量）跳过；EXIF 旋转烘焙进像素；压缩无收益或任一环节失败返回 null——调用方回退原图不阻塞发送。
+     */
+    private fun compressImageIfUseful(bytes: ByteArray, mime: String): Pair<ByteArray, String>? {
+        if (!mime.startsWith("image/") || mime == "image/gif" || mime == "image/svg+xml") return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+            if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+            // EXIF 旋转：手机拍摄常带旋转标记，重编码必须烘焙进像素否则方向丢失（镜像翻转类罕见，不处理）
+            val rotation = runCatching {
+                when (ExifInterface(bytes.inputStream()).getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)) {
+                    ExifInterface.ORIENTATION_ROTATE_90 -> 90
+                    ExifInterface.ORIENTATION_ROTATE_180 -> 180
+                    ExifInterface.ORIENTATION_ROTATE_270 -> 270
+                    else -> 0
+                }
+            }.getOrDefault(0)
+            val rotated = if (rotation == 90 || rotation == 270) bounds.outHeight else bounds.outWidth
+            val rotatedH = if (rotation == 90 || rotation == 270) bounds.outWidth else bounds.outHeight
+            val longEdge = maxOf(rotated, rotatedH)
+            if (longEdge <= imageCompressMaxEdge && bytes.size <= 2 * 1024 * 1024) return null  // 已小，无压缩必要
+            var sample = 1
+            while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= imageCompressMaxEdge) sample *= 2
+            val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, BitmapFactory.Options().apply { inSampleSize = sample })
+                ?: return null
+            var bitmap = if (rotation != 0) {
+                Bitmap.createBitmap(decoded, 0, 0, decoded.width, decoded.height, Matrix().apply { postRotate(rotation.toFloat()) }, true)
+                    .also { if (it != decoded) decoded.recycle() }
+            } else decoded
+            val curLong = maxOf(bitmap.width, bitmap.height)
+            if (curLong > imageCompressMaxEdge) {
+                val scale = imageCompressMaxEdge.toFloat() / curLong
+                val w = (bitmap.width * scale).toInt().coerceAtLeast(1)
+                val h = (bitmap.height * scale).toInt().coerceAtLeast(1)
+                bitmap = Bitmap.createScaledBitmap(bitmap, w, h, true).also { if (it != bitmap) bitmap.recycle() }
+            }
+            val format = if (Build.VERSION.SDK_INT >= 30) Bitmap.CompressFormat.WEBP_LOSSY else Bitmap.CompressFormat.WEBP
+            val out = java.io.ByteArrayOutputStream()
+            bitmap.compress(format, imageCompressQuality, out)
+            bitmap.recycle()
+            val compressed = out.toByteArray()
+            if (compressed.isEmpty() || compressed.size >= bytes.size) return null
+            compressed to "image/webp"
+        }.getOrNull()
+    }
     private val attachMaxCount = 5
 
     // 发送分流：仅可判文本型走 text 内联，二进制/未知走 resource blob（防乱码注入）
@@ -6948,11 +7005,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val size = withContext(Dispatchers.IO) {
                     cr.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
                 }
-                if (size > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
-                val bytes = withContext(Dispatchers.IO) {
+                val isImage = mime.startsWith("image/")
+                // 非图片按原上限预拒；图片放宽到输入硬顶——压缩后再执行正式上限
+                val preLimit = if (isImage) attachImageInputCeiling else attachMaxBytes
+                if (size > preLimit) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
+                val rawBytes = withContext(Dispatchers.IO) {
                     cr.openInputStream(uri)?.use { it.readBytes() } ?: byteArrayOf()
                 }
-                if (bytes.isEmpty()) throw Exception("empty file")
+                if (rawBytes.isEmpty()) throw Exception("empty file")
+                // 图片压缩：收益存在则换用压缩字节+webp 命名；失败/无收益静默回退原图
+                val compressed = compressImageIfUseful(rawBytes, mime)
+                val bytes = compressed?.first ?: rawBytes
+                val finalMime = compressed?.second ?: mime
+                val finalName = if (compressed != null)
+                    name.replace(Regex("\\.[^.]+$"), "") + ".webp"
+                else name
                 if (bytes.size > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
                 val total = pendingAttachments.sumOf { it.byteSize } + bytes.size
                 if (total > attachMaxTotal) { attachError = S.attachTotalTooLarge; return@launch }
@@ -6961,7 +7028,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     "att_${System.nanoTime()}_${name.hashCode()}.b64",
                 )
                 attFile.writeText(Base64.encodeToString(bytes, Base64.NO_WRAP))
-                pendingAttachments.add(Attachment(mime, "", name, attFile.absolutePath))
+                pendingAttachments.add(Attachment(finalMime, "", finalName, attFile.absolutePath))
                 attachError = null
             } catch (e: Exception) {
                 attachError = e.message ?: S.attachFailed

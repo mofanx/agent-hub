@@ -22,7 +22,7 @@ import { Store, lostReplyAction, type SessionMeta, type Connection } from "./sto
 import { SessionLedger } from "./session-ledger.js";
 import { extractTaskResult, parseIsolatedChecks, runIsolatedCheck } from "./conductor.js";
 import { ModeDecider, resolveDecideConfig } from "./decide.js";
-import { sanitizeInline } from "./sanitize.js";
+import { sanitizeInline, truncateTextBlocks } from "./sanitize.js";
 import { startTunnel } from "./tunnel.js";
 import { webSocketStream, multiplexWebSocketStream, isControlFrame, isAnnounceFrame, type ControlFrame } from "./stream.js";
 import { startPerfMonitor } from "./monitor.js";
@@ -3353,11 +3353,11 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       if (!room) throw new Error(`unknown room: ${roomId}`);
 
       const rawContent = req.params?.content;
-      const content: Array<Record<string, unknown>> = Array.isArray(rawContent)
+      const content: Array<Record<string, unknown>> = truncateTextBlocks(Array.isArray(rawContent)
         ? (rawContent as Array<Record<string, unknown>>)
         : text
         ? [{ type: "text", text }]
-        : [];
+        : []);
       const imageBlocks = content.filter((b) => b.type !== "text");
       const historyText = content
         .map((b) => (b.type === "text" ? String(b.text ?? "") : "[图片]"))
@@ -3521,7 +3521,7 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       const rawContent = req.params?.content;
       let promptContent: Array<Record<string, unknown>>;
       if (Array.isArray(rawContent)) {
-        promptContent = rawContent as Array<Record<string, unknown>>;
+        promptContent = truncateTextBlocks(rawContent as Array<Record<string, unknown>>);
       } else if (text) {
         promptContent = [{ type: "text", text }];
       } else {

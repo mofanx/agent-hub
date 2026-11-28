@@ -740,6 +740,46 @@ export function ChatScreen() {
   const ATTACH_MAX_MB = 20;
   const ATTACH_MAX_BYTES = ATTACH_MAX_MB * 1024 * 1024;
   const ATTACH_TOTAL_BYTES = 32 * 1024 * 1024;
+  // 图片压缩（与 Android 对称）：长边 ≤2048 + webp q85；gif/svg 跳过；失败/无收益回退原图不阻塞发送
+  const compressImageIfUseful = (f: File): Promise<{ base64: string; mimeType: string; name: string } | null> => {
+    if (!f.type.startsWith("image/") || f.type === "image/gif" || f.type === "image/svg+xml") return Promise.resolve(null);
+    if (f.size <= 2 * 1024 * 1024) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(f);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+          if (!longEdge) { URL.revokeObjectURL(url); resolve(null); return; }
+          const scale = longEdge > 2048 ? 2048 / longEdge : 1;
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) { resolve(null); return; }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          URL.revokeObjectURL(url);
+          canvas.toBlob((blob) => {
+            if (!blob || blob.size >= f.size) { resolve(null); return; }
+            const reader = new FileReader();
+            reader.onload = () => {
+              const base64 = String(reader.result ?? "").split(",")[1] ?? "";
+              resolve(base64 ? {
+                base64,
+                mimeType: "image/webp",
+                name: f.name.replace(/\.[^.]+$/, "") + ".webp",
+              } : null);
+            };
+            reader.onerror = () => resolve(null);
+            reader.readAsDataURL(blob);
+          }, "image/webp", 0.85);
+        } catch { resolve(null); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+      img.src = url;
+    });
+  };
+
   // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤20MB/个，≤32MB 总，≤5 个
   const ATTACH_EXT_OK = new Set([...ATTACH_TEXT_EXT,
     "pdf","png","jpg","jpeg","gif","webp","svg","bmp","mjs","cjs","cs","scala","ps1","bat","r","m","pl"]);
@@ -755,16 +795,30 @@ export function ChatScreen() {
     let accepted = 0;
     let totalBytes = store.pendingAttachments.reduce((s, a) => s + Math.ceil(a.base64.length * 3 / 4), 0);
     for (const f of files) {
-      if (!ATTACH_OK(f.type, f.name) || f.size > ATTACH_MAX_BYTES || totalBytes + f.size > ATTACH_TOTAL_BYTES ||
+      // 图片放宽到 64MB 输入硬顶（压缩后执行正式上限）；非图片仍按 20MB 预拒
+      const isImage = f.type.startsWith("image/");
+      const preLimit = isImage ? 64 * 1024 * 1024 : ATTACH_MAX_BYTES;
+      if (!ATTACH_OK(f.type, f.name) || f.size > preLimit ||
           store.pendingAttachments.length + accepted >= 5) { rejected.push(f.name); continue; }
       accepted++;
-      totalBytes += f.size;
-      const reader = new FileReader();
-      reader.onload = () => {
-        const base64 = String(reader.result ?? "").split(",")[1] ?? "";
-        if (base64) store.addAttachment({ mimeType: f.type, base64, name: f.name });
-      };
-      reader.readAsDataURL(f);
+      void compressImageIfUseful(f).then((compressed) => {
+        const finalSize = compressed ? Math.ceil(compressed.base64.length * 3 / 4) : f.size;
+        if (finalSize > ATTACH_MAX_BYTES || totalBytes + finalSize > ATTACH_TOTAL_BYTES) {
+          (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", f.name).replace("%d", String(ATTACH_MAX_MB)));
+          return;
+        }
+        totalBytes += finalSize;
+        if (compressed) {
+          store.addAttachment({ mimeType: compressed.mimeType, base64: compressed.base64, name: compressed.name });
+        } else {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const base64 = String(reader.result ?? "").split(",")[1] ?? "";
+            if (base64) store.addAttachment({ mimeType: f.type, base64, name: f.name });
+          };
+          reader.readAsDataURL(f);
+        }
+      });
     }
     if (rejected.length) {
       (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", rejected.join(", ")).replace("%d", String(ATTACH_MAX_MB)));

@@ -6,6 +6,7 @@ import path from "node:path";
 import { Store } from "./store.js";
 import { createHash } from "node:crypto";
 import { helpAnswerIntent } from "./room-modes.js";
+import { truncateTextBlocks } from "./sanitize.js";
 import { clientMessageFlowState, runClientMessage } from "./client-messages.js";
 import { createRequire } from "node:module";
 const requireDesktop = createRequire(new URL("../../desktop/package.json", import.meta.url));
@@ -138,6 +139,8 @@ function compileIndexCase(body: string, sandbox: Record<string, unknown>): Index
     { compilerOptions: { target: tsAst.ScriptTarget.ES2020, module: tsAst.ModuleKind.CommonJS } },
   ).outputText;
   const box: Record<string, unknown> = { module: { exports: null }, console, Date, Promise, Error, String, Array, Number, Object, JSON, Set, Map, RegExp, clientMessageFlowState,
+    // 真实截断实现：prompt.send/room.message 提取体依赖
+    truncateTextBlocks,
     // IFC 门控桩：测试 store 恒 shared 直通，保持原语义
     ifcCheckRoomRead: () => {},
     // 事件唤醒桩：沙箱内无调度器，room.message 唤醒直接空转

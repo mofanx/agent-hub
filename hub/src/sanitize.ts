@@ -13,3 +13,31 @@ export const sanitizeBlock = (t: string): string =>
     .split("\n")
     .map((l, i) => (i === 0 ? l : `  ${l}`))
     .join("\n");
+
+/** text 块字节上限：防附件全文内联放大 prompt/history/广播三吃（附件文本客户端已内联为 text 块，与输入文本同构） */
+export const TEXT_BLOCK_MAX_BYTES = 256 * 1024;
+
+/** UTF-8 边界安全截断：尾部不完整序列形成的 U+FFFD 剥除 */
+export function truncateUtf8(text: string, maxBytes: number): { text: string; truncated: boolean; originalBytes: number } {
+  const buf = Buffer.from(text, "utf8");
+  if (buf.byteLength <= maxBytes) return { text, truncated: false, originalBytes: buf.byteLength };
+  const cut = buf.subarray(0, maxBytes).toString("utf8").replace(/�+$/, "");
+  return { text: cut, truncated: true, originalBytes: buf.byteLength };
+}
+
+/** content 数组内 text 块超限截断——截断处标记双语说明；非 text 块与未超限块原样返回 */
+export function truncateTextBlocks(
+  blocks: Array<Record<string, unknown>>,
+  maxBytes: number = TEXT_BLOCK_MAX_BYTES,
+): Array<Record<string, unknown>> {
+  return blocks.map((b) => {
+    if (b.type !== "text" || typeof b.text !== "string") return b;
+    const r = truncateUtf8(b.text, maxBytes);
+    if (!r.truncated) return b;
+    const kb = Math.round(r.originalBytes / 1024);
+    return {
+      ...b,
+      text: `${r.text}\n\n[…已截断 / truncated：原文 ${kb}KB，完整内容见附件 / full content in the original attachment]`,
+    };
+  });
+}
