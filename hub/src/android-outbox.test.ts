@@ -157,6 +157,8 @@ test("Android Outbox: actual Kotlin persistence and delivery state machine", { t
   const assistantArm = vm.slice(vm.indexOf('"assistant" ->', phiStart), vm.indexOf('"system" ->', phiStart)).trim();
   assert.ok(assistantArm.includes("LOST_REPLY_PLACEHOLDER") && assistantArm.includes("ChatItem.Assistant(itemId, text, author, at = at)"), "assistant arm 真实源码提取");
   const timelineOrder = section("        val merged =", "        if (anchor) {");
+  const attachConsts = vm.match(/private val attachMaxBytes = .+\n\s+private val attachMaxTotal = .+/)?.[0];
+  assert.ok(attachConsts, "attach 常量真实源码提取");
   const cacheProperty = vm.match(/private val chatListCache = .+/)?.[0];
   const cacheKey = vm.match(/chatListCache\.getOrPut\(([^)]+)\)/)?.[1];
   assert.ok(cacheProperty && cacheKey);
@@ -306,7 +308,7 @@ internal class TimelineBridge {
         chatListCache.getOrPut(${cacheKey}) { listOf(ChatListItem(item.at)) }.single().at
 }
 `;
-  fs.writeFileSync(bridge, bridgeFixture.replace("__NATIVE_METHODS__", methods) + timelineBridge);
+  fs.writeFileSync(bridge, bridgeFixture.replace("__NATIVE_METHODS__", attachConsts + "\n" + methods) + timelineBridge);
   fs.writeFileSync(strings, stringsStub);
   fs.writeFileSync(fixture, kotlinFixture);
   execFileSync(java, ["-Xmx512m", "-cp", jars.join(path.delimiter),
@@ -533,9 +535,9 @@ suspend fun verifyViewModelPayload() {
         check(blob["resource"]!!.jsonObject["blob"]!!.jsonPrimitive.content == binary)
         check(runCatching { b.content("", List(6) { Attachment("image/png", "YQ==", "pic.png") }) }.isFailure)
         check(runCatching { b.content("", listOf(Attachment("application/octet-stream",
-            encode(ByteArray(10 * 1024 * 1024 + 1)), "large.bin"))) }.isFailure)
-        val eight = encode(ByteArray(8 * 1024 * 1024))
-        check(runCatching { b.content("", List(3) { Attachment("application/octet-stream", eight, "part.bin") }) }.isFailure)
+            encode(ByteArray(20 * 1024 * 1024 + 1)), "large.bin"))) }.isFailure)
+        val twelve = encode(ByteArray(12 * 1024 * 1024))
+        check(runCatching { b.content("", List(3) { Attachment("application/octet-stream", twelve, "part.bin") }) }.isFailure)
     } finally { file.delete() }
     check(runCatching { b.content("", listOf(Attachment("text/plain", "", "missing.txt", file.path))) }.isFailure)
 }

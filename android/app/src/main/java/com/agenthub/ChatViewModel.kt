@@ -6142,9 +6142,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 attachments.forEach { a ->
                     val encoded = if (a.base64.isNotEmpty()) a.base64 else File(a.localPath ?: error("attachment_missing")).readText()
                     val bytes = Base64.decode(encoded, Base64.DEFAULT)
-                    require(bytes.size <= 10 * 1024 * 1024)
+                    require(bytes.size <= attachMaxBytes)
                     total += bytes.size
-                    require(total <= 20L * 1024 * 1024)
+                    require(total <= attachMaxTotal)
                     val decoded = if (attachTextLike(a.mimeType, a.name)) runCatching {
                         Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString().takeIf { '\u0000' !in it }
                     }.getOrNull() else null
@@ -6918,8 +6918,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         "vue","lua","r","m","pl","dockerfile","gitignore","env","pdf",
         "png","jpg","jpeg","gif","webp","svg","bmp",
     )
-    private val attachMaxBytes = 10 * 1024 * 1024L
-    private val attachMaxTotal = 20 * 1024 * 1024L
+    private val attachMaxBytes = 20 * 1024 * 1024L
+    private val attachMaxTotal = 32 * 1024 * 1024L
     private val attachMaxCount = 5
 
     // 发送分流：仅可判文本型走 text 内联，二进制/未知走 resource blob（防乱码注入）
@@ -6948,12 +6948,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val size = withContext(Dispatchers.IO) {
                     cr.openAssetFileDescriptor(uri, "r")?.use { it.length } ?: -1L
                 }
-                if (size > attachMaxBytes) { attachError = S.attachTooLarge; return@launch }
+                if (size > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
                 val bytes = withContext(Dispatchers.IO) {
                     cr.openInputStream(uri)?.use { it.readBytes() } ?: byteArrayOf()
                 }
                 if (bytes.isEmpty()) throw Exception("empty file")
-                if (bytes.size > attachMaxBytes) { attachError = S.attachTooLarge; return@launch }
+                if (bytes.size > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
                 val total = pendingAttachments.sumOf { it.byteSize } + bytes.size
                 if (total > attachMaxTotal) { attachError = S.attachTotalTooLarge; return@launch }
                 val attFile = java.io.File(

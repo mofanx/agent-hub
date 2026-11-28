@@ -737,7 +737,10 @@ export function ChatScreen() {
     inputRef.current?.focus();
   };
 
-  // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤10MB/个，≤20MB 总，≤5 个
+  const ATTACH_MAX_MB = 20;
+  const ATTACH_MAX_BYTES = ATTACH_MAX_MB * 1024 * 1024;
+  const ATTACH_TOTAL_BYTES = 32 * 1024 * 1024;
+  // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤20MB/个，≤32MB 总，≤5 个
   const ATTACH_EXT_OK = new Set([...ATTACH_TEXT_EXT,
     "pdf","png","jpg","jpeg","gif","webp","svg","bmp","mjs","cjs","cs","scala","ps1","bat","r","m","pl"]);
   const ATTACH_OK = (t: string, name = "") => {
@@ -752,7 +755,7 @@ export function ChatScreen() {
     let accepted = 0;
     let totalBytes = store.pendingAttachments.reduce((s, a) => s + Math.ceil(a.base64.length * 3 / 4), 0);
     for (const f of files) {
-      if (!ATTACH_OK(f.type, f.name) || f.size > 10 * 1024 * 1024 || totalBytes + f.size > 20 * 1024 * 1024 ||
+      if (!ATTACH_OK(f.type, f.name) || f.size > ATTACH_MAX_BYTES || totalBytes + f.size > ATTACH_TOTAL_BYTES ||
           store.pendingAttachments.length + accepted >= 5) { rejected.push(f.name); continue; }
       accepted++;
       totalBytes += f.size;
@@ -764,7 +767,7 @@ export function ChatScreen() {
       reader.readAsDataURL(f);
     }
     if (rejected.length) {
-      (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", rejected.join(", ")));
+      (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", rejected.join(", ")).replace("%d", String(ATTACH_MAX_MB)));
     }
     e.target.value = "";
   };
