@@ -6375,7 +6375,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (selectedMessageIds.isEmpty()) return
         val items = chatListItems.value.filter { it.id in selectedMessageIds }
         val byOriginal = items.distinctBy { it.originalId }
-        val text = byOriginal.joinToString("\n\n") { "@${it.author}: ${it.text}" }
+        val text = byOriginal.joinToString("\n\n") { it.text }
         viewModelScope.launch {
             // 复制到剪贴板
             val ctx = getApplication<Application>().applicationContext

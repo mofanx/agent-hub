@@ -501,3 +501,14 @@ test("Android 多 hub 徽章接线：swapTo/badgeFor/disconnectLink/双语/无�
   assert.equal((strings.match(/override val disconnectLink =/g) || []).length, 2, "disconnectLink 双语");
   assert.equal((strings.match(/override val hubBadgePending =/g) || []).length, 2, "hubBadgePending 双语");
 });
+
+/** 多选复制契约：copySelectedMessages 仅正文不带 @author 前缀（用户明确要求）；
+ *  quoteSelectedMessages 保留 author——引用语义需要署名，两者不得混淆 */
+test("Android 多选复制不带群友名称：copy 纯正文 / quote 保留署名", () => {
+  const vm = fs.readFileSync(path.join(androidSrc, "ChatViewModel.kt"), "utf8");
+  const copyBody = vm.slice(vm.indexOf("fun copySelectedMessages()"), vm.indexOf("fun removeArtifact("));
+  assert.doesNotMatch(copyBody, /@\$\{it\.author\}/, "复制不拼 @author 前缀");
+  assert.match(copyBody, /joinToString\("\\n\\n"\) \{ it\.text \}/, "多消息纯正文换行分隔");
+  const quoteBody = vm.slice(vm.indexOf("fun quoteSelectedMessages()"), vm.indexOf("fun copySelectedMessages()"));
+  assert.match(quoteBody, /@\$\{it\.author\}/, "引用保留署名（引用语义）");
+});
