@@ -12,33 +12,29 @@ vm.createContext(sandbox);
 vm.runInContext(ts.transpileModule(text, {
   compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText, sandbox);
-const actions = (status: string, e: unknown) =>
-  Array.from(sandbox.exports.missionNativeActions(status, e));
-const native = (status: string | null, capabilities = ["set", "pause", "resume", "clear"]) => ({
-  mode: "native-goal", actions: capabilities, goal: status === null ? null : { status },
+const label = (goal: unknown, S: { missionGoalTurnFmt: string; missionNativeStatuses: Record<string, string> }) =>
+  sandbox.exports.missionGoalLabel(goal, S) as string | null;
+
+test("goal 徽标：观测快照映射为确定文案，无数据不渲染，降级诚实", () => {
+  const S = sandbox.exports.stringsFor("zh");
+  assert.equal(label(undefined, S), null);
+  assert.equal(label(null, S), S.missionNativeStatuses.cleared);
+  assert.match(label({ status: "active", turns: 0, objective: "x" }, S)!, /第\s*1\s*轮/);
+  assert.match(label({ status: "active", turns: 2 }, S)!, /第\s*3\s*轮/);
+  assert.equal(label({ status: "complete" }, S), S.missionNativeStatuses.complete);
+  assert.equal(label({ status: "cleared" }, S), S.missionNativeStatuses.cleared);
+  assert.equal(label({ status: "bogus" }, S), S.missionNativeStatuses.unknown);
+  // objective 旁注仅在快照提供时出现
+  assert.ok(label({ status: "complete", objective: "交付物" }, S)!.includes("交付物"));
 });
 
-test("native UI: 只显示真实协商动作，Claude 不出现暂停/恢复", () => {
-  assert.deepEqual(actions("active", native("active")), ["pause"]);
-  assert.deepEqual(actions("active", native("paused")), ["resume"]);
-  assert.deepEqual(actions("active", native("active", ["set", "clear"])), []);
-  assert.deepEqual(actions("active", { mode: "prompt", actions: ["pause"] }), []);
-  assert.deepEqual(actions("closed", native("complete")), []);
-});
-
-test("native UI: 清除后只允许明确提交验收，不自动验收；停止未确认可重试", () => {
-  assert.deepEqual(actions("active", native(null)), ["review"]);
-  assert.deepEqual(actions("closed", { ...native("active"), stopConfirmed: false }), ["stop"]);
-  assert.deepEqual(actions("closed", { ...native(null), stopConfirmed: true }), []);
-});
-
-test("native UI: 执行模式、状态与控制文案中英齐全，完成与验收文案分离", () => {
+test("goal 徽标：执行模式、状态与轮次文案中英齐全，完成与验收文案分离", () => {
   for (const lang of ["zh", "en"]) {
     const S = sandbox.exports.stringsFor(lang);
-    for (const key of ["native-goal", "prompt", "hub"]) assert.ok(S.missionExecutionModes[key]);
-    for (const key of ["active", "paused", "blocked", "limited", "complete", "cleared", "unknown", "stopping"])
+    for (const key of ["prompt", "hub"]) assert.ok(S.missionExecutionModes[key]);
+    for (const key of ["active", "complete", "cleared", "unknown"])
       assert.ok(S.missionNativeStatuses[key]);
-    for (const key of ["pause", "resume", "clear", "review", "stop"]) assert.ok(S.missionNativeActions[key]);
+    assert.ok(S.missionGoalTurnFmt.includes("%d"));
     assert.notEqual(S.missionNativeStatuses.complete, S.missionStatusClosed);
   }
 });

@@ -2319,7 +2319,6 @@ describe("AcpAgent integration (in-memory stream)", () => {
       } as unknown as acp.AgentCapabilities,
       initMeta: {
         steering: { supported: true },
-        goal: { version: 1, controlMethod: "_goal", actions: ["set", "clear"] },
       },
     });
     try {
@@ -2329,7 +2328,6 @@ describe("AcpAgent integration (in-memory stream)", () => {
       assert.equal(caps.close, true);
       assert.equal(caps.midTurn, true);
       assert.equal(caps.steer, true);
-      assert.equal(caps.nativeGoal, true);
       assert.equal(caps.quota, true, "无 probe 字段保留静态种子值");
     } finally {
       hub.close();

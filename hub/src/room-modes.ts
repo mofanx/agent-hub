@@ -13,6 +13,7 @@ import {
   type OpenTopicInput,
 } from "./prompts.js";
 import { logError, logWarn } from "./logger.js";
+import { parseSlash, HUB_SLASH_COMMANDS } from "./slash.js";
 import { isSessionBusyError, type PromptOpts } from "./agent.js";
 import type { DecideInput, DecideVerdict, ModeDecider } from "./decide.js";
 import type { Store } from "./store.js";
@@ -1544,6 +1545,13 @@ export class RoomModeManager {
       : options?.artifactContext;
     const mergedOptions: PromptOptions = { ...options, artifactContext };
 
+    // 斜杠是成员控制语义，先于模式编排与流程吸收：
+    // 整文本为 agent 命令（/cmd @成员）或 mention 段为命令（@成员 /cmd）时直走 mention 派发，
+    // conductor/auto/pipeline 等模式不得把命令稀释进编排包装；无 @ 裸斜杠由上游 needs-mention 拦截
+    if (this.slashIntent(room, text, options)) {
+      return this.handleMention(room, text, mergedOptions);
+    }
+
     // 活跃流程中的新消息默认视为补充/答复，不再取消编排；显式取消词或 /stop 除外
     if (this.hasActiveFlow(room.roomId)) {
       // 归属预检：mission 派发遇任何非本 mission 的活跃 flow（含无标记）→ 显式失败；
@@ -2225,6 +2233,35 @@ export class RoomModeManager {
     }
   }
 
+  /**
+   * agent 侧斜杠判定：排除 hub 命令（/stop /mode /bypass）与房间派单 DSL（/task——
+   * 由 handleConductor 的 parseTaskCommand 消费，绝不能原文送达 agent）。
+   */
+  private agentSlashOf(t: string | undefined) {
+    const s = t === undefined ? null : parseSlash(t);
+    return s !== null && !HUB_SLASH_COMMANDS.has(s.command) && s.command !== "task" ? s : null;
+  }
+
+  /**
+   * agent 斜杠意图：整文本即命令（/cmd @成员 x——@token 为参数）或 mention 段即命令
+   *（@成员 /cmd x），且确有显式目标（@ 或 params.targets）。hub 命令与裸斜杠不算。
+   */
+  private slashIntent(room: Room, text: string, options?: PromptOptions): boolean {
+    const agentCmd = (t: string | undefined): boolean => this.agentSlashOf(t) !== null;
+    const paramsTargets = Array.isArray(options?.params?.targets)
+      ? (options.params.targets as unknown[]).map(String).filter((sid) =>
+          room.members.some((m) => m.sessionId === sid),
+        )
+      : [];
+    const routed = this.rooms.route(room.roomId, text);
+    if (routed.mentioned.length === 0 && paramsTargets.length === 0) return false;
+    const targets = paramsTargets.length > 0 ? paramsTargets : routed.targets;
+    if (targets.length === 0) return false;
+    if (agentCmd(text)) return true;
+    const segments = this.splitMentionTasks(room, text, targets);
+    return targets.some((sid) => agentCmd(segments[sid]));
+  }
+
   private splitMentionTasks(room: Room, text: string, targets: string[]): Record<string, string> {
     const result: Record<string, string> = {};
     for (const sid of targets) {
@@ -2257,11 +2294,48 @@ export class RoomModeManager {
       ? { targets: paramsTargets, mentioned: [] }
       : this.rooms.route(room.roomId, text);
     const segments = this.splitMentionTasks(room, text, targets);
+    // 整文本即命令（/goal @成员 x——@token 仅路由作参数）时全体目标共享重组命令；
+    // mention 簇共享尾部任务（@a @b /cmd）时，无独立段的目标继承其后相邻段的语义
+    const fullSlash = this.agentSlashOf(text);
     const sent: string[] = [];
     const skipped: string[] = [];
-    for (const sid of targets) {
+    for (let i = 0; i < targets.length; i++) {
+      const sid = targets[i]!;
       const busy = this.agent.isBusy(sid);
-      const prompt = this.buildPromptContent(room, segments[sid] ?? text, sid, options);
+      let seg = segments[sid];
+      if (seg === undefined) {
+        for (let j = i + 1; j < targets.length; j++) {
+          const next = segments[targets[j]!];
+          if (next !== undefined) {
+            seg = next;
+            break;
+          }
+        }
+        seg ??= text;
+      }
+      const segSlash = fullSlash ?? this.agentSlashOf(seg);
+      if (segSlash) {
+        // agent 侧斜杠（/goal、/login 等）必须纯净原文送达：房间包装会把它埋进文本中段。
+        // mention 只路由不进参数——与 /stop @成员 语法一致，@token 不泄漏入参。
+        // busy 不入队：drain 合并会把斜杠埋掉，诚实失败优于静默失效。
+        if (busy) {
+          const member = this.nameFor(room.roomId, sid);
+          this.notice({
+            roomId: room.roomId,
+            message: `⚠️ @${member} 忙碌中，斜杠命令未送达，请到其会话或稍后重发`,
+            meta: { type: "slash", reasonCode: "member-busy", member },
+          });
+          // 不进 skipped——skipped 语义是"已排队"，上游会据此广播"消息已排队"，斜杠并未排队
+          continue;
+        }
+        const cmd = `/${segSlash.command}${segSlash.args.length ? ` ${segSlash.args.join(" ")}` : ""}`;
+        this.sendPrompt(room.roomId, sid, cmd).catch((err) => {
+          logError("room-modes mention prompt", err);
+        });
+        sent.push(sid);
+        continue;
+      }
+      const prompt = this.buildPromptContent(room, seg, sid, options);
       this.sendPrompt(room.roomId, sid, prompt).catch((err) => {
         logError("room-modes mention prompt", err);
       });

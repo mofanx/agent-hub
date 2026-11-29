@@ -68,6 +68,7 @@ const GLOBAL_METHODS = new Set<string>([
   "prompt.error",
   "session.status",
   "session.notice",
+  "session.goal",
   "room.artifact",
   "member.status",
   "room.notice",

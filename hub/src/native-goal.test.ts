@@ -1,46 +1,57 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { goalCapabilities, goalSnapshot, goalUpdate } from "./native-goal.js";
+import { goalSnapshot, goalUpdate } from "./native-goal.js";
 
-const capability = { version: 1, controlMethod: "_session/goal", actions: ["set", "pause", "resume", "clear"] };
-const snapshot = { objective: "approved objective", status: "active", createdAt: 100, tokensUsed: 42, tokenBudget: null };
-
-for (const provider of ["neutral", "air"]) {
-  test(`native goal: 按宣告协商 ${provider} 扩展，不按后端名称猜接口`, () => {
-    const _meta = provider === "air" ? { jetbrains: { air: { version: 1, goal: capability } } } : { goal: capability };
-    assert.deepEqual(goalCapabilities({ _meta }), capability);
-  });
-}
-
-for (const invalid of [
-  undefined,
-  { ...capability, version: 2 },
-  { ...capability, controlMethod: "session/prompt" },
-  { ...capability, actions: ["set"] },
-  { ...capability, actions: ["set", "clear", 42] },
-]) {
-  test(`native goal: 不安全或不完整能力降级 ${JSON.stringify(invalid)}`, () => {
-    assert.equal(goalCapabilities({ _meta: { goal: invalid } }), undefined);
-  });
-}
-
-test("native goal: Claude set/clear 不伪造 pause/resume", () => {
-  assert.deepEqual(goalCapabilities({ _meta: { goal: { ...capability, actions: ["set", "clear"] } } })?.actions, ["set", "clear"]);
+// devin 真实快照形状：session_info_update 的 `_meta["cognition.ai/goal"]`（字面 key 含点号）
+const devinUpdate = (goal: unknown) => ({
+  sessionUpdate: "session_info_update",
+  _meta: { "cognition.ai/goal": goal },
 });
 
-test("native goal: 仅采纳明确的目标快照，保留预算与原生计量", () => {
-  assert.deepEqual(goalSnapshot(snapshot), snapshot);
-  assert.deepEqual(goalSnapshot({ objective: "g", status: "active" }), { objective: "g", status: "active" });
-  assert.equal(goalSnapshot({ objective: "g", status: "unknown" }), undefined);
-  assert.equal(goalSnapshot({ objective: "", status: "active" }), undefined);
-  assert.equal(goalSnapshot({ ...snapshot, tokensUsed: -1 }), undefined);
+test("goal 观测：devin cognition.ai/goal 字面 key 优先解析", () => {
+  const snap = goalUpdate(devinUpdate({ id: "g1", objective: "ship it", status: "running", turns: 3 }));
+  assert.deepEqual(snap, { id: "g1", objective: "ship it", status: "active", turns: 3 });
 });
 
-test("native goal: 清除、无更新和坏数据不可混淆", () => {
-  const update = (goal: unknown) => ({ sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { goal } } } });
-  assert.equal(goalUpdate(update(null)), null);
-  assert.deepEqual(goalUpdate(update(snapshot)), snapshot);
-  assert.equal(goalUpdate(update({ status: "active" })), undefined);
-  assert.equal(goalUpdate({ sessionUpdate: "usage_update", _meta: { goal: snapshot } }), undefined);
+test("goal 观测：词表映射 running→active / complete→complete / cleared→cleared", () => {
+  assert.equal(goalSnapshot({ objective: "g", status: "running" })?.status, "active");
+  assert.equal(goalSnapshot({ objective: "g", status: "complete" })?.status, "complete");
+  assert.equal(goalSnapshot({ objective: "g", status: "cleared" })?.status, "cleared");
+});
+
+test("goal 观测：未知词 → unknown 不炸，缺 status 同样降级", () => {
+  assert.equal(goalSnapshot({ objective: "g", status: "paused" })?.status, "unknown");
+  assert.equal(goalSnapshot({ objective: "g", status: "limited" })?.status, "unknown");
+  assert.equal(goalSnapshot({ objective: "g", status: "whatever-future-word" })?.status, "unknown");
+  assert.equal(goalSnapshot({ objective: "g" })?.status, "unknown");
+});
+
+test("goal 观测：objective 缺失/为空不是快照；id/turns 类型不符整体丢弃", () => {
+  assert.equal(goalSnapshot({ status: "running" }), undefined);
+  assert.equal(goalSnapshot({ objective: "", status: "running" }), undefined);
+  assert.equal(goalSnapshot({ objective: "g", status: "running", id: 42 }), undefined);
+  assert.equal(goalSnapshot({ objective: "g", status: "running", turns: -1 }), undefined);
+  assert.equal(goalSnapshot({ objective: "g", status: "running", turns: "3" }), undefined);
+  assert.deepEqual(goalSnapshot({ objective: "g", status: "running", id: "x", turns: 0 }),
+    { objective: "g", status: "active", id: "x", turns: 0 });
+});
+
+test("goal 观测：兼容路径 jetbrains air 嵌套与扁平 meta.goal 回退", () => {
+  const snap = { objective: "g", status: "running" };
+  assert.equal(goalUpdate({ sessionUpdate: "session_info_update", _meta: { jetbrains: { air: { goal: snap } } } })?.status, "active");
+  assert.equal(goalUpdate({ sessionUpdate: "session_info_update", _meta: { goal: snap } })?.status, "active");
+  // cognition.ai/goal 优先于回退路径
+  const both = {
+    sessionUpdate: "session_info_update",
+    _meta: { "cognition.ai/goal": { objective: "real", status: "running" }, goal: { objective: "fallback", status: "running" } },
+  };
+  assert.equal(goalUpdate(both)?.objective, "real");
+});
+
+test("goal 观测：清除、无更新和非 goal 更新不可混淆", () => {
+  assert.equal(goalUpdate(devinUpdate(null)), null);
+  assert.equal(goalUpdate(devinUpdate({ status: "running" })), undefined);
+  assert.equal(goalUpdate({ sessionUpdate: "usage_update", _meta: { "cognition.ai/goal": { objective: "g", status: "running" } } }), undefined);
   assert.equal(goalUpdate({ sessionUpdate: "session_info_update" }), undefined);
+  assert.equal(goalUpdate({ sessionUpdate: "session_info_update", _meta: {} }), undefined);
 });

@@ -707,7 +707,6 @@ async function resumeSessionById(sessionId: string) {
   return { resumed: true };
 }
 
-let missionReservesSession = (_sessionId: string): boolean => false;
 const ensureSessionLive = createEnsureSessionLive({
   hasOwner: (sessionId) => owners.has(sessionId),
   hasMeta: (sessionId) => sessionMetas.has(sessionId),
@@ -725,7 +724,7 @@ const agentOps: AgentOps = {
   },
   isBusy: (sessionId) => {
     try {
-      return ownerOf(sessionId).isBusy(sessionId) || missionReservesSession(sessionId);
+      return ownerOf(sessionId).isBusy(sessionId);
     } catch {
       return false; // 会话已被删除或 owner 未连接：视为不忙
     }
@@ -796,16 +795,6 @@ const missionManager = new MissionManager({
   cancel: (sessionId) => agentOps.cancel(sessionId),
   retryFailedTasks: (roomId, taskIds) => roomModeManager.retryFailedTasks(roomId, taskIds),
   supplementActive: (room, text, missionId) => roomModeManager.supplementActive(room, text, missionId),
-  goalInfo: (sessionId) => {
-    const agent = agentForSession(sessionId);
-    const capabilities = agent?.getGoalCapabilities();
-    return capabilities ? { capabilities, goal: agent!.getNativeGoal(sessionId) } : undefined;
-  },
-  bindNativeGoal: (sessionId, executionId, objective) => ownerOf(sessionId).bindNativeGoal(sessionId, executionId, objective),
-  nativeGoalOwner: (sessionId) => agentForSession(sessionId)?.nativeGoalOwner(sessionId),
-  releaseNativeGoal: (sessionId, executionId) => agentForSession(sessionId)?.releaseNativeGoal(sessionId, executionId),
-  controlNativeGoal: (sessionId, action, objective) => ownerOf(sessionId).controlGoal(sessionId, action, objective),
-  supplementNativeGoal: (sessionId, text) => ownerOf(sessionId).supplementNativeGoal(sessionId, text),
   broadcast: (method, params) => {
     broadcast({ method, params } as HubEvent);
     // mission 进入终态 → "task.done" 事件唤醒（roomId 取自 mission 快照）
@@ -819,7 +808,7 @@ const missionManager = new MissionManager({
         else if (m.reasonCode !== undefined && m.reasonCode !== "user-stopped" && m.reasonCode !== "closed-for-rework")
           pushMissionAttention(m);
       } else if (m.status === "active" && m.reasonCode !== undefined) {
-        // waiting 降徽标位：active+reasonCode（awaiting-input/retry、native-goal-*）仍需用户关注
+        // waiting 降徽标位：active+reasonCode（awaiting-input/retry）仍需用户关注
         pushMissionAttention(m);
       } else if (m.id) {
         lastMissionAttention.delete(m.id);
@@ -833,10 +822,9 @@ const missionManager = new MissionManager({
   },
 });
 missionManager.beginRestore();
-missionReservesSession = (sessionId) => missionManager.reservesSession(sessionId);
 
 function roomIdForSessionTurn(sessionId: string): string | undefined {
-  return roomModeManager.roomIdForTurn(sessionId) ?? missionManager.nativeMissionForSession(sessionId)?.roomId;
+  return roomModeManager.roomIdForTurn(sessionId);
 }
 // 已绑活跃工单的会话不再注入 mission auto 引导——防同会话重复起草
 rooms.setMissionBoundChecker((sid) => missionManager.findBoundActive(sid) !== undefined);
@@ -1586,11 +1574,21 @@ function onAgentEvent(event: HubEvent): void {
     emitMemberStatus(sessionId, event.params.stoppable ? "generating" : "online");
   }
   if (event.method === "session.goal") {
-    missionManager.onNativeGoal(event.params.sessionId, event.params.goal);
-    persistState();
-  } else if (event.method === "session.goal.error") {
-    missionManager.onNativeGoalError(event.params.sessionId, event.params.executionId, event.params.message);
-    persistState();
+    // goal 徽标读侧打通：快照带房间归属广播给客户端——低频状态事件，
+    // 客户端按 sessionId 归位渲染；工单卡徽标由客户端联合 sessionGoals 绑定，服务端不挂副本
+    const goalSessionId = event.params.sessionId;
+    if (!skipBroadcast) {
+      const goalRoomId = roomModeManager.roomIdForTurn(goalSessionId);
+      broadcast({
+        method: "session.goal",
+        params: {
+          sessionId: goalSessionId,
+          goal: event.params.goal,
+          ...(goalRoomId ? { roomId: goalRoomId } : {}),
+        },
+      } as HubEvent);
+    }
+    return;
   }
   if (event.method === "decision.request" && sessionId) {
     // 决策卡叠加层：房间回合写房间历史，否则写会话历史；旧客户端不认识 decision.* 即丢弃
@@ -1661,11 +1659,7 @@ function onAgentEvent(event: HubEvent): void {
       sessionLedger.captureOutput(sessionId!, extractTaskResult(internalOutput).artifacts);
       broadcast({ method: "session.artifact", params: { sessionId: sessionId! } });
     }
-    if (missionManager.nativeMissionForSession(sessionId!)) {
-      missionManager.onTurnDone(sessionId!, turnRoomId, internalOutput);
-      fireEventTasks(turnRoomId, "prompt.done");
-      persistState();
-    } else void roomModeManager
+    void roomModeManager
       .onPromptDone(sessionId!, internalOutput)
       .then(() => {
         missionManager.onTurnDone(sessionId!, turnRoomId, internalOutput);
@@ -1710,7 +1704,7 @@ function onAgentEvent(event: HubEvent): void {
           ...(taskId ? { taskId } : {}),
         }));
       }
-      if (!missionManager.nativeMissionForSession(sessionId)) roomModeManager.onPromptError(sessionId, message);
+      roomModeManager.onPromptError(sessionId, message);
       missionManager.onTurnError(sessionId, errorRoomId, message, turnContext);
       persistState();
     }
@@ -2080,8 +2074,6 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
     return { mission };
   },
   "mission.start": (p) => missionManager.start(missionIdOf(p)).then((mission) => ({ mission })),
-  "mission.goalControl": (p) => missionManager.goalControl(missionIdOf(p), p.action).then((mission) => ({ mission })),
-  "mission.submitForReview": (p) => ({ mission: missionManager.submitForReview(missionIdOf(p)) }),
   "mission.stop": (p) =>
     missionManager.stop(missionIdOf(p), typeof p.reason === "string" ? p.reason : undefined).then((mission) => ({ mission })),
   "mission.accept": (p) => ({ mission: missionManager.accept(missionIdOf(p), p.note) }),
@@ -2398,7 +2390,7 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       if (!sessionMetas.has(sessionId) && !owners.has(sessionId)) {
         throw new Error(`unknown session: ${sessionId}`);
       }
-      if (missionManager.reservesSession(sessionId) || (owners.has(sessionId) && agentOps.isBusy(sessionId))) {
+      if (owners.has(sessionId) && agentOps.isBusy(sessionId)) {
         throw new Error("session busy, cancel first");
       }
       const ownerConnectionId = owners.get(sessionId);
@@ -2429,7 +2421,7 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
         if (!sessionMetas.has(sessionId) && !owners.has(sessionId)) {
           throw new Error(`unknown session: ${sessionId}`);
         }
-        if (missionManager.reservesSession(sessionId) || (owners.has(sessionId) && agentOps.isBusy(sessionId))) {
+        if (owners.has(sessionId) && agentOps.isBusy(sessionId)) {
           throw new Error(`session busy, cancel first: ${sessionId}`);
         }
       }
@@ -3395,6 +3387,18 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
         // 已 @ 成员的消息走正常派发，不再触发静默复现（防同一份报障双重执行）
         const mentionedMember = rooms.route(roomId, historyText).mentioned.length > 0;
         if (!mentionedMember) fireEventTasks(roomId, "room.message", { text: historyText });
+        // 无 @ 归属的 agent 侧斜杠：房间包装必埋（mention 兜底全体=全员灌斜杠），诚实 notice 不静默派发
+        if (slash && !mentionedMember) {
+          broadcast({
+            method: "room.notice",
+            params: {
+              roomId,
+              message: "⚠️ 房间内的斜杠命令需要 @ 指定成员",
+              meta: { type: "slash", reasonCode: "needs-mention" },
+            },
+          } as HubEvent);
+          return { sent: [], skipped: [] };
+        }
         if (isRetryCmd) {
           const retried = roomModeManager.retryFailedTasks(roomId, retryMatch!.taskIds);
           if (retried) {
@@ -3550,7 +3554,8 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       }
 
       const dispatchBody = async () => {
-        const prefix = [note, rooms.missionDraftGuidanceFor(sessionId)].filter(Boolean).join("\n\n");
+        // agent 侧斜杠命令（/goal、/login 等）必须原文送达：hub 前缀会把它埋进文本中间导致 agent 无法识别
+        const prefix = slash ? "" : [note, rooms.missionDraftGuidanceFor(sessionId)].filter(Boolean).join("\n\n");
         if (prefix) {
           const first = promptContent[0];
           if (first?.type === "text") {

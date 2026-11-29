@@ -535,9 +535,10 @@ test("index prompt.send/room.message 提取：同 key 改 payload 冲突/控制�
   const promptContents: Array<Array<Record<string, unknown>>> = [];
   const roomCalls: number[] = [];
   const flow = { flowId: "f1", missionId: "m1", phase: "working", clarificationId: "h1" };
+  const { parseSlash: realParseSlash } = await import("./slash.js");
   const sb = {
     store, runClientMessage, stableFingerprint,
-    parseSlash: () => null, HUB_SLASH_COMMANDS: new Set(), handleSessionSlash: () => ({}), handleRoomSlash: () => ({}),
+    parseSlash: realParseSlash, HUB_SLASH_COMMANDS: new Set(), handleSessionSlash: () => ({}), handleRoomSlash: () => ({}),
     sessionLostReplyNote: () => null, roomLostReplyNote: () => null,
     agentOps: { prompt: async (_sid: string, content: Array<Record<string, unknown>>) => { promptCalls.push(1); promptContents.push(content); } },
     roomModeManager: {
@@ -600,6 +601,54 @@ test("index prompt.send/room.message 提取：同 key 改 payload 冲突/控制�
   const noIdRoom = await runRoom({ roomId: "r1", text: "m3" }) as Record<string, unknown>;
   assert.equal(noIdRoom.sent ? "ok" : "ok", "ok");
   assert.equal(roomCalls.length, 3);
+
+  // agent 侧斜杠命令豁免前缀注入：/goal 等必须原文送达 agent 才可被识别为命令
+  const rSlash = await runPrompt({ sessionId: "s1", content: [{ type: "text", text: "/goal reply G1ECHO" }] }) as Record<string, unknown>;
+  assert.equal(rSlash.accepted, true);
+  const slashSent = String(promptContents.at(-1)?.[0]?.text ?? "");
+  assert.equal(slashSent, "/goal reply G1ECHO", "斜杠命令原文送达，不注入 GUIDE 前缀");
+  const rPlain = await runPrompt({ sessionId: "s1", content: [{ type: "text", text: "ordinary" }] }) as Record<string, unknown>;
+  assert.equal(rPlain.accepted, true);
+  assert.ok(String(promptContents.at(-1)?.[0]?.text ?? "").includes("GUIDE_MARK"), "普通文本仍注入前缀");
+});
+
+test("index room.message：无 @ 裸 agent 斜杠拦截——needs-mention notice 不静默派发", async (t) => {
+  const store = makeStore(t);
+  const { parseSlash, HUB_SLASH_COMMANDS } = await import("./slash.js");
+  const broadcasts: Array<{ method: string; params: Record<string, unknown> }> = [];
+  let handled = 0;
+  const run = compileIndexCase(extractIndexCaseBody("room.message"), {
+    store, parseSlash, HUB_SLASH_COMMANDS,
+    handleRoomSlash: () => ({}),
+    roomLostReplyNote: () => null, persistState() {},
+    broadcast: (e: { method: string; params: Record<string, unknown> }) => { broadcasts.push(e); },
+    broadcastEntry() {},
+    memberStatusOf: () => "online" as const,
+    parseRetryCommand: () => null, helpAnswerIntent,
+    roomModeManager: {
+      hasAwaitingRetry: () => false, retryFailedTasks: () => false,
+      handle: async () => { handled++; return { sent: ["s1"], skipped: [] }; },
+    },
+    rooms: {
+      get: () => ({ roomId: "r1" }),
+      route: (_id: string, text: string) =>
+        text.includes("@") ? { targets: ["s1"], mentioned: ["s1"] } : { targets: ["s1"], mentioned: [] },
+    },
+  });
+  const res = await run({ roomId: "r1", text: "/goal solo" });
+  assert.equal(JSON.stringify(res), JSON.stringify({ sent: [], skipped: [] }));
+  assert.equal(handled, 0, "裸斜杠不得静默派发");
+  const n = broadcasts.find((b) => b.method === "room.notice");
+  assert.ok(n, "应广播 needs-mention notice");
+  const meta = n!.params.meta as Record<string, unknown> | undefined;
+  assert.equal(meta?.type, "slash");
+  assert.equal(meta?.reasonCode, "needs-mention");
+  // 对照：@ 成员的斜杠不拦截，进入正常派发（handleMention 内直通）
+  broadcasts.length = 0;
+  const res2 = await run({ roomId: "r1", text: "@coder /goal x" });
+  assert.equal(handled, 1);
+  assert.equal(JSON.stringify(res2), JSON.stringify({ sent: ["s1"], skipped: [], offline: [] }));
+  assert.equal(broadcasts.filter((b) => b.method === "room.notice").length, 0);
 });
 
 test("index client.message.status 提取：非法参数拒绝 + 状态查询", async (t) => {

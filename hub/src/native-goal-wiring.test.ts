@@ -13,10 +13,9 @@ function functionSource(name: string): string {
   return ast.statements.find((n: any) => ts.isFunctionDeclaration(n) && n.name?.text === name).getText(ast);
 }
 
-function fixture() {
-  const goals: unknown[] = [], errors: unknown[] = [], done: unknown[] = [], writes: unknown[][] = [];
+function fixture(options: { turnRoomId?: string | undefined } = {}) {
+  const done: unknown[] = [], writes: unknown[][] = [], sent: unknown[] = [];
   let roomDriverCalls = 0;
-  const native = { id: "m1", roomId: "r1", execution: { mode: "native-goal" } };
   const sandbox: any = {
     module: { exports: {} },
     sessionMetas: new Map([["s1", { name: "worker" }]]),
@@ -24,16 +23,14 @@ function fixture() {
     flushTurnProcess: () => {}, dropTurnDraft: () => {}, markTurnStart: () => {},
     displayNameFor: () => "worker", originFor: () => "", emitMemberStatus: () => {},
     opLedger: { commit: () => true },
-    roomIdForSessionTurn: () => "r1",
+    roomIdForSessionTurn: () => options.turnRoomId,
     roomModeManager: {
-      isHiddenSession: () => false, isRoomTurn: () => false, roomIdForTurn: () => undefined,
+      isHiddenSession: () => false, isRoomTurn: () => false,
+      roomIdForTurn: () => options.turnRoomId,
       isHiddenTurn: () => false, isStaleTurnCommit: () => false, endDecidingTurn: () => {},
       onPromptDone: async () => { roomDriverCalls++; },
     },
     missionManager: {
-      nativeMissionForSession: () => native,
-      onNativeGoal: (...p: unknown[]) => goals.push(p),
-      onNativeGoalError: (...p: unknown[]) => errors.push(p),
       onTurnDone: (...p: unknown[]) => done.push(p),
     },
     rooms: { recordOutput: () => false },
@@ -42,7 +39,7 @@ function fixture() {
     extractTaskResult: () => ({ artifacts: [] }),
     promptDoneInternalOutput: (p: any) => p.output,
     fireEventTasks: () => {}, persistState: () => {}, logError: () => {},
-    broadcast: () => {}, broadcastEntry: () => {}, toPublicHubEvent: (e: unknown) => e,
+    broadcast: (e: unknown) => sent.push(e), broadcastEntry: () => {}, toPublicHubEvent: (e: unknown) => e,
   };
   vm.createContext(sandbox);
   const js = ts.transpileModule(
@@ -50,53 +47,53 @@ function fixture() {
     { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
   ).outputText;
   vm.runInContext(js, sandbox);
-  return { ...sandbox.module.exports, goals, errors, done, writes, roomDriverCalls: () => roomDriverCalls };
+  return { ...sandbox.module.exports, done, writes, sent, roomDriverCalls: () => roomDriverCalls };
 }
 
-test("native wiring: 原生目标状态进入真实 MissionManager 回流分支", () => {
-  const f = fixture();
-  const goal = { objective: "approved", status: "complete" };
+test("goal wiring: 快照广播客户端，载荷带房间归属", () => {
+  const f = fixture({ turnRoomId: "r1" });
+  const goal = { objective: "deliver", status: "active" };
   f.onAgentEvent({ method: "session.goal", params: { sessionId: "s1", goal } });
-  assert.deepEqual(f.goals, [["s1", goal]]);
+  assert.equal(f.sent.length, 1, "事件不再被吞——广播到 ws 客户端");
+  const event = f.sent[0] as any;
+  assert.equal(event.method, "session.goal");
+  assert.equal(event.params.sessionId, "s1");
+  assert.deepEqual(event.params.goal, goal);
+  assert.equal(event.params.roomId, "r1", "房间归属取自 roomModeManager.roomIdForTurn");
 });
 
-test("native wiring: 原生错误按执行 ID 归属，不遗失取消失败", () => {
-  const f = fixture();
-  f.onAgentEvent({ method: "session.goal.error", params: { sessionId: "s1", executionId: "gx1", message: "transport" } });
-  assert.deepEqual(f.errors, [["s1", "gx1", "transport"]]);
+test("goal wiring: 回合归属缺席时 roomId 缺省——客户端按 sessionId 归位", () => {
+  const f = fixture({ turnRoomId: undefined });
+  f.onAgentEvent({ method: "session.goal", params: { sessionId: "s1", goal: null } });
+  assert.equal("roomId" in (f.sent[0] as any).params, false, "无归属时 roomId 缺省（可 undefined）");
 });
 
-test("native wiring: 自主回合写入会话和目标房历史，不能因缺少 Hub prompt 丢失", () => {
-  const f = fixture();
-  f.onTurnEnd("s1", "native output");
+test("goal wiring: 清除快照 null 原样透传广播", () => {
+  const f = fixture({ turnRoomId: "r1" });
+  f.onAgentEvent({ method: "session.goal", params: { sessionId: "s1", goal: null } });
+  assert.equal((f.sent[0] as any).params.goal, null);
+});
+
+test("goal wiring: 回合写史路径不区分 goal 来源——普通回合收尾照常落 session/room 史", () => {
+  const f = fixture({ turnRoomId: "r1" });
+  f.onTurnEnd("s1", "output");
   assert.deepEqual(f.writes.map((p: unknown[]) => p.slice(0, 2)), [["session", "s1"], ["room", "r1"]]);
 });
 
-test("native wiring: Goal 自主回合只驱动原生 Mission，不唤醒第二个 Hub 编排循环", async () => {
-  const f = fixture();
+test("goal wiring: prompt.done 统一走房间编排驱动，无 native 短路分支", async () => {
+  const f = fixture({ turnRoomId: "r1" });
   f.onAgentEvent({ method: "prompt.done", params: { sessionId: "s1", output: "partial", stopReason: "end_turn" } });
   await new Promise((r) => setImmediate(r));
-  assert.equal(f.roomDriverCalls(), 0);
+  assert.equal(f.roomDriverCalls(), 1, "onPromptDone 必经 roomModeManager——/goal 回合就是普通 prompt 回合");
   assert.deepEqual(f.done, [["s1", "r1", "partial"]]);
 });
 
-for (const method of ["session.delete", "session.deleteBatch"]) {
-  test(`native wiring: ${method} 不能删除失联但仍有目标停止责任的会话`, async () => {
-    let clause: any;
-    const visit = (n: any) => {
-      if (ts.isCaseClause(n) && n.expression.text === method) clause = n;
-      ts.forEachChild(n, visit);
-    };
-    visit(ast);
-    const context: any = {
-      module: { exports: {} }, sessionMetas: new Map([["s1", {}]]), owners: new Map(),
-      missionManager: { reservesSession: () => true },
-    };
-    vm.createContext(context);
-    vm.runInContext(ts.transpileModule(`module.exports = async (req) => { switch (${JSON.stringify(method)}) { ${clause.getText(ast)} } };`, {
-      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-    }).outputText, context);
-    await assert.rejects(() => context.module.exports({ params: { sessionId: "s1", sessionIds: ["s1"] } }), /busy/);
-    assert.equal(context.sessionMetas.has("s1"), true);
-  });
-}
+test("goal wiring: index.ts 不再引用已删除的控制面 API", () => {
+  for (const token of [
+    "nativeMissionForSession", "reservesSession", "onNativeGoal", "goalControl",
+    "submitForReview", "bindNativeGoal", "releaseNativeGoal", "controlNativeGoal",
+    "supplementNativeGoal", "nativeGoalOwner", "goalInfo", "session.goal.error",
+  ]) {
+    assert.equal(source.includes(token), false, `index.ts 不应再出现 ${token}`);
+  }
+});

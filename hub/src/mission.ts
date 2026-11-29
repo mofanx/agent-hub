@@ -10,19 +10,12 @@ import {
 import type { Room } from "./room.js";
 import type { ModeResult } from "./room-modes.js";
 import type { Store } from "./store.js";
-import { goalSnapshot, type GoalAction, type GoalCapabilities, type GoalSnapshot } from "./native-goal.js";
 
-/** 执行记录位：mode 三态仅作事实记录（native 分支休眠不激活），不参与状态机 */
+/** 执行记录位：mode 仅作事实记录，不参与状态机 */
 export type MissionExecution = {
   id: string;
-  mode: "native-goal" | "prompt" | "hub";
+  mode: "prompt" | "hub";
   sessionId: string;
-  actions: GoalAction[];
-  objective?: string | undefined;
-  goal?: GoalSnapshot | null | undefined;
-  reason?: string | undefined;
-  stopConfirmed?: boolean | undefined;
-  desiredState?: "running" | "stopped" | undefined;
 };
 
 /**
@@ -113,12 +106,6 @@ export type MissionDeps = {
   retryFailedTasks(roomId: string, taskIds?: string[]): boolean;
   supplementActive(room: Room, text: string, missionId?: string): boolean;
   broadcast(method: string, params: Record<string, unknown>): void;
-  goalInfo?(sessionId: string): { capabilities: GoalCapabilities; goal: GoalSnapshot | null | undefined } | undefined;
-  bindNativeGoal?(sessionId: string, executionId: string, objective: string): void;
-  nativeGoalOwner?(sessionId: string): string | undefined;
-  releaseNativeGoal?(sessionId: string, executionId: string): void;
-  controlNativeGoal?(sessionId: string, action: GoalAction, objective?: string): Promise<void>;
-  supplementNativeGoal?(sessionId: string, text: string): Promise<boolean | "recorded" | "queued" | "delivered">;
 };
 
 const META_KEY = "missions.v1";
@@ -286,24 +273,17 @@ function validateRecord(raw: unknown): MissionRecord {
   }
   if (num(m.anchorRowId) !== undefined) inner.anchorRowId = num(m.anchorRowId);
   if (m.execution !== undefined) {
-    const e = m.execution as MissionExecution;
+    const e = m.execution as Record<string, unknown>;
     if (!e || typeof e.id !== "string" || !e.id || typeof e.sessionId !== "string" || !e.sessionId ||
-        !["native-goal", "prompt", "hub"].includes(e.mode) || !Array.isArray(e.actions) ||
-        e.actions.some((a) => !["set", "pause", "resume", "clear"].includes(a)) ||
-        (e.mode === "native-goal" && (typeof e.objective !== "string" || !e.objective.trim())))
+        !["native-goal", "prompt", "hub"].includes(String(e.mode)))
       throw new Error("mission record: invalid execution");
-    const goal = e.goal === null ? null : goalSnapshot(e.goal);
-    if (e.goal !== undefined && goal === undefined) throw new Error("mission record: invalid native goal snapshot");
+    // 旧 native-goal 迁移：控制面已废——mode 记 prompt（native 单后端本质就是单 prompt 执行），
+    // goal/actions/objective/stopConfirmed/desiredState/reason 等 native 残留字段全部剥除
     inner.execution = {
-      id: e.id, mode: e.mode, sessionId: e.sessionId, actions: [...e.actions],
-      ...(typeof e.objective === "string" ? { objective: e.objective } : {}),
-      ...(goal !== undefined ? { goal } : {}),
-      ...(typeof e.reason === "string" ? { reason: e.reason } : {}),
-      ...(typeof e.stopConfirmed === "boolean" ? { stopConfirmed: e.stopConfirmed } : {}),
-      ...(e.desiredState === "running" || e.desiredState === "stopped" ? { desiredState: e.desiredState } : {}),
+      id: e.id as string,
+      mode: e.mode === "hub" ? "hub" : "prompt",
+      sessionId: e.sessionId as string,
     };
-    if (e.mode === "native-goal" && (e.desiredState === "stopped" ||
-        (!e.stopConfirmed && inner.status === "closed"))) inner.stopRequested = true;
   }
   return inner;
 }
@@ -341,7 +321,7 @@ function snapshot(m: MissionRecord): MissionSnapshot {
   if (m.reasonCode !== undefined) s.reasonCode = m.reasonCode;
   if (m.boundSessionId !== undefined) s.boundSessionId = m.boundSessionId;
   if (m.sourceId !== undefined) s.sourceId = m.sourceId;
-  if (m.execution) s.execution = { ...m.execution, actions: [...m.execution.actions], ...(m.execution.goal ? { goal: { ...m.execution.goal } } : {}) };
+  if (m.execution) s.execution = { ...m.execution };
   return s;
 }
 
@@ -370,7 +350,6 @@ export class MissionManager {
   private sources = new Map<string, string>();
   private sourcesDirty = false;
   private sourcesCorrupt = false;
-  private stoppingGoals = new Set<string>();
   private retryScheduled = new Set<string>();
   private flowSigs = new Map<string, string>();
   private restoreDone = true;
@@ -433,8 +412,7 @@ export class MissionManager {
   /** 终态 mission 惰性清理：随 persist 执行——保留最近 TERMINAL_KEEP 条，
    * 且任何超过 TERMINAL_TTL_MS 的终态一律清除。只碰 closed，活跃消费路径不受影响 */
   private sweepTerminal(now: number): void {
-    const terminal = [...this.missions.values()].filter((m) => TERMINAL.has(m.status) &&
-      (m.execution?.mode !== "native-goal" || m.execution.stopConfirmed === true));
+    const terminal = [...this.missions.values()].filter((m) => TERMINAL.has(m.status));
     terminal.sort((a, b) => (b.finishedAt ?? b.updatedAt) - (a.finishedAt ?? a.updatedAt));
     for (const [i, m] of terminal.entries()) {
       const at = m.finishedAt ?? m.updatedAt;
@@ -456,7 +434,7 @@ export class MissionManager {
       this.sourcesDirty = false;
     }
     // 只落公共快照字段：dispatching/stopRequested 等 in-flight 簿记是内存态，
-    // 重启经 reconcile 重建或终止，持久化它们只会产生半真半假的恢复输入
+    // 重启经 reconcile 重建或终止，持久化它们只会产生半真半假的恢复输入。
     this.deps.store.setMeta(
       META_KEY,
       JSON.stringify([...this.missions.values()].map((m) => snapshot(m))),
@@ -731,65 +709,17 @@ export class MissionManager {
       if (this.deps.isBusy(mem.sessionId)) throw new Error(`member busy: ${mem.name}`);
     }
     const single = room.members.length === 1 && room.mode === "mention";
-    let native = single ? this.deps.goalInfo?.(m.ownerSessionId) : undefined;
-    if (native) {
-      const other = [...this.missions.values()].find((x) => x.id !== m.id &&
-        x.execution?.mode === "native-goal" && x.execution.sessionId === m.ownerSessionId &&
-        (this.deps.nativeGoalOwner?.(m.ownerSessionId) === x.execution.id ||
-          ((x.acceptance !== undefined || x.reasonCode === "closed-for-rework") && native?.goal?.objective === x.execution.objective)));
-      const replaceable = other?.acceptance !== undefined ||
-        (other?.reasonCode === "closed-for-rework" && m.parentMissionId === other.id);
-      if (replaceable && native.goal?.status === "complete" &&
-          native.goal.objective === other.execution?.objective) {
-        m.dispatching = true;
-        try {
-          this.deps.bindNativeGoal!(m.ownerSessionId, other.execution!.id, other.execution!.objective!);
-          await this.deps.controlNativeGoal!(m.ownerSessionId, "clear");
-          other.execution!.stopConfirmed = true;
-          this.deps.releaseNativeGoal?.(m.ownerSessionId, other.execution!.id);
-          this.commit(other);
-        } finally { m.dispatching = false; }
-        if ((m.status as MissionStatus) !== "draft") return snapshot(m);
-        native = this.deps.goalInfo?.(m.ownerSessionId);
-      } else if (other) throw new Error(`session already occupied by native goal mission ${other.id}`);
-      if (!native || native.goal === undefined) throw new Error("native goal state is not synchronized");
-      if (native.goal !== null) throw new Error("native goal already exists");
-      if (!this.deps.bindNativeGoal || !this.deps.controlNativeGoal) throw new Error("native goal integration unavailable");
-    }
     m.baselineFlowId = preFlow?.flowId;
     m.startedAt = Date.now();
     m.finishedAt = undefined;
     m.error = undefined;
     m.dispatching = true;
     m.execution = {
-      id: `gx_${randomUUID()}`, sessionId: m.ownerSessionId, actions: [...(native?.capabilities.actions ?? [])],
-      mode: native ? "native-goal" : single ? "prompt" : "hub",
-      ...(native ? { stopConfirmed: false, desiredState: "running" as const } : { reason: single ? "native-goal-unavailable" : "hub-collaboration" }),
+      id: `gx_${randomUUID()}`, sessionId: m.ownerSessionId,
+      mode: single ? "prompt" : "hub",
     };
-    if (native) m.execution.objective = `${missionPrompt(m)}\n\nExecution: ${m.execution.id}`;
     this.transition(m, "active");
     this.commit(m);
-    if (native) {
-      const execution = m.execution;
-      try {
-        this.deps.bindNativeGoal!(execution.sessionId, execution.id, execution.objective!);
-        await this.deps.controlNativeGoal!(execution.sessionId, "set", execution.objective);
-        m.dispatching = false;
-        if (m.stopRequested) await this.cancelOwnWork(m);
-        else this.syncNativeGoal(m, this.deps.goalInfo?.(execution.sessionId)?.goal);
-        return this.commit(m);
-      } catch (e) {
-        m.dispatching = false;
-        m.stopRequested = true;
-        execution.desiredState = "stopped";
-        m.error = String(e);
-        this.transition(m, "closed", "native-goal-start-failed");
-        this.commit(m);
-        await this.cancelOwnWork(m);
-        this.commit(m);
-        throw e;
-      }
-    }
     let result: ModeResult;
     try {
       result = await this.deps.dispatch(room, m.goal, { note: missionPrompt(m), missionId: m.id, goal: m.goal, acceptanceCriteria: [...m.acceptanceCriteria] });
@@ -832,32 +762,6 @@ export class MissionManager {
 
   private async cancelOwnWork(m: MissionRecord): Promise<void> {
     const errors: string[] = [];
-    const execution = m.execution;
-    if (execution?.mode === "native-goal") {
-      if (execution.stopConfirmed || this.stoppingGoals.has(execution.id)) return;
-      this.stoppingGoals.add(execution.id);
-      execution.desiredState = "stopped";
-      m.stopRequested = true;
-      try {
-        const info = this.deps.goalInfo?.(execution.sessionId);
-        if (info?.goal && info.goal.objective !== execution.objective) {
-          execution.stopConfirmed = true;
-          this.deps.releaseNativeGoal?.(execution.sessionId, execution.id);
-          return;
-        }
-        this.deps.bindNativeGoal?.(execution.sessionId, execution.id, execution.objective!);
-        await this.deps.controlNativeGoal!(execution.sessionId, "clear");
-        execution.goal = info?.goal?.status === "complete" ? info.goal : null;
-        execution.stopConfirmed = true;
-        this.deps.releaseNativeGoal?.(execution.sessionId, execution.id);
-      } catch (e) {
-        execution.stopConfirmed = false;
-        m.error = `native goal cancellation not confirmed: ${String(e)}`;
-      } finally {
-        this.stoppingGoals.delete(execution.id);
-      }
-      return;
-    }
     const flow = this.flowOf(m.roomId);
     const flowId = flow?.flowId;
     if (m.flowId && flowId === m.flowId && this.deps.hasActiveFlow(m.roomId)) {
@@ -886,21 +790,13 @@ export class MissionManager {
   async stop(id: string, reason?: string): Promise<MissionSnapshot> {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status === "closed") {
-      if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
-        await this.cancelOwnWork(m);
-        return this.commit(m);
-      }
-      return snapshot(m);
-    }
+    if (m.status === "closed") return snapshot(m);
     const wasActive = m.status === "active";
     m.stopRequested = true;
-    if (m.execution?.mode === "native-goal") m.execution.desiredState = "stopped";
     this.transition(m, "closed", "user-stopped");
     this.commit(m);
-    if (!wasActive && m.execution?.mode !== "native-goal") return snapshot(m);
+    if (!wasActive) return snapshot(m);
     await this.cancelOwnWork(m);
-    if (m.execution?.mode === "native-goal") return this.commit(m);
     if (m.error) this.commit(m);
     return snapshot(m);
   }
@@ -912,19 +808,6 @@ export class MissionManager {
   async delete(id: string, force = false): Promise<{ deleted: boolean }> {
     const m = this.missions.get(id);
     if (!m) return { deleted: true };
-    if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
-      if (m.status === "active" && !force)
-        throw new Error(`mission active: stop first (or force): ${m.status}`);
-      if (m.status === "review") throw new Error(`mission not deletable in status: ${m.status}`);
-      if (m.acceptance !== undefined && this.deps.isBusy(m.execution.sessionId)) throw new Error("session busy; cannot clean up a completed native goal");
-      m.stopRequested = true;
-      m.execution.desiredState = "stopped";
-      if (m.status === "active") this.transition(m, "closed", "user-stopped");
-      this.commit(m);
-      await this.cancelOwnWork(m);
-      this.commit(m);
-      if (!m.execution.stopConfirmed) throw new Error("native goal stop not confirmed; mission retained");
-    }
     if (m.status === "active") {
       if (!force) throw new Error(`mission active: stop first (or force): ${m.status}`);
       await this.cancelOwnWork(m);
@@ -941,14 +824,6 @@ export class MissionManager {
     let touched = false;
     for (const m of [...this.missions.values()]) {
       if (m.roomId !== roomId) continue;
-      if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
-        m.stopRequested = true;
-        m.execution.desiredState = "stopped";
-        if (!TERMINAL.has(m.status)) this.transition(m, "closed", "user-stopped");
-        this.commit(m);
-        await this.cancelOwnWork(m);
-        if (!m.execution.stopConfirmed) { this.commit(m); continue; }
-      }
       if (m.status === "active") {
         try { await this.cancelOwnWork(m); } catch { /* best effort */ }
       }
@@ -1136,122 +1011,7 @@ export class MissionManager {
     else this.transition(m, "review");
   }
 
-  private nativeRecord(sessionId: string): MissionRecord | undefined {
-    const owner = this.deps.nativeGoalOwner?.(sessionId);
-    return [...this.missions.values()].find((m) => m.execution?.mode === "native-goal" &&
-      m.execution.sessionId === sessionId && (owner ? m.execution.id === owner :
-        (m.status === "active" || (m.stopRequested && !m.execution.stopConfirmed))));
-  }
-
-  nativeMissionForSession(sessionId: string): MissionSnapshot | undefined {
-    const m = this.nativeRecord(sessionId);
-    return m ? snapshot(m) : undefined;
-  }
-
-  reservesSession(sessionId: string): boolean {
-    const m = this.nativeRecord(sessionId);
-    return !!m && (m.status === "active" ||
-      ((m.acceptance === undefined || m.stopRequested) && m.execution?.stopConfirmed === false));
-  }
-
-  private syncNativeGoal(m: MissionRecord, goal: GoalSnapshot | null | undefined): void {
-    const e = m.execution!;
-    e.actions = [...(this.deps.goalInfo?.(e.sessionId)?.capabilities.actions ?? [])];
-    if (goal === undefined) {
-      this.transition(m, "active", "native-goal-reconnect");
-    } else if (goal && goal.objective !== e.objective) {
-      this.transition(m, "active", "native-goal-replaced");
-    } else {
-      e.goal = goal;
-      if (goal === null) {
-        if (m.status !== "review") this.transition(m, "active", "native-goal-cleared");
-      } else if (goal.status === "complete") {
-        if (!m.dispatching && !this.deps.isBusy(e.sessionId)) this.transition(m, "review");
-      } else if (goal.status === "active") {
-        if (m.reasonCode !== "native-goal-error") m.reasonCode = undefined;
-      } else {
-        this.transition(m, "active", `native-goal-${goal.status}`);
-      }
-    }
-  }
-
-  onNativeGoal(sessionId: string, goal: GoalSnapshot | null): void {
-    let m = this.nativeRecord(sessionId);
-    if (!m && goal) {
-      m = [...this.missions.values()].find((x) => x.execution?.mode === "native-goal" &&
-        x.execution.sessionId === sessionId && x.execution.objective === goal.objective &&
-        x.status === "active");
-      if (m) {
-        try { this.deps.bindNativeGoal?.(sessionId, m.execution!.id, m.execution!.objective!); } catch {}
-      }
-    }
-    if (!m) return;
-    if (m.stopRequested || TERMINAL.has(m.status)) {
-      if (m.stopRequested && !m.execution!.stopConfirmed && goal?.objective === m.execution!.objective &&
-          !this.stoppingGoals.has(m.execution!.id)) {
-        void this.cancelOwnWork(m).finally(() => this.commit(m!));
-      }
-      return;
-    }
-    const before = JSON.stringify([m.status, m.reasonCode, m.execution]);
-    this.syncNativeGoal(m, goal);
-    if (before !== JSON.stringify([m.status, m.reasonCode, m.execution])) this.commit(m);
-  }
-
-  onNativeGoalError(sessionId: string, executionId: string, message: string): void {
-    const m = this.nativeRecord(sessionId);
-    if (!m || m.execution?.id !== executionId) return;
-    m.execution.actions = [...(this.deps.goalInfo?.(sessionId)?.capabilities.actions ?? [])];
-    if (TERMINAL.has(m.status)) { this.commit(m); return; }
-    m.error = message;
-    this.transition(m, "active", "native-goal-error");
-    this.commit(m);
-  }
-
-  async goalControl(id: string, action: unknown): Promise<MissionSnapshot> {
-    const m = this.missions.get(id);
-    if (!m) throw new Error(`unknown mission: ${id}`);
-    const e = m.execution;
-    if (e?.mode !== "native-goal" || !["pause", "resume", "clear"].includes(String(action)) ||
-        !this.deps.goalInfo?.(e.sessionId)?.capabilities.actions.includes(action as GoalAction))
-      throw new Error(`native goal action unsupported: ${String(action)}`);
-    if (TERMINAL.has(m.status)) throw new Error(`mission not controllable: ${m.status}`);
-    if (action === "clear" && m.status === "active") return this.stop(id);
-    this.deps.bindNativeGoal?.(e.sessionId, e.id, e.objective!);
-    await this.deps.controlNativeGoal!(e.sessionId, action as GoalAction);
-    m.error = undefined;
-    if (action === "resume" && m.reasonCode === "native-goal-error") m.reasonCode = undefined;
-    this.syncNativeGoal(m, this.deps.goalInfo?.(e.sessionId)?.goal);
-    if (action === "clear") {
-      e.stopConfirmed = true;
-      this.deps.releaseNativeGoal?.(e.sessionId, e.id);
-    }
-    return this.commit(m);
-  }
-
-  submitForReview(id: string): MissionSnapshot {
-    const m = this.missions.get(id);
-    if (!m) throw new Error(`unknown mission: ${id}`);
-    const e = m.execution;
-    const goal = e ? this.deps.goalInfo?.(e.sessionId)?.goal : undefined;
-    if (e?.mode !== "native-goal" || m.status !== "active" ||
-        (goal !== null && goal?.status !== "complete") || this.deps.isBusy(e.sessionId))
-      throw new Error("native execution must be idle and complete or cleared before review");
-    this.transition(m, "review");
-    return this.commit(m);
-  }
-
   onTurnDone(sessionId: string, roomId: string | undefined, output: string): void {
-    const native = this.nativeRecord(sessionId);
-    if (native?.execution?.mode === "native-goal") {
-      if (native.status !== "active") return;
-      if (output.trim()) {
-        native.output = [native.output, output].filter(Boolean).join("\n\n").slice(-OUTPUT_CAP);
-      }
-      this.syncNativeGoal(native, this.deps.goalInfo?.(sessionId)?.goal);
-      this.commit(native);
-      return;
-    }
     const m = roomId ? this.activeFor(roomId) : undefined;
     if (!m) return;
     if (!this.ownsTurn(m, sessionId)) return;
@@ -1297,11 +1057,6 @@ export class MissionManager {
   }
 
   onTurnError(sessionId: string, roomId: string | undefined, message: string, context?: MissionTurnContext): void {
-    const native = this.nativeRecord(sessionId);
-    if (native?.execution?.mode === "native-goal") {
-      this.onNativeGoalError(sessionId, native.execution.id, message);
-      return;
-    }
     const m = roomId ? this.activeFor(roomId) : (context ? this.missions.get(context.missionId) : undefined);
     if (!m || (m.status as MissionStatus) !== "active") return;
     if (!this.ownsTurn(m, sessionId) && !(context && context.missionId === m.id)) return;
@@ -1318,27 +1073,8 @@ export class MissionManager {
   reconcile(): void {
     try {
       for (const m of this.missions.values()) {
-        const pendingStop = m.execution?.mode === "native-goal" && m.stopRequested && !m.execution.stopConfirmed;
-        if (m.status !== "active" && !pendingStop) continue;
+        if (m.status !== "active") continue;
         try {
-          if (m.execution?.mode === "native-goal") {
-            const e = m.execution;
-            const goal = this.deps.goalInfo?.(e.sessionId)?.goal;
-            if (goal?.objective === e.objective) this.deps.bindNativeGoal?.(e.sessionId, e.id, e.objective!);
-            if (pendingStop) {
-              if (goal === null || (goal && goal.objective !== e.objective)) {
-                e.stopConfirmed = true;
-                this.deps.releaseNativeGoal?.(e.sessionId, e.id);
-              } else if (goal?.objective === e.objective) {
-                void this.cancelOwnWork(m).finally(() => this.commit(m));
-              }
-              this.commit(m);
-              continue;
-            }
-            this.syncNativeGoal(m, goal);
-            this.commit(m);
-            continue;
-          }
           const flow = this.flowOf(m.roomId);
           const flowId = flow?.flowId;
           // 认领依据：mission 显式持有的 flowId 匹配，或 flow 打标 missionId 归属；
@@ -1369,7 +1105,6 @@ export class MissionManager {
     if (m.status !== "review") throw new Error(`accept requires review status: ${m.status}`);
     m.acceptance = { at: Date.now(), note: typeof note === "string" ? note.trim() : "" };
     this.transition(m, "closed");
-    if (m.execution?.mode === "native-goal") this.deps.releaseNativeGoal?.(m.execution.sessionId, m.execution.id);
     return this.commit(m);
   }
 
@@ -1417,12 +1152,6 @@ export class MissionManager {
     m.supplements.push({ id: `sp_${randomUUID().slice(0, 8)}`, at: Date.now(), text: t });
     m.updatedAt = Date.now();
     this.persist();
-    if (m.execution?.mode === "native-goal") {
-      try {
-        await this.deps.supplementNativeGoal?.(m.execution.sessionId, t);
-      } catch { /* best effort：合约已记录，执行侧吸收与否不追踪 */ }
-      return this.commit(m);
-    }
     const flowId = flow?.flowId;
     const bound = !!m.flowId && flowId === m.flowId && this.deps.hasActiveFlow(m.roomId);
     if (bound) {

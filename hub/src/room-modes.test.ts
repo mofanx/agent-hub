@@ -1837,4 +1837,103 @@ describe("严格回流门控", () => {
     const inner = manager as unknown as { promptRooms: Map<string, string> };
     assert.equal(inner.promptRooms.get("s1"), rAuto.roomId, "排队决策 prompt 应派发并登记");
   });
+
+  it("mention 斜杠直通：@成员+/cmd 纯净重组原文送达，@token 不泄漏入参", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create("slashR", room.members, "mention");
+    const sent: { sid: string; content: unknown }[] = [];
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { sent.push({ sid, content }); },
+      isBusy: () => false, cancel: async () => {},
+    };
+    const events: { method: string; params: Record<string, unknown> }[] = [];
+    const manager = new RoomModeManager(agent, rooms, (method, params) => events.push({ method, params }));
+    const res = await manager.handle(r, "@coder /goal write the spec", {});
+    assert.deepEqual(res.sent, ["s1"]);
+    assert.equal(sent.length, 1);
+    assert.equal(sent[0]!.sid, "s1");
+    assert.equal(sent[0]!.content, "/goal write the spec");
+    // params.targets 派发路径：文本内 @token 只路由不入参（与 /stop @成员 语法一致）
+    sent.length = 0;
+    const res2 = await manager.handle(r, "/goal write @somedoc spec", { params: { targets: ["s1"] } });
+    assert.deepEqual(res2.sent, ["s1"]);
+    assert.equal(sent[0]!.content, "/goal write spec", "重组命令不含 @token");
+    assert.equal(events.filter((e) => e.method === "room.notice").length, 0);
+  });
+
+  it("mention 斜杠直通：多 mention 各自收纯净命令，普通文本仍走包装", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create("slashR2", room.members, "mention");
+    const sent: { sid: string; content: unknown }[] = [];
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { sent.push({ sid, content }); },
+      isBusy: () => false, cancel: async () => {},
+    };
+    const manager = new RoomModeManager(agent, rooms, () => {});
+    const res = await manager.handle(r, "@coder /goal a @tester /login b", {});
+    assert.deepEqual(res.sent.sort(), ["s1", "s2"]);
+    assert.deepEqual(sent.map((s) => s.content).sort(), ["/goal a", "/login b"]);
+    // 普通 mention 文本仍走房间包装（[群聊 前缀包裹）
+    sent.length = 0;
+    await manager.handle(r, "@coder 写个单测", {});
+    const wrapped = String(sent[0]!.content);
+    assert.ok(wrapped.includes("写个单测"));
+    assert.ok(wrapped.includes("[群聊"), "普通文本经 buildPrompt 房间上下文包装");
+  });
+
+  it("mention 斜杠 busy：不入队直接 notice，无静默失效路径", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create("slashR3", room.members, "mention");
+    const sent: { sid: string; content: unknown }[] = [];
+    const busy = new Set<string>(["s1"]);
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { sent.push({ sid, content }); },
+      isBusy: (sid) => busy.has(sid), cancel: async () => {},
+    };
+    const events: { method: string; params: Record<string, unknown> }[] = [];
+    const manager = new RoomModeManager(agent, rooms, (method, params) => events.push({ method, params }));
+    const res = await manager.handle(r, "@coder /goal x", {});
+    assert.deepEqual(res.sent, []);
+    assert.deepEqual(res.skipped, [], "skipped 语义=已排队，斜杠未排队不得混入（上游会广播'消息已排队'）");
+    assert.equal(sent.length, 0, "busy 时斜杠不得发送");
+    const fu = (manager as unknown as { followUps: Map<string, unknown[]> }).followUps;
+    assert.equal(fu.get("s1")?.length ?? 0, 0, "busy 斜杠不得入队（drain 合并会埋掉）");
+    const n = events.find((e) => e.method === "room.notice");
+    assert.ok(n, "应广播 member-busy notice");
+    assert.equal((n!.params.meta as Record<string, unknown>)?.reasonCode, "member-busy");
+    assert.equal((n!.params.meta as Record<string, unknown>)?.type, "slash");
+    assert.equal((n!.params.meta as Record<string, unknown>)?.member, "coder");
+  });
+
+  it("非 mention 模式：conductor 房内 @成员+斜杠直走直通不进编排，mention 簇共享尾部命令", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create("slashC", room.members, "conductor", { conductorId: "s1" });
+    const sent: { sid: string; content: unknown }[] = [];
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { sent.push({ sid, content }); },
+      isBusy: () => false, cancel: async () => {},
+    };
+    const manager = new RoomModeManager(agent, rooms, () => {});
+    const res = await manager.handle(r, "@tester /goal x", {});
+    assert.deepEqual(res.sent, ["s2"]);
+    assert.deepEqual(sent, [{ sid: "s2", content: "/goal x" }], "conductor 模式下斜杠仍按直通语义纯净送达");
+    sent.length = 0;
+    const res2 = await manager.handle(r, "@coder @tester /login y", {});
+    assert.deepEqual(res2.sent.sort(), ["s1", "s2"], "mention 簇共享尾部命令时两者均为目标");
+    assert.deepEqual(sent.map((s) => s.content).sort(), ["/login y", "/login y"]);
+  });
+
+  it("mention 斜杠直通：/cmd @成员 x 形态按整文本命令重组，@token 不入参", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create("slashR4", room.members, "mention");
+    const sent: { sid: string; content: unknown }[] = [];
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { sent.push({ sid, content }); },
+      isBusy: () => false, cancel: async () => {},
+    };
+    const manager = new RoomModeManager(agent, rooms, () => {});
+    const res = await manager.handle(r, "/goal @tester x", {});
+    assert.deepEqual(res.sent, ["s2"]);
+    assert.deepEqual(sent, [{ sid: "s2", content: "/goal x" }]);
+  });
 });
