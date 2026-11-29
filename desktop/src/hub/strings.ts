@@ -313,6 +313,8 @@ export interface Strings {
   budgetStoppedDeadline: string;
   budgetNoticeCallLimit: string;
   budgetNoticeDeadline: string;
+  slashNoticeNeedsMention: string;
+  slashNoticeMemberBusy: string;
   conductorLabel: string;
   moderatorLabel: string;
   firstSpeakerLabel: string;
@@ -629,9 +631,9 @@ export interface Strings {
   missionOwner: string;
   missionOwnerAuto: string;
   missionGoal: string;
+  missionGoalTurnFmt: string;
   missionExecutionModes: Record<string, string>;
   missionNativeStatuses: Record<string, string>;
-  missionNativeActions: Record<string, string>;
   missionNativeReasons: Record<string, string>;
   missionCriteria: string;
   missionScope: string;
@@ -1066,6 +1068,8 @@ const zh: Strings = {
   budgetStoppedDeadline: "已达时长上限，流程已暂停",
   budgetNoticeCallLimit: "本轮已达调用上限，已停止追加工作。请检查现有结果后继续或重新发起任务。",
   budgetNoticeDeadline: "本轮已达时长上限，已停止追加工作。请检查现有结果后继续或重新发起任务。",
+  slashNoticeNeedsMention: "房间内的斜杠命令需要 @ 指定成员",
+  slashNoticeMemberBusy: "@%s 忙碌中，斜杠命令未送达，请到其会话或稍后重发",
   conductorLabel: "指挥家",
   moderatorLabel: "主持人",
   firstSpeakerLabel: "起始发言人",
@@ -1382,9 +1386,9 @@ const zh: Strings = {
   missionOwner: "负责人",
   missionOwnerAuto: "默认（指挥家/首成员）",
   missionGoal: "目标",
-  missionExecutionModes: { "native-goal": "后端原生目标", prompt: "普通提示词执行（后端未提供原生目标）", hub: "Hub 跨成员协作", unknown: "执行方式未记录" },
-  missionNativeStatuses: { active: "目标活跃", paused: "已暂停", blocked: "等待协助", limited: "达到限额", complete: "后端已完成，仍需人工验收", cleared: "后端目标已清除", unknown: "等待状态同步", stopping: "后端停止尚未确认" },
-  missionNativeActions: { pause: "暂停目标", resume: "恢复目标", clear: "清除后端目标", review: "提交人工验收", stop: "重试停止" },
+  missionGoalTurnFmt: "目标·第 %d 轮",
+  missionExecutionModes: { prompt: "提示词执行", hub: "Hub 跨成员协作", unknown: "执行方式未记录" },
+  missionNativeStatuses: { active: "目标进行中", complete: "目标完成", cleared: "目标已清除", unknown: "目标状态未知" },
   missionNativeReasons: { "native-goal-reconnect": "等待重连同步目标状态", "native-goal-replaced": "后端目标已被其他操作替换", "native-goal-cleared": "后端目标已清除，请确认执行结果", "native-goal-paused": "后端目标已暂停", "native-goal-blocked": "后端目标需要协助", "native-goal-limited": "后端目标已达到限额", "native-goal-error": "后端执行异常，需要处理", "native-goal-start-failed": "原生目标启动失败，未降级重跑" },
   missionCriteria: "验收标准（每行一条）",
   missionScope: "范围",
@@ -1819,6 +1823,8 @@ const en: Strings = {
   budgetStoppedDeadline: "Time limit reached; flow paused",
   budgetNoticeCallLimit: "The call limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task.",
   budgetNoticeDeadline: "The time limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task.",
+  slashNoticeNeedsMention: "Slash commands in a room need an @member to direct them",
+  slashNoticeMemberBusy: "@%s is busy — the slash command was not delivered. Send it in their session or retry later",
   conductorLabel: "Conductor",
   moderatorLabel: "Moderator",
   firstSpeakerLabel: "First speaker",
@@ -2135,9 +2141,9 @@ const en: Strings = {
   missionOwner: "Owner",
   missionOwnerAuto: "Default (conductor/first member)",
   missionGoal: "Goal",
-  missionExecutionModes: { "native-goal": "Backend native goal", prompt: "Ordinary prompt (native goals unavailable)", hub: "Hub multi-member coordination", unknown: "Execution mode not recorded" },
-  missionNativeStatuses: { active: "Goal active", paused: "Paused", blocked: "Needs assistance", limited: "Budget limit reached", complete: "Backend complete; human acceptance still required", cleared: "Backend goal cleared", unknown: "Awaiting state synchronization", stopping: "Backend stop not confirmed" },
-  missionNativeActions: { pause: "Pause goal", resume: "Resume goal", clear: "Clear backend goal", review: "Submit for human review", stop: "Retry stop" },
+  missionGoalTurnFmt: "Goal · turn %d",
+  missionExecutionModes: { prompt: "Prompt execution", hub: "Hub multi-member coordination", unknown: "Execution mode not recorded" },
+  missionNativeStatuses: { active: "Goal in progress", complete: "Goal complete", cleared: "Goal cleared", unknown: "Goal status unknown" },
   missionNativeReasons: { "native-goal-reconnect": "Awaiting goal state after reconnect", "native-goal-replaced": "The backend goal was replaced outside this mission", "native-goal-cleared": "Backend goal cleared; confirm the execution outcome", "native-goal-paused": "Backend goal paused", "native-goal-blocked": "Backend goal needs assistance", "native-goal-limited": "Backend goal reached its budget limit", "native-goal-error": "Backend execution needs attention", "native-goal-start-failed": "Native goal start failed; no prompt fallback was launched" },
   missionCriteria: "Acceptance criteria (one per line)",
   missionScope: "Scope",
@@ -2291,16 +2297,28 @@ export function missionReasonLabel(S: Strings, code: string): string {
   }
 }
 
-export function missionNativeActions(status: string, execution?: {
-  mode: string; actions: string[]; goal?: { status: string } | null; stopConfirmed?: boolean;
-}): string[] {
-  if (execution?.mode !== "native-goal" || !Array.isArray(execution.actions)) return [];
-  if (status === "closed") return execution.stopConfirmed === false && execution.actions.includes("clear") ? ["stop"] : [];
-  if (status === "review") return execution.goal && execution.actions.includes("clear") ? ["clear"] : [];
-  if (status !== "active") return [];
-  if (execution.goal === null) return ["review"];
-  if (execution.goal?.status === "active") return execution.actions.includes("pause") ? ["pause"] : [];
-  return ["paused", "blocked", "limited"].includes(execution.goal?.status ?? "") && execution.actions.includes("resume") ? ["resume"] : [];
+/** 工单卡 goal 联合：渲染期取 owner 会话实时快照，objective 前 40 字双向前缀匹配防串单，仅 active/running 投映 */
+export function missionGoalFor(
+  mission: { goal: string; ownerSessionId: string; execution?: { sessionId?: string } },
+  goals: Record<string, { status?: string; objective?: string; turns?: number } | undefined>,
+): { status?: string; objective?: string; turns?: number } | undefined {
+  const g = goals[mission.execution?.sessionId || mission.ownerSessionId];
+  if (!g || (g.status !== "active" && g.status !== "running")) return undefined;
+  const a = mission.goal.trim().slice(0, 40);
+  const b = (g.objective ?? "").trim().slice(0, 40);
+  return a && b && (a.startsWith(b) || b.startsWith(a)) ? g : undefined;
+}
+
+/** 观测式 goal 徽标文案：undefined→不渲染，null→已清除，active→目标·第 N 轮，其余→词表/未知；objective 作旁注 */
+export function missionGoalLabel(goal: { status?: string; turns?: number; objective?: string } | null | undefined, S: Strings): string | null {
+  if (goal === undefined) return null;
+  if (goal === null) return S.missionNativeStatuses.cleared;
+  const st = goal.status ?? "unknown";
+  const base = st === "active"
+    ? S.missionGoalTurnFmt.replace("%d", String((goal.turns ?? 0) + 1))
+    : S.missionNativeStatuses[st] ?? S.missionNativeStatuses.unknown;
+  const obj = goal.objective?.trim();
+  return obj ? `${base} · ${obj}` : base;
 }
 
 export function missionTaskStatusLabel(S: Strings, status: string): string {

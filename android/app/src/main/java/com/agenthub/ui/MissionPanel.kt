@@ -41,11 +41,51 @@ import com.agenthub.ChatViewModel
 import com.agenthub.ChatItem
 import com.agenthub.Mission
 import com.agenthub.RoomInfo
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
+
+/** 观测式 goal 徽标文案：null(无快照)→不渲染，JsonNull→已清除，active→目标·第 N 轮，其余→词表/未知 */
+fun goalBadgeLabel(goal: JsonElement?, S: Strings): String? = when (goal) {
+    null -> null
+    is JsonNull -> S.missionNativeStatuses.getValue("cleared")
+    is JsonObject -> {
+        val st = (goal["status"] as? JsonPrimitive)?.contentOrNull ?: "unknown"
+        val turns = (goal["turns"] as? JsonPrimitive)?.intOrNull ?: 0
+        val base = if (st == "active") String.format(S.missionGoalTurnFmt, turns + 1)
+            else S.missionNativeStatuses[st] ?: S.missionNativeStatuses.getValue("unknown")
+        val obj = (goal["objective"] as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
+        if (obj != null) "$base · $obj" else base
+    }
+    else -> null
+}
+
+/** 工单卡 goal 联合：渲染期取 owner 会话实时快照，objective 前 40 字双向前缀匹配防串单，仅 active/running 投映 */
+fun missionGoalSnap(m: Mission, sessionGoals: Map<String, JsonObject>): JsonObject? {
+    val sid = (m.execution?.get("sessionId") as? JsonPrimitive)?.contentOrNull ?: m.ownerSessionId
+    val g = sessionGoals[sid] ?: return null
+    val st = (g["status"] as? JsonPrimitive)?.contentOrNull
+    if (st != "active" && st != "running") return null
+    val obj = (g["objective"] as? JsonPrimitive)?.contentOrNull?.trim() ?: return null
+    val a = m.goal.trim().take(40)
+    val b = obj.take(40)
+    return if (a.isNotEmpty() && b.isNotEmpty() && (a.startsWith(b) || b.startsWith(a))) g else null
+}
+
+@Composable
+fun GoalChip(goal: JsonElement?, S: Strings) {
+    goalBadgeLabel(goal, S)?.let {
+        Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant,
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 private fun ownerName(room: RoomInfo?, sessionId: String): String =
     room?.members?.firstOrNull { it.first == sessionId }?.second ?: sessionId
@@ -316,30 +356,10 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                         )
                         Text("${S.missionCriteriaShort}: ${m.acceptanceCriteria.joinToString("；")}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         m.execution?.let { e ->
-                            val mode = (e["mode"] as? kotlinx.serialization.json.JsonPrimitive)?.content
+                            val mode = (e["mode"] as? JsonPrimitive)?.content
                             Text(S.missionExecutionModes[mode] ?: S.missionExecutionModes.getValue("unknown"), style = MaterialTheme.typography.bodySmall)
-                            if (mode == "native-goal") {
-                                val goalState = (e["goal"] as? kotlinx.serialization.json.JsonObject)?.get("status")?.jsonPrimitive?.content
-                                val stateKey = if (e["goal"] is kotlinx.serialization.json.JsonNull) "cleared" else goalState ?: "unknown"
-                                Text(S.missionNativeStatuses[stateKey] ?: S.missionNativeStatuses.getValue("unknown"), style = MaterialTheme.typography.bodySmall)
-                                val supported = (e["actions"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: emptyList()
-                                val unconfirmed = m.status == "closed" && (e["stopConfirmed"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull == false
-                                if (unconfirmed) Text(S.missionNativeStatuses.getValue("stopping"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
-                                val action = when {
-                                    unconfirmed && "clear" in supported -> "stop"
-                                    m.status == "review" && e["goal"] is kotlinx.serialization.json.JsonObject && "clear" in supported -> "clear"
-                                    m.status != "active" -> null
-                                    m.status == "active" && stateKey == "cleared" -> "review"
-                                    goalState == "active" && "pause" in supported -> "pause"
-                                    goalState in listOf("paused", "blocked", "limited") && "resume" in supported -> "resume"
-                                    else -> null
-                                }
-                                if (action != null) TextButton(enabled = !busy, onClick = {
-                                    busy = true
-                                    vm.controlMissionGoal(m.id, action) { busy = false }
-                                }) { Text(S.missionNativeActions.getValue(action)) }
-                            }
                         }
+                        GoalChip(missionGoalSnap(m, vm.sessionGoals), S)
                         m.reworkReason?.let { Text("${S.missionReworkReason}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
                         if (m.maxAutoRetries > 0 || m.autoRetryCount > 0) {
                             Text(String.format(S.missionAutoRetryCount, m.autoRetryCount, m.maxAutoRetries), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -780,6 +800,7 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 }
             }
             Text(goal, style = MaterialTheme.typography.bodySmall, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+            live?.let { GoalChip(missionGoalSnap(it, vm.sessionGoals), S) }
             if (criteria.isNotEmpty()) {
                 Text(
                     S.missionAnchorProgress.format(criteria.size),

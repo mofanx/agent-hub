@@ -435,7 +435,7 @@ export type ChatItem =
   sendError?: "context" | "expired";
   /** 工单派发产生的条目：气泡上展示归因标记 */
   missionId?: string }
-  | { kind: "system"; at?: number; historyId?: number; text: string; author: string; meta?: { type?: string; reasonCode?: string } }
+  | { kind: "system"; at?: number; historyId?: number; text: string; author: string; meta?: { type?: string; reasonCode?: string; member?: string } }
   | { kind: "assistant"; at?: number; historyId?: number; id: number; text: string; author: string; usage?: TokenUsage; quoteAuthor?: string; quoteText?: string; replyText?: string; /** 流式进行中：渲染层用轻量纯文本，turn 结束后完整 markdown 重排 */ streaming?: boolean; /** live 条目出生时见过的最大持久化 id：去重时只接受出生后落库的行，免疫时钟偏斜 */ birthHistoryId?: number }
   | { kind: "thought"; at?: number; historyId?: number; id: number; text: string; author: string; quoteAuthor?: string; quoteText?: string; streaming?: boolean; birthHistoryId?: number }
   | { kind: "tool"; at?: number; historyId?: number; toolCallId: string; title: string; status: string; author: string }
@@ -631,6 +631,14 @@ export interface AppConfig {
 
 export type MissionStatus = "draft" | "active" | "review" | "closed";
 
+/** 观测式 goal 快照（devin session_info_update._meta["cognition.ai/goal"] 经 hub session.goal 透传） */
+export interface SessionGoal {
+  objective: string;
+  status: string; // "active" | "complete" | "cleared" | "unknown"
+  id?: string;
+  turns?: number;
+}
+
 export interface MissionExecutionTarget {
   missionId: string;
   roomId: string;
@@ -662,9 +670,6 @@ export interface MissionInfo {
     id: string;
     mode: string;
     sessionId: string;
-    actions: string[];
-    goal?: { status: string; objective: string; tokensUsed?: number; tokenBudget?: number | null } | null;
-    stopConfirmed?: boolean;
   };
   status: MissionStatus;
   createdAt: number;

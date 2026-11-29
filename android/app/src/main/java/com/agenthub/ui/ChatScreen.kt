@@ -711,6 +711,9 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                     maxLines = 1,
                                 )
                             }
+                            vm.currentSession?.sessionId?.let { sid ->
+                                vm.sessionGoals[sid]?.let { g -> GoalChip(g, S) }
+                            }
                         }
                     }
                 },
@@ -2635,9 +2638,12 @@ private fun RawChatBubble(
     ) else Modifier
     when (item) {
         is ChatItem.System -> {
-            val sysText = when (item.text) {
-                "[room.budget:call-limit]" -> S.budgetNoticeCallLimit
-                "[room.budget:deadline]" -> S.budgetNoticeDeadline
+            val sysText = when {
+                item.text == "[room.budget:call-limit]" -> S.budgetNoticeCallLimit
+                item.text == "[room.budget:deadline]" -> S.budgetNoticeDeadline
+                item.text == "[room.slash:needs-mention]" -> S.slashNoticeNeedsMention
+                item.text.startsWith("[room.slash:member-busy|") ->
+                    S.slashNoticeMemberBusy.replace("%s", item.text.removePrefix("[room.slash:member-busy|").removeSuffix("]"))
                 else -> item.text
             }
             Box(

@@ -1111,6 +1111,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
     val taskLogs = mutableStateListOf<TaskLog>()
     val missions = mutableStateListOf<Mission>()
+    /** 观测式 goal 快照（sessionId→JsonObject）：session.goal 广播喂入，纯展示不驱动状态机 */
+    val sessionGoals = mutableStateMapOf<String, JsonObject>()
     /** hub 是否支持 mission.* API；探测失败（unknown method）保持 false 隐藏入口 */
     var missionSupported by mutableStateOf(false)
     var missionChecked by mutableStateOf(false)
@@ -3527,27 +3529,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     missionError = e.message ?: e.toString()
                     onDone(false)
                 }
-            }
-        }
-    }
-
-    fun controlMissionGoal(id: String, action: String, onDone: () -> Unit = {}) {
-        viewModelScope.launch {
-            val gen = missionConnectionGeneration
-            try {
-                val method = when (action) {
-                    "review" -> "mission.submitForReview"
-                    "stop" -> "mission.stop"
-                    else -> "mission.goalControl"
-                }
-                val result = hubCall(method, buildJsonObject { put("id", id); put("action", action) })
-                if (gen != missionConnectionGeneration) return@launch
-                upsertMission(parseMission(result["mission"]!!.jsonObject))
-                missionError = null
-            } catch (e: Exception) {
-                if (gen == missionConnectionGeneration) missionError = e.message ?: e.toString()
-            } finally {
-                if (gen == missionConnectionGeneration) onDone()
             }
         }
     }
@@ -7274,9 +7255,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (p["roomId"]!!.jsonPrimitive.content == currentRoom?.roomId) {
                     val meta = p["meta"] as? JsonObject
                     val reasonCode = meta?.get("reasonCode")?.jsonPrimitive?.contentOrNull
-                    val text = if (meta?.get("type")?.jsonPrimitive?.contentOrNull == "budget" &&
+                    val metaType = meta?.get("type")?.jsonPrimitive?.contentOrNull
+                    val text = if (metaType == "budget" &&
                         (reasonCode == "call-limit" || reasonCode == "deadline")) {
                         "[room.budget:$reasonCode]"
+                    } else if (metaType == "slash") {
+                        val member = meta!!["member"]?.jsonPrimitive?.contentOrNull
+                        if (member != null) "[room.slash:$reasonCode|$member]" else "[room.slash:$reasonCode]"
                     } else {
                         p["message"]!!.jsonPrimitive.content
                     }
@@ -7459,6 +7444,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     upsertMission(parseMission(raw))
                     // 锚条目经房史 append/updateEntry 同步——global 事件先到时轻拉尾部补显形
                     scheduleTailRecover()
+                } catch (_: Exception) {
+                }
+            }
+            "session.goal" -> {
+                try {
+                    val p = obj["params"]?.jsonObject ?: return
+                    val sid = (p["sessionId"] as? JsonPrimitive)?.contentOrNull ?: return
+                    val g = p["goal"] as? JsonObject
+                    if (g != null) sessionGoals[sid] = g else sessionGoals.remove(sid)
                 } catch (_: Exception) {
                 }
             }

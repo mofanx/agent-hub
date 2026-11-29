@@ -511,6 +511,8 @@ interface Strings {
     val budgetStoppedDeadline: String
     val budgetNoticeCallLimit: String
     val budgetNoticeDeadline: String
+    val slashNoticeNeedsMention: String
+    val slashNoticeMemberBusy: String
     val projectFiles: String
     val refresh: String
     val menu: String
@@ -561,9 +563,9 @@ interface Strings {
     val missionOwner: String
     val missionOwnerAuto: String
     val missionGoal: String
+    val missionGoalTurnFmt: String
     val missionExecutionModes: Map<String, String>
     val missionNativeStatuses: Map<String, String>
-    val missionNativeActions: Map<String, String>
     val missionNativeReasons: Map<String, String>
     val missionView: String
     val missionCriteria: String
@@ -1224,6 +1226,8 @@ object ZhStrings : Strings {
     override val budgetStoppedDeadline = "已达时长上限，流程已暂停"
     override val budgetNoticeCallLimit = "本轮已达调用上限，已停止追加工作。请检查现有结果后继续或重新发起任务。"
     override val budgetNoticeDeadline = "本轮已达时长上限，已停止追加工作。请检查现有结果后继续或重新发起任务。"
+    override val slashNoticeNeedsMention = "房间内的斜杠命令需要 @ 指定成员"
+    override val slashNoticeMemberBusy = "@%s 忙碌中，斜杠命令未送达，请到其会话或稍后重发"
     override val projectFiles = "项目文件"
     override val refresh = "刷新"
     override val menu = "菜单"
@@ -1274,9 +1278,9 @@ object ZhStrings : Strings {
     override val missionOwner = "负责人"
     override val missionOwnerAuto = "默认（指挥家/首成员）"
     override val missionGoal = "目标"
-    override val missionExecutionModes = mapOf("native-goal" to "后端原生目标", "prompt" to "普通提示词执行（后端未提供原生目标）", "hub" to "Hub 跨成员协作", "unknown" to "执行方式未记录")
-    override val missionNativeStatuses = mapOf("active" to "目标活跃", "paused" to "已暂停", "blocked" to "等待协助", "limited" to "达到限额", "complete" to "后端已完成，仍需人工验收", "cleared" to "后端目标已清除", "unknown" to "等待状态同步", "stopping" to "后端停止尚未确认")
-    override val missionNativeActions = mapOf("pause" to "暂停目标", "resume" to "恢复目标", "clear" to "清除后端目标", "review" to "提交人工验收", "stop" to "重试停止")
+    override val missionGoalTurnFmt = "目标·第 %d 轮"
+    override val missionExecutionModes = mapOf("prompt" to "提示词执行", "hub" to "Hub 跨成员协作", "unknown" to "执行方式未记录")
+    override val missionNativeStatuses = mapOf("active" to "目标进行中", "complete" to "目标完成", "cleared" to "目标已清除", "unknown" to "目标状态未知")
     override val missionNativeReasons = mapOf("native-goal-reconnect" to "等待重连同步目标状态", "native-goal-replaced" to "后端目标已被其他操作替换", "native-goal-cleared" to "后端目标已清除，请确认执行结果", "native-goal-paused" to "后端目标已暂停", "native-goal-blocked" to "后端目标需要协助", "native-goal-limited" to "后端目标已达到限额", "native-goal-error" to "后端执行异常，需要处理", "native-goal-start-failed" to "原生目标启动失败，未降级重跑")
     override val missionView = "查看工单"
     override val missionCriteria = "验收标准（每行一条）"
@@ -1937,6 +1941,8 @@ object EnStrings : Strings {
     override val budgetStoppedDeadline = "Time limit reached; flow paused"
     override val budgetNoticeCallLimit = "The call limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task."
     override val budgetNoticeDeadline = "The time limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task."
+    override val slashNoticeNeedsMention = "Slash commands in a room need an @member to direct them"
+    override val slashNoticeMemberBusy = "@%s is busy — the slash command was not delivered. Send it in their session or retry later"
     override val projectFiles = "Project files"
     override val refresh = "Refresh"
     override val menu = "Menu"
@@ -1987,9 +1993,9 @@ object EnStrings : Strings {
     override val missionOwner = "Owner"
     override val missionOwnerAuto = "Default (conductor/first member)"
     override val missionGoal = "Goal"
-    override val missionExecutionModes = mapOf("native-goal" to "Backend native goal", "prompt" to "Ordinary prompt (native goals unavailable)", "hub" to "Hub multi-member coordination", "unknown" to "Execution mode not recorded")
-    override val missionNativeStatuses = mapOf("active" to "Goal active", "paused" to "Paused", "blocked" to "Needs assistance", "limited" to "Budget limit reached", "complete" to "Backend complete; human acceptance still required", "cleared" to "Backend goal cleared", "unknown" to "Awaiting state synchronization", "stopping" to "Backend stop not confirmed")
-    override val missionNativeActions = mapOf("pause" to "Pause goal", "resume" to "Resume goal", "clear" to "Clear backend goal", "review" to "Submit for human review", "stop" to "Retry stop")
+    override val missionGoalTurnFmt = "Goal · turn %d"
+    override val missionExecutionModes = mapOf("prompt" to "Prompt execution", "hub" to "Hub multi-member coordination", "unknown" to "Execution mode not recorded")
+    override val missionNativeStatuses = mapOf("active" to "Goal in progress", "complete" to "Goal complete", "cleared" to "Goal cleared", "unknown" to "Goal status unknown")
     override val missionNativeReasons = mapOf("native-goal-reconnect" to "Awaiting goal state after reconnect", "native-goal-replaced" to "The backend goal was replaced outside this mission", "native-goal-cleared" to "Backend goal cleared; confirm the execution outcome", "native-goal-paused" to "Backend goal paused", "native-goal-blocked" to "Backend goal needs assistance", "native-goal-limited" to "Backend goal reached its budget limit", "native-goal-error" to "Backend execution needs attention", "native-goal-start-failed" to "Native goal start failed; no prompt fallback was launched")
     override val missionView = "View mission"
     override val missionCriteria = "Acceptance criteria (one per line)"

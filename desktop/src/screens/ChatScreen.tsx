@@ -36,7 +36,7 @@ import {
 } from "lucide-react";
 import { useHubStore, isLiveRoomControl } from "../hub/store";
 import { OutboxPanel } from "../components/OutboxPanel";
-import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionStatusLabel, type Strings } from "../hub/strings";
+import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionStatusLabel, missionGoalLabel, missionGoalFor, type Strings } from "../hub/strings";
 import type { ArtifactInfo, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
@@ -227,6 +227,9 @@ export function ChatScreen() {
       ? store.displayName(store.currentSession)
       : "";
   const activeSessionId = store.currentRoom?.activeSpeaker || store.currentSession?.sessionId || "";
+  const sessionGoalBadge = !store.currentRoom && store.currentSession
+    ? missionGoalLabel(store.sessionGoals[store.currentSession.sessionId], S)
+    : null;
   const contextUsage = activeSessionId ? store.sessionUsage[activeSessionId] : undefined;
   const quota = store.backendQuota;
   // caps 渲染契约：quota 优先读 caps.quota，caps/字段缺失回退旧 backendType=="devin" 判定；
@@ -1067,6 +1070,7 @@ export function ChatScreen() {
             ) : (
               <>
                 {subtitle && <div className="chat-subtitle">{subtitle}</div>}
+                {sessionGoalBadge && <div className="chat-usage">{sessionGoalBadge}</div>}
                 {contextUsage && <div className="chat-usage">{formatContextUsage(contextUsage, S)}</div>}
                 {quotaSummary && <div className="chat-usage">{quotaSummary}</div>}
               </>
@@ -2068,9 +2072,21 @@ const ChatMessage = memo(function ChatMessage({
             : item.text === "[room.budget:call-limit]"
               ? S.budgetNoticeCallLimit
               : item.text;
+      const slashText =
+        item.meta?.type === "slash"
+          ? item.meta.reasonCode === "member-busy"
+            ? S.slashNoticeMemberBusy.replace("%s", item.meta.member ?? "?")
+            : item.meta.reasonCode === "needs-mention"
+              ? S.slashNoticeNeedsMention
+              : budgetText
+          : item.text === "[room.slash:needs-mention]"
+            ? S.slashNoticeNeedsMention
+            : item.text.startsWith("[room.slash:member-busy|")
+              ? S.slashNoticeMemberBusy.replace("%s", item.text.slice("[room.slash:member-busy|".length, -1))
+              : budgetText;
       return (
         <div className={`message system ${currentMatchClass}`} onContextMenu={onContextMenu}>
-          <div className="text">{highlight ? highlightText(budgetText, highlight) : budgetText}</div>
+          <div className="text">{highlight ? highlightText(slashText, highlight) : slashText}</div>
           {menuEl}
           {selectModal}
         </div>
@@ -2929,6 +2945,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   // 懒查 404/失败 → 快照按已结束渲染，动作禁用
   const status = live?.status ?? (fetched === false ? "closed" : item.snapshot.status);
   const goal = live?.goal || item.snapshot.goal;
+  const goalBadge = live ? missionGoalLabel(missionGoalFor(live, store.sessionGoals), S) : null;
   const criteria = live
     ? live.acceptanceCriteria.map((text, i) => ({ index: i, text }))
     : item.snapshot.criteria;
@@ -2952,6 +2969,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
         <span className="decision-title">{missionStatusLabel(S, status)}</span>
       </div>
       <div className="decision-context">{goal}</div>
+      {goalBadge && <div className="decision-context">{goalBadge}</div>}
       {criteria.length > 0 && (
         <div className="decision-scope">
           <button className="secondary tiny" onClick={() => setExpanded((v) => !v)}>

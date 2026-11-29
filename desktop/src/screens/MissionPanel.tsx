@@ -2,7 +2,7 @@ import React, { useMemo, useState } from "react";
 import { MissionEvidence } from "./MissionEvidence";
 import { ChevronDown, ChevronRight, ExternalLink, Play, Square, Target } from "lucide-react";
 import { useHubStore } from "../hub/store";
-import { missionReasonLabel, missionStatusLabel, missionNativeActions, stringsFor, type Strings } from "../hub/strings";
+import { missionReasonLabel, missionStatusLabel, missionGoalLabel, missionGoalFor, stringsFor, type Strings } from "../hub/strings";
 import { FormRow } from "../components/FormRow";
 import type { DecisionInfo, MissionInfo, RoomInfo } from "../hub/types";
 
@@ -296,12 +296,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                   <span className="nav-sub">{S.missionCriteriaShort}: {m.acceptanceCriteria.join("；")}</span>
                   {m.execution && <div className="nav-sub">
                     {S.missionExecutionModes[m.execution.mode] ?? S.missionExecutionModes.unknown}
-                    {m.execution.mode === "native-goal" && <>
-                      {" · "}{S.missionNativeStatuses[m.execution.goal === null ? "cleared" : m.execution.goal?.status ?? "unknown"]}
-                      {m.status === "closed" && m.execution.stopConfirmed === false && <span className="mission-error"> · {S.missionNativeStatuses.stopping}</span>}
-                      {missionNativeActions(m.status, m.execution).map((action) => <button key={action} className="secondary" disabled={busy}
-                        onClick={() => void run(() => store.controlMissionGoal(m.id, action))}>{S.missionNativeActions[action]}</button>)}
-                    </>}
+                    {(() => { const l = missionGoalLabel(missionGoalFor(m, store.sessionGoals), S); return l ? ` · ${l}` : ""; })()}
                   </div>}
                   {m.reworkReason && <span className="nav-sub">{S.missionReworkReason}: {m.reworkReason}</span>}
                   {(m.maxAutoRetries > 0 || m.autoRetryCount > 0) && (

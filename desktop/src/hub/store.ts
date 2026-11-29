@@ -35,6 +35,7 @@ import type {
   SearchHit,
   SessionConfigOption,
   SessionCaps,
+  SessionGoal,
   SessionInfo,
   SkillInfo,
   SlashCommand,
@@ -145,6 +146,8 @@ interface State {
   scheduledTasks: ScheduledTask[];
   taskLogs: TaskLog[];
   missions: MissionInfo[];
+  /** 观测式 goal 快照（sessionId→快照）：session.goal 广播喂入，纯展示 */
+  sessionGoals: Record<string, SessionGoal>;
   /** hub 是否支持 mission.* API；探测失败（unknown method）保持 false 隐藏入口 */
   missionSupported: boolean;
   missionChecked: boolean;
@@ -350,7 +353,6 @@ interface Actions {
   promoteToMission(): void;
   startMission(id: string): Promise<void>;
   stopMission(id: string): Promise<void>;
-  controlMissionGoal(id: string, action: string): Promise<void>;
   deleteMission(id: string, force?: boolean): Promise<boolean>;
   fetchMission(id: string): Promise<MissionInfo | null>;
   acceptMission(id: string, note: string): Promise<boolean>;
@@ -1417,14 +1419,20 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const room = get().currentRoom;
         if (room && room.roomId === roomId) {
           const msg = String(params.message ?? "");
-          const metaRaw = params.meta as { type?: unknown; reasonCode?: unknown } | undefined;
+          const metaRaw = params.meta as { type?: unknown; reasonCode?: unknown; member?: unknown } | undefined;
           const meta =
             metaRaw && metaRaw.type === "budget"
               ? {
                   type: "budget",
                   ...(typeof metaRaw.reasonCode === "string" ? { reasonCode: metaRaw.reasonCode } : {}),
                 }
-              : undefined;
+              : metaRaw && metaRaw.type === "slash"
+                ? {
+                    type: "slash",
+                    ...(typeof metaRaw.reasonCode === "string" ? { reasonCode: metaRaw.reasonCode } : {}),
+                    ...(typeof metaRaw.member === "string" ? { member: metaRaw.member } : {}),
+                  }
+                : undefined;
           const next: ChatItem = { kind: "system", at: Date.now(), text: msg, author: "", ...(meta ? { meta } : {}) };
           set({ chatItems: [...get().chatItems, next] });
         }
@@ -1708,6 +1716,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const mission = parseMission(raw);
         missionRev++;
         set({ missions: upsertMission(get().missions, mission) });
+        break;
+      }
+      case "session.goal": {
+        const sid = params.sessionId as string | undefined;
+        if (!sid) break;
+        const next = { ...get().sessionGoals };
+        if (params.goal && typeof params.goal === "object") next[sid] = params.goal as SessionGoal;
+        else delete next[sid];
+        set({ sessionGoals: next });
         break;
       }
     }
@@ -2547,6 +2564,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     scheduledTasks: [],
     taskLogs: [],
     missions: [],
+    sessionGoals: {},
     missionSupported: false,
     missionChecked: false,
     missionLoading: false,
@@ -2814,6 +2832,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         pendingAttachments: [],
         fileUpdateAt: 0,
         missions: [],
+        sessionGoals: {},
         missionSupported: false,
         missionChecked: false,
         missionLoading: false,
@@ -2875,7 +2894,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
           historyCache: {}, historyCacheKeys: [], seenCache: {},
           missionFocusId: null, missionExecutionTarget: null,
           currentArtifacts: null, currentEvents: null, blackboard: null,
-          busyIds: [], memberStatus: {}, missions: [], pendingDecisions: [],
+          busyIds: [], memberStatus: {}, missions: [], sessionGoals: {}, pendingDecisions: [],
           searchGroups: [], searchResults: [], jumpToAt: null, jumpQuery: "",
           historySearchContext: false, screen: "sessions",
         });
@@ -5107,20 +5126,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (!client || !client.isConnected) return;
       try {
         const resp = await client.call("mission.start", { id });
-        if (get().client !== client) return;
-        const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
-        set({ missions: upsertMission(get().missions, mission), missionError: null });
-      } catch (e) {
-        if (get().client === client) set({ missionError: String(e) });
-      }
-    },
-
-    controlMissionGoal: async (id, action) => {
-      const client = get().client;
-      if (!client?.isConnected) return;
-      try {
-        const method = action === "review" ? "mission.submitForReview" : action === "stop" ? "mission.stop" : "mission.goalControl";
-        const resp = await client.call(method, { id, action });
         if (get().client !== client) return;
         const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
         set({ missions: upsertMission(get().missions, mission), missionError: null });
