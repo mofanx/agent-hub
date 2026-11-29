@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.dp
 import com.agenthub.ChatViewModel
 import com.agenthub.ChatItem
 import com.agenthub.Mission
-import com.agenthub.MissionReview
 import com.agenthub.RoomInfo
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.booleanOrNull
@@ -53,10 +52,9 @@ private fun ownerName(room: RoomInfo?, sessionId: String): String =
 
 @Composable
 private fun missionColor(status: String): androidx.compose.ui.graphics.Color = when (status) {
-    "running" -> MaterialTheme.colorScheme.primary
-    "failed" -> MaterialTheme.colorScheme.error
-    "waiting-user", "awaiting-acceptance" -> MaterialTheme.colorScheme.tertiary
-    "accepted" -> MaterialTheme.colorScheme.secondary
+    "active" -> MaterialTheme.colorScheme.primary
+    "review" -> MaterialTheme.colorScheme.tertiary
+    "closed" -> MaterialTheme.colorScheme.secondary
     else -> MaterialTheme.colorScheme.onSurfaceVariant
 }
 
@@ -112,102 +110,19 @@ private fun DecisionBlock(vm: ChatViewModel, S: Strings) {
     }
 }
 
-@Composable
-private fun ReviewBlock(m: Mission, vm: ChatViewModel, S: Strings) {
-    if (m.status != "awaiting-acceptance") return
-    var editIdx by remember { mutableStateOf<Int?>(null) }
-    var reviewBusy by remember { mutableStateOf(false) }
-    var verdict by remember { mutableStateOf("unverified") }
-    var note by rememberSaveable { mutableStateOf("") }
-    var picked by remember { mutableStateOf(setOf<String>()) }
-    val tasks = (m.flow?.get("tasks") as? kotlinx.serialization.json.JsonArray)
-        ?.mapNotNull { it as? kotlinx.serialization.json.JsonObject } ?: emptyList()
-    m.acceptanceCriteria.forEachIndexed { i, c ->
-        val rv = m.reviews.find { it.index == i }
-        Column(Modifier.padding(vertical = 4.dp)) {
-            Text(
-                "${i + 1}. $c  [${
-                    when (rv?.verdict) {
-                        "pass" -> S.missionReviewPass
-                        "fail" -> S.missionReviewFail
-                        else -> S.missionReviewUnverified
-                    }
-                }]",
-                style = MaterialTheme.typography.bodySmall,
-            )
-            rv?.let {
-                if (it.note.isNotEmpty() || it.taskIds.isNotEmpty()) {
-                    Text(
-                        "${it.note}${if (it.taskIds.isNotEmpty()) " · ${S.missionReviewTasks}: ${it.taskIds.joinToString(",")}" else ""}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
-            if (editIdx == i) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    listOf("unverified" to S.missionReviewUnverified, "pass" to S.missionReviewPass, "fail" to S.missionReviewFail).forEach { (v, l) ->
-                        TextButton(onClick = { verdict = v }) {
-                            Text(if (verdict == v) "● $l" else l)
-                        }
-                    }
-                }
-                OutlinedTextField(value = note, onValueChange = { note = it }, label = { Text(S.missionReviewNote) }, modifier = Modifier.fillMaxWidth())
-                if (tasks.isNotEmpty()) {
-                    Text(S.missionReviewTasks, style = MaterialTheme.typography.bodySmall)
-                    tasks.forEach { t ->
-                        val id = t["id"]?.jsonPrimitive?.contentOrNull ?: ""
-                        if (id.isNotEmpty()) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                androidx.compose.material3.Checkbox(
-                                    checked = picked.contains(id),
-                                    onCheckedChange = { picked = if (picked.contains(id)) picked - id else picked + id },
-                                )
-                                Text("$id ${t["status"]?.jsonPrimitive?.contentOrNull ?: ""}", style = MaterialTheme.typography.bodySmall)
-                            }
-                        }
-                    }
-                }
-                TextButton(
-                    onClick = {
-                        reviewBusy = true
-                        vm.reviewMission(m.id, i, verdict, picked.toList(), note) { ok ->
-                            reviewBusy = false
-                            if (ok) editIdx = null
-                        }
-                    },
-                    enabled = !reviewBusy && (verdict != "pass" || note.isNotBlank()),
-                ) { Text(S.missionReview) }
-            } else {
-                TextButton(onClick = {
-                    editIdx = i
-                    verdict = rv?.verdict ?: "unverified"
-                    note = rv?.note ?: ""
-                    picked = (rv?.taskIds ?: emptyList()).toSet()
-                }) { Text(S.missionReview) }
-            }
-        }
-    }
-}
-
-
-private val FILTERS = listOf("all", "active", "waiting", "risk", "acceptance", "closed")
+private val FILTERS = listOf("all", "active", "review", "closed")
 
 private fun filterLabel(S: Strings, k: String) = when (k) {
     "active" -> S.missionFilterActive
-    "waiting" -> S.missionFilterWaiting
-    "risk" -> S.missionFilterRisk
-    "acceptance" -> S.missionFilterAcceptance
+    "review" -> S.missionFilterAcceptance
     "closed" -> S.missionFilterClosed
     else -> S.missionFilterAll
 }
 
 private fun filterMatch(m: Mission, k: String) = when (k) {
-    "active" -> m.status == "running"
-    "waiting" -> m.status == "waiting-user"
-    "risk" -> m.status == "failed" || m.error != null
-    "acceptance" -> m.status == "awaiting-acceptance"
-    "closed" -> m.status in listOf("accepted", "stopped", "failed")
+    "active" -> m.status == "active"
+    "review" -> m.status == "review"
+    "closed" -> m.status == "closed"
     else -> true
 }
 
@@ -261,8 +176,8 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
     // 需我处理（待用户/待验收/失败）→ 执行中 → 草稿 → 其他；同档按 updatedAt 倒序
     val actionRank = { s: String ->
         when (s) {
-            "waiting-user", "awaiting-acceptance", "failed" -> 0
-            "running" -> 1
+            "review" -> 0
+            "active" -> 1
             "draft" -> 2
             else -> 3
         }
@@ -274,7 +189,7 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
     val filtered = if (focusId != null) missions.filter { it.id == focusId } else missions.filter { filterMatch(it, filter) }
     // 无活跃工单（执行中/待用户/待验收）时默认收起列表，可展开查看全部
     var expanded by rememberSaveable { mutableStateOf(false) }
-    val hasActive = missions.any { it.status in setOf("running", "waiting-user", "awaiting-acceptance") }
+    val hasActive = missions.any { it.status in setOf("active", "review") }
     val collapsed = !hasActive && !expanded && focusId == null
 
     Card(
@@ -361,14 +276,14 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                                     if (ok) { editId = null; showForm = false; goal = ""; criteria = ""; scopeText = ""; constraints = ""; maxAutoRetries = 0 }
                                 }
                             } else {
-                                vm.createMission(room.roomId, goal.trim(), ac, scopeText.trim(), lines(constraints), ownerId.ifBlank { null }, maxAutoRetries) { created ->
+                                vm.createMission(room.roomId, goal.trim(), ac, scopeText.trim(), lines(constraints), ownerId.ifBlank { null }, maxAutoRetries, start = true) { created ->
                                     busy = false
                                     if (created != null) { showForm = false; goal = ""; criteria = ""; scopeText = ""; constraints = ""; maxAutoRetries = 0 }
                                 }
                             }
                         },
                         enabled = !busy && goal.isNotBlank() && lines(criteria).isNotEmpty(),
-                    ) { Text(if (editId != null) S.missionEditContract else S.missionSaveDraft) }
+                    ) { Text(if (editId != null) S.missionEditContract else S.missionCreateAndStart) }
                 }
             }
             if (!collapsed) {
@@ -379,7 +294,6 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                 androidx.compose.runtime.key(m.id) {
                 val rm = rooms.firstOrNull { it.roomId == m.roomId }
                 var acceptNote by rememberSaveable(m.id) { mutableStateOf("") }
-                val allPassed = m.acceptanceCriteria.indices.all { i -> m.reviews.find { it.index == i }?.verdict == "pass" }
                 Card(
                     Modifier.fillMaxWidth().padding(vertical = 4.dp),
                     colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
@@ -409,13 +323,13 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                                 val stateKey = if (e["goal"] is kotlinx.serialization.json.JsonNull) "cleared" else goalState ?: "unknown"
                                 Text(S.missionNativeStatuses[stateKey] ?: S.missionNativeStatuses.getValue("unknown"), style = MaterialTheme.typography.bodySmall)
                                 val supported = (e["actions"] as? kotlinx.serialization.json.JsonArray)?.mapNotNull { (it as? kotlinx.serialization.json.JsonPrimitive)?.content } ?: emptyList()
-                                val unconfirmed = m.status in listOf("stopped", "failed") && (e["stopConfirmed"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull == false
+                                val unconfirmed = m.status == "closed" && (e["stopConfirmed"] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull == false
                                 if (unconfirmed) Text(S.missionNativeStatuses.getValue("stopping"), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
                                 val action = when {
                                     unconfirmed && "clear" in supported -> "stop"
-                                    m.status == "awaiting-acceptance" && e["goal"] is kotlinx.serialization.json.JsonObject && "clear" in supported -> "clear"
-                                    m.status !in listOf("running", "waiting-user") -> null
-                                    m.status == "waiting-user" && stateKey == "cleared" -> "review"
+                                    m.status == "review" && e["goal"] is kotlinx.serialization.json.JsonObject && "clear" in supported -> "clear"
+                                    m.status != "active" -> null
+                                    m.status == "active" && stateKey == "cleared" -> "review"
                                     goalState == "active" && "pause" in supported -> "pause"
                                     goalState in listOf("paused", "blocked", "limited") && "resume" in supported -> "resume"
                                     else -> null
@@ -432,12 +346,12 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                         }
                         if (m.supplements.isNotEmpty()) {
                             Text(
-                                "${S.missionSupplement}: ${m.supplements.joinToString("；") { "${it.text}(${if (it.delivery == "queued") S.missionQueued else if (it.delivered) S.missionDelivered else S.missionRecordedOnly})" }}",
+                                "${S.missionSupplement}: ${m.supplements.joinToString("；") { it.text }}",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                             )
                         }
-                        if (m.status == "awaiting-acceptance") {
+                        if (m.status == "review") {
                             Text(S.missionAwaitingHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
                         }
                         m.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
@@ -451,13 +365,6 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                             )
                         }
                         val execFlow = m.flow?.let { vm.parseMissionFlow(it, m.roomId) }
-                        if (execFlow == null && m.events.isNotEmpty()) {
-                            Text(
-                                "${S.missionExecSummary} · ${formatMissionTime(m.events.maxOf { it.at })}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                         if (execFlow != null) {
                             val ph = when (execFlow.phase) {
                                 "planning" -> S.phasePlanning
@@ -470,7 +377,7 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                                 "cancelled" -> S.phaseCancelled
                                 else -> execFlow.phase
                             }
-                            val lastAt = m.events.maxOfOrNull { it.at } ?: m.updatedAt
+                            val lastAt = m.updatedAt
                             Text(
                                 "${S.missionExecSummary}: $ph · ${S.flowProgressFmt.format(execFlow.progress.done, execFlow.progress.total, execFlow.progress.running, execFlow.progress.pending)}" +
                                     " · ${formatMissionTime(lastAt)}",
@@ -510,49 +417,12 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                             }
                         }
                         MissionEvidence(m, S)
-                        if (m.events.isNotEmpty()) {
-                            var showEvents by remember { mutableStateOf(false) }
-                            Text(
-                                "${S.missionEventsDetail} (${m.events.size})",
-                                Modifier.clickable { showEvents = !showEvents },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.primary,
-                            )
-                            if (showEvents) {
-                                m.events.sortedByDescending { it.at }.forEach { e ->
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        Text(
-                                            "${formatMissionTime(e.at)} [${missionEventLabel(S, e.kind)}] ${e.text}" +
-                                                (listOfNotNull(e.sessionId, e.taskId, e.phase?.let { missionPhaseStr(S, it) })
-                                                    .takeIf { it.isNotEmpty() }?.joinToString(" · ", prefix = " · ") ?: ""),
-                                            Modifier.weight(1f),
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                        if (e.flowId != null) {
-                                            TextButton(
-                                                onClick = { vm.openMissionExecution(m.id, event = e) },
-                                                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                            ) { Text(S.missionLocate, style = MaterialTheme.typography.labelSmall) }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if (m.status in listOf("accepted", "failed", "stopped") && m.reviews.any { it.verdict != "unverified" }) {
-                            m.acceptanceCriteria.forEachIndexed { i, c ->
-                                val rv = m.reviews.find { it.index == i }
-                                val vl = when (rv?.verdict) { "pass" -> S.missionReviewPass; "fail" -> S.missionReviewFail; else -> S.missionReviewUnverified }
-                                Text("${i + 1}. $c — $vl${rv?.note?.takeIf { it.isNotEmpty() }?.let { " · $it" } ?: ""}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            }
-                            m.acceptanceNote?.let { Text("${S.missionAcceptedNote}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                        ReviewBlock(m, vm, S)
-                        if (m.status == "awaiting-acceptance") {
-                            OutlinedTextField(value = acceptNote, onValueChange = { acceptNote = it }, label = { Text(S.missionReviewNote) }, modifier = Modifier.fillMaxWidth())
+                        m.acceptanceNote?.let { Text("${S.missionAcceptedNote}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                        if (m.status == "review") {
+                            OutlinedTextField(value = acceptNote, onValueChange = { acceptNote = it }, label = { Text(S.missionNoteOptional) }, modifier = Modifier.fillMaxWidth())
                             Button(
                                 onClick = { busy = true; vm.acceptMission(m.id, acceptNote) { ok -> busy = false; if (ok) acceptNote = "" } },
-                                enabled = allPassed && !busy,
+                                enabled = !busy,
                             ) { Text(S.missionAccept) }
                         }
                         androidx.compose.foundation.layout.FlowRow {
@@ -573,13 +443,13 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                             if (m.status == "draft") {
                                 TextButton(onClick = { confirmStop = m }, enabled = !busy) { Text(S.missionDraftClose, color = MaterialTheme.colorScheme.error) }
                             }
-                            if (m.status == "waiting-user" && (m.flow?.get("phase") as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull == "awaiting-retry") {
+                            if (m.status == "active" && m.reasonCode == "awaiting-retry") {
                                 TextButton(onClick = { busy = true; vm.retryMission(m.id) { busy = false } }, enabled = !busy) { Text(S.missionRetry) }
                             }
-                            if (m.status in listOf("running", "waiting-user", "awaiting-acceptance")) {
+                            if (m.status in listOf("active", "review")) {
                                 TextButton(onClick = { confirmStop = m }, enabled = !busy) { Text(S.missionStop, color = MaterialTheme.colorScheme.error) }
                             }
-                            if (m.status in listOf("running", "waiting-user")) {
+                            if (m.status == "active") {
                                 if (suppId == m.id) {
                                     OutlinedTextField(value = suppText, onValueChange = { suppText = it }, modifier = Modifier.fillMaxWidth())
                                     TextButton(onClick = { busy = true; vm.supplementMission(m.id, suppText) { ok -> busy = false; if (ok) { suppId = null; suppText = "" } } }, enabled = suppText.isNotBlank() && !busy) { Text(S.missionSupplement) }
@@ -587,7 +457,7 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
                                     TextButton(onClick = { suppId = m.id; suppText = "" }) { Text(S.missionSupplement) }
                                 }
                             }
-                            if (m.status in listOf("awaiting-acceptance", "failed", "stopped")) {
+                            if (m.status in listOf("review", "closed")) {
                                 if (reworkId == m.id) {
                                     OutlinedTextField(value = reworkNote, onValueChange = { reworkNote = it }, modifier = Modifier.fillMaxWidth(), label = { Text(S.missionReworkNote) })
                                     TextButton(onClick = { busy = true; vm.reworkMission(m.id, reworkNote) { ok -> busy = false; if (ok != null) { reworkId = null; reworkNote = "" } } }, enabled = reworkNote.isNotBlank() && !busy) { Text(S.missionRework) }
@@ -635,8 +505,8 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
         )
     }
     confirmDelete?.let { m ->
-        val active = m.status == "running" || m.status == "waiting-user"
-        val blocked = m.status == "awaiting-acceptance"
+        val active = m.status == "active"
+        val blocked = m.status == "review"
         AlertDialog(
             onDismissRequest = { confirmDelete = null },
             title = { Text(S.missionDelete) },
@@ -702,18 +572,6 @@ fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
 private fun formatMissionTime(at: Long): String =
     if (at <= 0) "" else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(at))
 
-
-private fun missionPhaseStr(S: Strings, phase: String): String = when (phase) {
-    "planning" -> S.phasePlanning
-    "awaiting-input" -> S.flowAwaitingInput
-    "working" -> S.phaseWorking
-    "reviewing" -> S.phaseReviewing
-    "summarizing" -> S.phaseSummarizing
-    "awaiting-retry" -> S.phaseAwaitingRetry
-    "done" -> S.phaseDone
-    "cancelled" -> S.phaseCancelled
-    else -> phase
-}
 
 
 private fun missionTaskStatusStr(S: Strings, status: String): String = when (status) {
@@ -785,7 +643,7 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
     // auto:true 草稿仅会话内自动执行；retries>0 / 已绑活跃工单 / 草稿缺必填 / 房场景 → 降级普通确认卡
     val autoRequested = runCatching { draft["auto"]?.jsonPrimitive?.booleanOrNull }.getOrNull() ?: false
     val boundActive = session?.let { s ->
-        vm.missions.any { it.boundSessionId == s.sessionId && it.status !in setOf("accepted", "stopped", "failed") }
+        vm.missions.any { it.boundSessionId == s.sessionId && it.status != "closed" }
     } ?: false
     val autoRun = autoRequested && room == null && session != null && retries == 0 &&
         !boundActive && goal.isNotBlank() && lines(criteria).isNotEmpty()
@@ -864,16 +722,6 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
                 TextButton(
                     enabled = !busy && goal.isNotBlank() && lines(criteria).isNotEmpty(),
                     onClick = {
-                        busy = true
-                        create(false) { m ->
-                            busy = false
-                            if (m != null) created = true
-                        }
-                    },
-                ) { Text(S.missionCreateConfirm) }
-                TextButton(
-                    enabled = !busy && goal.isNotBlank() && lines(criteria).isNotEmpty(),
-                    onClick = {
                         if (autoRun) { startApproved(); return@TextButton }
                         busy = true
                         create(true) { m ->
@@ -893,20 +741,21 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
 // ---- 房史工单锚卡（kind:"mission" 条目） ----
 
 /** 消息内联工单卡：锚定房史流；活态按 missionId join vm.missions，内嵌快照仅兜底。
- *  折叠默认：status+goal+「N/M 已验」+主按钮；展开见 criteria 明细（verdict/note 旁注 agent 报告）。
+ *  折叠默认：status+goal+「N 条标准」+主按钮；展开见 criteria 明细。
  *  验收=一次点击（附言可选收起），返工=chips+必填说明（说明即 worker 下段 prompt）。 */
 @Composable
 fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
     val live = vm.missions.firstOrNull { it.id == item.missionId }
-    val status = live?.status ?: item.status
+    var fetched by remember(item.missionId) { mutableStateOf<Boolean?>(null) }
+    androidx.compose.runtime.LaunchedEffect(item.missionId, live == null) {
+        if (live == null && fetched == null) vm.fetchMission(item.missionId) { fetched = it != null }
+    }
+    // 懒查 404/失败 → 快照按已结束渲染，动作禁用
+    val status = live?.status ?: (if (fetched == false) "closed" else item.status)
     val goal = live?.goal?.takeIf { it.isNotBlank() } ?: item.goal
     val criteria = if (live != null) {
-        live.acceptanceCriteria.mapIndexed { i, text ->
-            val rv = live.reviews.find { it.index == i }
-            ChatItem.MissionCriterion(i, text, rv?.verdict ?: "unverified", rv?.note ?: "")
-        }
+        live.acceptanceCriteria.mapIndexed { i, text -> ChatItem.MissionCriterion(i, text) }
     } else item.criteria
-    val passed = criteria.count { it.verdict == "pass" }
     var expanded by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var showNote by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var note by rememberSaveable(item.missionId) { mutableStateOf("") }
@@ -917,6 +766,7 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmStart by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
+    var cardError by remember(item.missionId) { mutableStateOf<String?>(null) }
     val canAct = live != null
 
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
@@ -925,24 +775,22 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 Text(S.missionSection, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 Spacer(Modifier.width(6.dp))
                 Text(missionStatusLabel(S, status), style = MaterialTheme.typography.labelSmall, color = missionColor(status))
+                live?.reasonCode?.let {
+                    Text("· ${missionReasonLabel(S, it)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
+                }
             }
             Text(goal, style = MaterialTheme.typography.bodySmall, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
             if (criteria.isNotEmpty()) {
                 Text(
-                    "${S.missionAnchorProgress.format(passed, criteria.size)} · ${S.missionSelfReport}",
+                    S.missionAnchorProgress.format(criteria.size),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.clickable { expanded = !expanded }.padding(vertical = 4.dp),
                 )
                 if (expanded) {
                     criteria.forEach { c ->
-                        val vl = when (c.verdict) {
-                            "pass" -> S.missionReviewPass
-                            "fail" -> S.missionReviewFail
-                            else -> S.missionReviewUnverified
-                        }
                         Text(
-                            "${c.index + 1}. ${c.text} — $vl${c.note.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""}",
+                            "${c.index + 1}. ${c.text}",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -950,10 +798,16 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 }
             }
             androidx.compose.foundation.layout.FlowRow {
-                if (status == "awaiting-acceptance") {
+                if (status == "review") {
                     Button(
                         enabled = canAct && !busy,
-                        onClick = { busy = true; vm.acceptMission(item.missionId, note.trim()) { busy = false } },
+                        onClick = {
+                            busy = true
+                            vm.acceptMission(item.missionId, note.trim()) { ok ->
+                                busy = false
+                                cardError = if (ok) null else vm.missionError
+                            }
+                        },
                     ) { Text(S.missionAccept) }
                     TextButton(onClick = { showRework = !showRework }, enabled = canAct) { Text(S.missionRework) }
                 }
@@ -963,7 +817,7 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 Box {
                     TextButton(onClick = { menu = true }) { Text(S.more) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (status in listOf("running", "waiting-user", "awaiting-acceptance") || live?.flowId != null) {
+                        if (status in listOf("active", "review") || live?.flowId != null) {
                             DropdownMenuItem(text = { Text(S.missionViewRoom) }, onClick = {
                                 menu = false; vm.openMissionExecution(item.missionId)
                             }, enabled = canAct)
@@ -971,12 +825,12 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                         DropdownMenuItem(text = { Text(S.missionSchedule) }, onClick = {
                             menu = false; vm.openMission(item.missionId)
                         }, enabled = canAct)
-                        if (status in listOf("awaiting-acceptance", "failed", "stopped")) {
+                        if (status in listOf("review", "closed")) {
                             DropdownMenuItem(text = { Text(S.missionRework) }, onClick = {
                                 menu = false; showRework = true
                             }, enabled = canAct)
                         }
-                        if (status in listOf("running", "waiting-user", "awaiting-acceptance")) {
+                        if (status in listOf("active", "review")) {
                             DropdownMenuItem(text = { Text(S.missionStop, color = MaterialTheme.colorScheme.error) }, onClick = {
                                 menu = false; confirmStop = true
                             }, enabled = canAct)
@@ -987,7 +841,7 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                     }
                 }
             }
-            if (status == "awaiting-acceptance") {
+            if (status == "review") {
                 if (!showNote) {
                     Text(
                         S.missionNoteOptional,
@@ -1003,6 +857,9 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                         modifier = Modifier.fillMaxWidth(),
                     )
                 }
+            }
+            cardError?.let {
+                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
             if (showRework) {
                 androidx.compose.foundation.layout.FlowRow {
@@ -1056,8 +913,8 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
         )
     }
     if (confirmDelete) {
-        val active = status == "running" || status == "waiting-user"
-        val blocked = status == "awaiting-acceptance"
+        val active = status == "active"
+        val blocked = status == "review"
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
             title = { Text(S.missionDelete) },

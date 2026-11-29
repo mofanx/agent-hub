@@ -515,7 +515,7 @@ export type MissionCardSnapshot = {
   goal: string;
   status: string;
   reasonCode?: string;
-  criteria: { index: number; text: string; verdict: string; note?: string }[];
+  criteria: { index: number; text: string }[];
 };
 
 /** 决策卡（kind:"decision" 房史条目的 text JSON）：permission/elicitation 统一审批 */
@@ -629,26 +629,7 @@ export interface AppConfig {
   last: { address: string; token: string } | null;
 }
 
-export type MissionStatus =
-  | "draft"
-  | "running"
-  | "waiting-user"
-  | "awaiting-acceptance"
-  | "accepted"
-  | "stopped"
-  | "failed";
-
-export interface MissionEvent {
-  id: string;
-  at: number;
-  kind: string;
-  text: string;
-  flowId?: string;
-  taskId?: string;
-  sessionId?: string;
-  dispatchedAt?: number;
-  phase?: string;
-}
+export type MissionStatus = "draft" | "active" | "review" | "closed";
 
 export interface MissionExecutionTarget {
   missionId: string;
@@ -660,21 +641,10 @@ export interface MissionExecutionTarget {
   nonce: number;
 }
 
-export interface MissionCriterionReview {
-  index: number;
-  verdict: "pass" | "fail" | "unverified";
-  taskIds: string[];
-  note: string;
-  source: "user";
-  at: number;
-}
-
 export interface MissionSupplement {
   id: string;
   at: number;
   text: string;
-  delivered: boolean;
-  delivery?: string;
 }
 
 export interface MissionInfo {
@@ -706,8 +676,6 @@ export interface MissionInfo {
   output?: string;
   error?: string;
   reasonCode?: string;
-  events: MissionEvent[];
-  reviews: MissionCriterionReview[];
   acceptance?: { at: number; note: string };
   supplements: MissionSupplement[];
   parentMissionId?: string;

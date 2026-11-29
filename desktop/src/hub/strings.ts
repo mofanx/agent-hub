@@ -636,7 +636,6 @@ export interface Strings {
   missionCriteria: string;
   missionScope: string;
   missionConstraints: string;
-  missionSaveDraft: string;
   missionStart: string;
   missionStop: string;
   missionStartConfirm: string;
@@ -650,11 +649,9 @@ export interface Strings {
   missionAwaitingHint: string;
   missionStatusDraft: string;
   missionStatusRunning: string;
-  missionStatusWaitingUser: string;
   missionStatusAwaitingAcceptance: string;
-  missionStatusAccepted: string;
-  missionStatusStopped: string;
   missionStatusFailed: string;
+  missionStatusClosed: string;
   missionReason: string;
   missionReasonAwaitingInput: string;
   missionReasonAwaitingRetry: string;
@@ -676,8 +673,6 @@ export interface Strings {
   missionCriteriaShort: string;
   missionFilterAll: string;
   missionFilterActive: string;
-  missionFilterWaiting: string;
-  missionFilterRisk: string;
   missionFilterAcceptance: string;
   missionFilterClosed: string;
   missionNew: string;
@@ -685,7 +680,6 @@ export interface Strings {
   promoteToMission: string;
   promoteDraftPrompt: string;
   promoteBoundExisting: string;
-  missionCreateConfirm: string;
   missionCreateAndStart: string;
   missionDismissDraft: string;
   missionCreatedOk: string;
@@ -693,7 +687,6 @@ export interface Strings {
   missionDeleteConfirm: string;
   missionDeleteActiveHint: string;
   missionDeleteBlocked: string;
-  missionReview: string;
   missionFieldOutput: string;
   missionFieldDiff: string;
   missionFieldBaseline: string;
@@ -720,8 +713,6 @@ export interface Strings {
   missionReviewPass: string;
   missionReviewFail: string;
   missionReviewUnverified: string;
-  missionReviewNote: string;
-  missionReviewTasks: string;
   missionAccept: string;
   missionRework: string;
   missionReworkNote: string;
@@ -740,17 +731,6 @@ export interface Strings {
   missionIsolatedCheck: string;
   missionExitZero: string;
   missionSnapshotStale: string;
-  missionDelivered: string;
-  missionRecordedOnly: string;
-  missionQueued: string;
-  missionEventLifecycle: string;
-  missionEventFlow: string;
-  missionEventOutput: string;
-  missionEventError: string;
-  missionEventReview: string;
-  missionEventRework: string;
-  missionEventSupplement: string;
-  missionEventsDetail: string;
   missionOutput: string;
   missionEvidenceDetail: string;
   missionCheckExitedZero: string;
@@ -1409,7 +1389,6 @@ const zh: Strings = {
   missionCriteria: "验收标准（每行一条）",
   missionScope: "范围",
   missionConstraints: "禁止事项（每行一条）",
-  missionSaveDraft: "保存草稿",
   missionStart: "启动",
   missionStop: "停止",
   missionStartConfirm: "确认启动该目标工作单？请核对目标、验收标准与范围，启动后将按房间现有协作模式派发执行。",
@@ -1423,11 +1402,9 @@ const zh: Strings = {
   missionAwaitingHint: "执行已结束，等待你人工验收",
   missionStatusDraft: "草稿",
   missionStatusRunning: "执行中",
-  missionStatusWaitingUser: "等待你答复",
   missionStatusAwaitingAcceptance: "待验收",
-  missionStatusAccepted: "已验收",
-  missionStatusStopped: "已停止",
   missionStatusFailed: "失败",
+  missionStatusClosed: "已结束",
   missionReason: "原因",
   missionReasonAwaitingInput: "等待你提供输入",
   missionReasonAwaitingRetry: "等待重试决策",
@@ -1449,8 +1426,6 @@ const zh: Strings = {
   missionCriteriaShort: "验收标准",
   missionFilterAll: "全部",
   missionFilterActive: "执行中",
-  missionFilterWaiting: "等我处理",
-  missionFilterRisk: "风险",
   missionFilterAcceptance: "待验收",
   missionFilterClosed: "已结束",
   missionNew: "新建目标",
@@ -1458,7 +1433,6 @@ const zh: Strings = {
   promoteToMission: "升级为目标",
   promoteDraftPrompt: "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。",
   promoteBoundExisting: "该会话已绑定进行中的目标工单",
-  missionCreateConfirm: "创建",
   missionCreateAndStart: "创建并启动",
   missionDismissDraft: "忽略",
   missionCreatedOk: "工单已创建",
@@ -1466,7 +1440,6 @@ const zh: Strings = {
   missionDeleteConfirm: "确认删除该目标工单？验收记录与轨迹将一并清除，不可恢复。",
   missionDeleteActiveHint: "该工单仍在执行中，删除将先停止在途任务。",
   missionDeleteBlocked: "当前状态不能直接删除，请先停止或完成验收。",
-  missionReview: "人工验收",
   missionFieldOutput: "输出",
   missionFieldDiff: "变更 diff",
   missionFieldBaseline: "基线",
@@ -1493,14 +1466,12 @@ const zh: Strings = {
   missionReviewPass: "通过",
   missionReviewFail: "不通过",
   missionReviewUnverified: "未核对",
-  missionReviewNote: "验收说明（通过必填）",
-  missionReviewTasks: "关联任务证据",
   missionAccept: "确认验收",
   missionRework: "返工",
   missionReworkNote: "返工原因（必填）",
   missionSupplement: "补充说明",
   missionSupplementHint: "补充已记录，当前在途执行不保证采纳；需要时停止后返工。",
-  missionAnchorProgress: "%d/%d 已验",
+  missionAnchorProgress: "%d 项验收标准",
   more: "更多",
   missionNoteOptional: "附言（可选）",
   missionReworkChipWrong: "结果不对",
@@ -1513,17 +1484,6 @@ const zh: Strings = {
   missionIsolatedCheck: "Hub 隔离检查",
   missionExitZero: "检查进程退出码 0（不代表该标准达标）",
   missionSnapshotStale: "快照已过期（工作区已被修改）",
-  missionDelivered: "已投递",
-  missionRecordedOnly: "仅记录",
-  missionQueued: "已排队，尚未确认送达",
-  missionEventLifecycle: "生命周期",
-  missionEventFlow: "编排",
-  missionEventOutput: "输出",
-  missionEventError: "错误",
-  missionEventReview: "验收",
-  missionEventRework: "返工",
-  missionEventSupplement: "补充",
-  missionEventsDetail: "技术详情",
   missionOutput: "输出摘要",
   missionEvidenceDetail: "证据详情",
   missionCheckExitedZero: "退出码 0",
@@ -2182,7 +2142,6 @@ const en: Strings = {
   missionCriteria: "Acceptance criteria (one per line)",
   missionScope: "Scope",
   missionConstraints: "Constraints (one per line)",
-  missionSaveDraft: "Save draft",
   missionStart: "Start",
   missionStop: "Stop",
   missionStartConfirm: "Start this mission? Review the goal, acceptance criteria and scope — it will be dispatched using the room's existing collaboration mode.",
@@ -2196,11 +2155,9 @@ const en: Strings = {
   missionAwaitingHint: "Execution finished, awaiting your manual acceptance",
   missionStatusDraft: "Draft",
   missionStatusRunning: "Running",
-  missionStatusWaitingUser: "Waiting for you",
   missionStatusAwaitingAcceptance: "Awaiting acceptance",
-  missionStatusAccepted: "Accepted",
-  missionStatusStopped: "Stopped",
   missionStatusFailed: "Failed",
+  missionStatusClosed: "Closed",
   missionReason: "Reason",
   missionReasonAwaitingInput: "Waiting for your input",
   missionReasonAwaitingRetry: "Awaiting retry decision",
@@ -2222,8 +2179,6 @@ const en: Strings = {
   missionCriteriaShort: "Acceptance criteria",
   missionFilterAll: "All",
   missionFilterActive: "Active",
-  missionFilterWaiting: "Needs me",
-  missionFilterRisk: "Risk",
   missionFilterAcceptance: "To accept",
   missionFilterClosed: "Closed",
   missionNew: "New mission",
@@ -2231,7 +2186,6 @@ const en: Strings = {
   promoteToMission: "Promote to goal",
   promoteDraftPrompt: "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3).",
   promoteBoundExisting: "This session already has an active mission",
-  missionCreateConfirm: "Create",
   missionCreateAndStart: "Create & start",
   missionDismissDraft: "Dismiss",
   missionCreatedOk: "Mission created",
@@ -2239,7 +2193,6 @@ const en: Strings = {
   missionDeleteConfirm: "Delete this mission? Acceptance records and history will be removed and cannot be recovered.",
   missionDeleteActiveHint: "This mission is still running — deleting will stop in-flight work first.",
   missionDeleteBlocked: "This mission cannot be deleted in its current state. Stop it or finish acceptance first.",
-  missionReview: "Manual review",
   missionFieldOutput: "Output",
   missionFieldDiff: "Diff",
   missionFieldBaseline: "Baseline",
@@ -2266,14 +2219,12 @@ const en: Strings = {
   missionReviewPass: "Pass",
   missionReviewFail: "Fail",
   missionReviewUnverified: "Unverified",
-  missionReviewNote: "Review note (required to pass)",
-  missionReviewTasks: "Linked task evidence",
   missionAccept: "Accept",
   missionRework: "Rework",
   missionReworkNote: "Rework reason (required)",
   missionSupplement: "Add supplement",
   missionSupplementHint: "Supplement recorded; in-flight execution is not guaranteed to adopt it — stop and rework if needed.",
-  missionAnchorProgress: "%d/%d verified",
+  missionAnchorProgress: "%d criteria",
   more: "More",
   missionNoteOptional: "Note (optional)",
   missionReworkChipWrong: "Wrong result",
@@ -2286,17 +2237,6 @@ const en: Strings = {
   missionIsolatedCheck: "Hub isolated check",
   missionExitZero: "Check process exited 0 (does not prove this criterion is met)",
   missionSnapshotStale: "Snapshot stale (workspace changed since)",
-  missionDelivered: "Delivered",
-  missionRecordedOnly: "Recorded only",
-  missionQueued: "Queued; delivery not yet confirmed",
-  missionEventLifecycle: "Lifecycle",
-  missionEventFlow: "Flow",
-  missionEventOutput: "Output",
-  missionEventError: "Error",
-  missionEventReview: "Review",
-  missionEventRework: "Rework",
-  missionEventSupplement: "Supplement",
-  missionEventsDetail: "Technical details",
   missionOutput: "Output summary",
   missionEvidenceDetail: "Evidence details",
   missionCheckExitedZero: "exit 0",
@@ -2326,12 +2266,9 @@ export function stringsFor(lang: string): Strings {
 export function missionStatusLabel(S: Strings, status: string): string {
   switch (status) {
     case "draft": return S.missionStatusDraft;
-    case "running": return S.missionStatusRunning;
-    case "waiting-user": return S.missionStatusWaitingUser;
-    case "awaiting-acceptance": return S.missionStatusAwaitingAcceptance;
-    case "accepted": return S.missionStatusAccepted;
-    case "stopped": return S.missionStatusStopped;
-    case "failed": return S.missionStatusFailed;
+    case "active": return S.missionStatusRunning;
+    case "review": return S.missionStatusAwaitingAcceptance;
+    case "closed": return S.missionStatusClosed;
     default: return status;
   }
 }
@@ -2349,6 +2286,7 @@ export function missionReasonLabel(S: Strings, code: string): string {
     case "flow-cancelled": return S.missionReasonFlowCancelled;
     case "interrupted-restart": return S.missionReasonInterruptedRestart;
     case "closed-for-rework": return S.missionReasonClosedForRework;
+    case "failed": return S.missionStatusFailed;
     default: return S.missionNativeReasons[code] ?? code;
   }
 }
@@ -2357,10 +2295,10 @@ export function missionNativeActions(status: string, execution?: {
   mode: string; actions: string[]; goal?: { status: string } | null; stopConfirmed?: boolean;
 }): string[] {
   if (execution?.mode !== "native-goal" || !Array.isArray(execution.actions)) return [];
-  if (status === "stopped" || status === "failed") return execution.stopConfirmed === false && execution.actions.includes("clear") ? ["stop"] : [];
-  if (status === "awaiting-acceptance") return execution.goal && execution.actions.includes("clear") ? ["clear"] : [];
-  if (status !== "running" && status !== "waiting-user") return [];
-  if (execution.goal === null) return status === "waiting-user" ? ["review"] : [];
+  if (status === "closed") return execution.stopConfirmed === false && execution.actions.includes("clear") ? ["stop"] : [];
+  if (status === "review") return execution.goal && execution.actions.includes("clear") ? ["clear"] : [];
+  if (status !== "active") return [];
+  if (execution.goal === null) return ["review"];
   if (execution.goal?.status === "active") return execution.actions.includes("pause") ? ["pause"] : [];
   return ["paused", "blocked", "limited"].includes(execution.goal?.status ?? "") && execution.actions.includes("resume") ? ["resume"] : [];
 }
@@ -2395,18 +2333,6 @@ export function missionCheckStatusLabel(S: Strings, status: string): string {
   }
 }
 
-export function missionEventKindLabel(S: Strings, kind: string): string {
-  switch (kind) {
-    case "lifecycle": return S.missionEventLifecycle;
-    case "flow": return S.missionEventFlow;
-    case "output": return S.missionEventOutput;
-    case "error": return S.missionEventError;
-    case "review": return S.missionEventReview;
-    case "rework": return S.missionEventRework;
-    case "supplement": return S.missionEventSupplement;
-    default: return kind;
-  }
-}
 
 export function toolStatusLabel(S: Strings, status: string): string {
   switch (status) {

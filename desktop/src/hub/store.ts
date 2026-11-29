@@ -24,7 +24,6 @@ import type {
   MissionExecutionTarget,
   MissionCreateInput,
   MissionStatus,
-  MissionCriterionReview,
   DecisionInfo,
   Attachment,
   RoomInfo,
@@ -353,7 +352,7 @@ interface Actions {
   stopMission(id: string): Promise<void>;
   controlMissionGoal(id: string, action: string): Promise<void>;
   deleteMission(id: string, force?: boolean): Promise<boolean>;
-  reviewMission(id: string, index: number, verdict: "pass" | "fail" | "unverified", taskIds: string[], note: string): Promise<boolean>;
+  fetchMission(id: string): Promise<MissionInfo | null>;
   acceptMission(id: string, note: string): Promise<boolean>;
   reworkMission(id: string, note: string): Promise<MissionInfo | null>;
   updateMissionContract(id: string, input: MissionCreateInput): Promise<MissionInfo | null>;
@@ -2341,35 +2340,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
       ...(typeof o.output === "string" ? { output: o.output } : {}),
       ...(typeof o.error === "string" ? { error: o.error } : {}),
       ...(typeof o.reasonCode === "string" ? { reasonCode: o.reasonCode } : {}),
-      events: Array.isArray(o.events)
-        ? (o.events as unknown[]).map((e) => {
-            const ev = e as Record<string, unknown>;
-            return {
-              id: String(ev.id ?? ""),
-              at: typeof ev.at === "number" ? ev.at : 0,
-              kind: String(ev.kind ?? ""),
-              text: String(ev.text ?? ""),
-              ...(typeof ev.flowId === "string" ? { flowId: ev.flowId } : {}),
-              ...(typeof ev.taskId === "string" ? { taskId: ev.taskId } : {}),
-              ...(typeof ev.sessionId === "string" ? { sessionId: ev.sessionId } : {}),
-              ...(typeof ev.dispatchedAt === "number" ? { dispatchedAt: ev.dispatchedAt } : {}),
-              ...(typeof ev.phase === "string" ? { phase: ev.phase } : {}),
-            };
-          })
-        : [],
-      reviews: Array.isArray(o.reviews)
-        ? (o.reviews as unknown[]).map((r) => {
-            const rv = r as Record<string, unknown>;
-            return {
-              index: typeof rv.index === "number" ? rv.index : 0,
-              verdict: (typeof rv.verdict === "string" ? rv.verdict : "unverified") as MissionCriterionReview["verdict"],
-              taskIds: strList(rv.taskIds),
-              note: typeof rv.note === "string" ? rv.note : "",
-              source: "user" as const,
-              at: typeof rv.at === "number" ? rv.at : 0,
-            };
-          })
-        : [],
       ...(typeof o.acceptance === "object" && o.acceptance !== null
         ? {
             acceptance: {
@@ -2385,8 +2355,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
               id: String(sp.id ?? ""),
               at: typeof sp.at === "number" ? sp.at : 0,
               text: String(sp.text ?? ""),
-              delivered: sp.delivered === true,
-              ...(typeof sp.delivery === "string" ? { delivery: sp.delivery } : {}),
             };
           })
         : [],
@@ -5114,7 +5082,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (!sess) return;
       const S = stringsFor(get().lang);
       if (get().missions.some((m) => m.boundSessionId === sess.sessionId &&
-          !["accepted", "stopped", "failed"].includes(m.status))) {
+          m.status !== "closed")) {
         set({ chatItems: [...get().chatItems, { kind: "system", at: Date.now(), text: S.promoteBoundExisting, author: "" }] });
         return;
       }
@@ -5188,18 +5156,17 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    reviewMission: async (id, index, verdict, taskIds, note) => {
+    fetchMission: async (id) => {
       const client = get().client;
-      if (!client || !client.isConnected) return false;
+      if (!client || !client.isConnected) return null;
       try {
-        const resp = await client.call("mission.review", { id, index, verdict, taskIds, note });
-        if (get().client !== client) return false;
+        const resp = await client.call("mission.get", { id });
+        if (get().client !== client) return null;
         const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
-        set({ missions: upsertMission(get().missions, mission), missionError: null });
-        return true;
-      } catch (e) {
-        if (get().client === client) set({ missionError: String(e) });
-        return false;
+        set({ missions: upsertMission(get().missions, mission) });
+        return mission;
+      } catch {
+        return null;
       }
     },
 

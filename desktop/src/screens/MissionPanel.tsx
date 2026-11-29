@@ -2,9 +2,9 @@ import React, { useMemo, useState } from "react";
 import { MissionEvidence } from "./MissionEvidence";
 import { ChevronDown, ChevronRight, ExternalLink, Play, Square, Target } from "lucide-react";
 import { useHubStore } from "../hub/store";
-import { missionEventKindLabel, missionReasonLabel, missionStatusLabel, missionTaskStatusLabel, missionNativeActions, stringsFor, type Strings } from "../hub/strings";
+import { missionReasonLabel, missionStatusLabel, missionNativeActions, stringsFor, type Strings } from "../hub/strings";
 import { FormRow } from "../components/FormRow";
-import type { DecisionInfo, MissionCriterionReview, MissionInfo, RoomInfo } from "../hub/types";
+import type { DecisionInfo, MissionInfo, RoomInfo } from "../hub/types";
 
 function ownerName(room: RoomInfo | undefined, sessionId: string): string {
   return room?.members.find((m) => m[0] === sessionId)?.[1] ?? sessionId;
@@ -93,122 +93,13 @@ function DecisionSection() {
   );
 }
 
-function taskSummary(t: Record<string, unknown>, S: Strings): string {
-  const bits: string[] = [];
-  if (typeof t.status === "string") bits.push(missionTaskStatusLabel(S, String(t.status)));
-  if (typeof t.output === "string" && t.output) bits.push(t.output.slice(0, 100));
-  return bits.join(" · ");
-}
-
-function ReviewBlock({ mission, onReview }: {
-  mission: MissionInfo;
-  onReview: (index: number, verdict: MissionCriterionReview["verdict"], taskIds: string[], note: string) => Promise<boolean>;
-}) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
-  const tasks = Array.isArray(mission.flow?.tasks)
-    ? (mission.flow.tasks as Record<string, unknown>[])
-    : [];
-  const [editIdx, setEditIdx] = useState<number | null>(null);
-  const [verdict, setVerdict] = useState<MissionCriterionReview["verdict"]>("unverified");
-  const [note, setNote] = useState("");
-  const [taskIds, setTaskIds] = useState<string[]>([]);
-  const [reviewBusy, setReviewBusy] = useState(false);
-  if (mission.status !== "awaiting-acceptance") return null;
-  return (
-    <div className="mission-review">
-      {mission.acceptanceCriteria.map((c, i) => {
-        const rv = mission.reviews.find((r) => r.index === i);
-        const editing = editIdx === i;
-        return (
-          <div key={i} className="mission-review-row">
-            <span className="nav-title">
-              {i + 1}. {c}{" "}
-              <span className={`mission-status mission-status-${rv?.verdict === "pass" ? "accepted" : rv?.verdict === "fail" ? "failed" : "draft"}`}>
-                {rv?.verdict === "pass" ? S.missionReviewPass : rv?.verdict === "fail" ? S.missionReviewFail : S.missionReviewUnverified}
-              </span>
-            </span>
-            {rv && (rv.note || rv.taskIds.length > 0) && (
-              <span className="nav-sub">
-                {rv.note}
-                {rv.taskIds.length > 0 ? ` · ${S.missionReviewTasks}: ${rv.taskIds.join(",")}` : ""}
-              </span>
-            )}
-            {editing ? (
-              <div className="mission-review-edit">
-                <select value={verdict} onChange={(e) => setVerdict(e.target.value as MissionCriterionReview["verdict"])}>
-                  <option value="unverified">{S.missionReviewUnverified}</option>
-                  <option value="pass">{S.missionReviewPass}</option>
-                  <option value="fail">{S.missionReviewFail}</option>
-                </select>
-                <input
-                  placeholder={S.missionReviewNote}
-                  value={note}
-                  onChange={(e) => setNote(e.target.value)}
-                />
-                {tasks.length > 0 && (
-                  <div className="mission-task-ids">
-                    {tasks.map((t) => {
-                      const id = String(t.id ?? "");
-                      const checked = taskIds.includes(id);
-                      return (
-                        <label key={id} className="nav-sub">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() =>
-                              setTaskIds(checked ? taskIds.filter((x) => x !== id) : [...taskIds, id])
-                            }
-                          />
-                          {id} {taskSummary(t, S)}
-                        </label>
-                      );
-                    })}
-                  </div>
-                )}
-                <button
-                  className="primary"
-                  disabled={reviewBusy || (verdict === "pass" && !note.trim())}
-                  onClick={() => {
-                    setReviewBusy(true);
-                    void onReview(i, verdict, taskIds, note)
-                      .then((ok) => { if (ok) setEditIdx(null); })
-                      .finally(() => setReviewBusy(false));
-                  }}
-                >
-                  {S.missionReview}
-                </button>
-              </div>
-            ) : (
-              <button
-                className="secondary"
-                onClick={() => {
-                  setEditIdx(i);
-                  setVerdict(rv?.verdict ?? "unverified");
-                  setNote(rv?.note ?? "");
-                  setTaskIds(rv?.taskIds ?? []);
-                }}
-              >
-                {S.missionReview}
-              </button>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-
-type FilterKey = "all" | "active" | "waiting" | "risk" | "acceptance" | "closed";
+type FilterKey = "all" | "active" | "review" | "closed";
 
 const FILTERS: { key: FilterKey; label: (S: Strings) => string; match: (m: MissionInfo) => boolean }[] = [
   { key: "all", label: (S) => S.missionFilterAll, match: () => true },
-  { key: "active", label: (S) => S.missionFilterActive, match: (m) => m.status === "running" },
-  { key: "waiting", label: (S) => S.missionFilterWaiting, match: (m) => m.status === "waiting-user" },
-  { key: "risk", label: (S) => S.missionFilterRisk, match: (m) => m.status === "failed" || !!m.error },
-  { key: "acceptance", label: (S) => S.missionFilterAcceptance, match: (m) => m.status === "awaiting-acceptance" },
-  { key: "closed", label: (S) => S.missionFilterClosed, match: (m) => ["accepted", "stopped", "failed"].includes(m.status) },
+  { key: "active", label: (S) => S.missionFilterActive, match: (m) => m.status === "active" },
+  { key: "review", label: (S) => S.missionFilterAcceptance, match: (m) => m.status === "review" },
+  { key: "closed", label: (S) => S.missionFilterClosed, match: (m) => m.status === "closed" },
 ];
 
 export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
@@ -248,18 +139,18 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
 
   const missions = useMemo(() => {
     const needsAction = (m: MissionInfo) =>
-      m.status === "waiting-user" || m.status === "awaiting-acceptance" || m.status === "failed" || !!m.error ? 0 : 1;
+      m.status === "review" || (m.status === "active" && m.reasonCode != null) || !!m.error ? 0 : 1;
     return store.missions
       .slice()
       .sort((a, b) => needsAction(a) - needsAction(b) || b.updatedAt - a.updatedAt);
   }, [store.missions]);
   const hasActive = useMemo(
-    () => missions.some((m) => !["accepted", "stopped", "failed"].includes(m.status)),
+    () => missions.some((m) => m.status !== "closed"),
     [missions],
   );
   const [panelOpen, setPanelOpen] = useState<boolean | null>(null);
   const counts = useMemo(() => {
-    const c: Record<FilterKey, number> = { all: 0, active: 0, waiting: 0, risk: 0, acceptance: 0, closed: 0 };
+    const c: Record<FilterKey, number> = { all: 0, active: 0, review: 0, closed: 0 };
     for (const f of FILTERS) c[f.key] = missions.filter(f.match).length;
     return c;
   }, [missions]);
@@ -279,9 +170,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
   if (!store.missionSupported) return <DecisionSection />;
   const lines = (v: string) => v.split("\n").map((s) => s.trim()).filter(Boolean);
   const canStart = (m: MissionInfo) => m.status === "draft";
-  const canStop = (m: MissionInfo) => ["running", "waiting-user", "awaiting-acceptance"].includes(m.status);
-  const allPassed = (m: MissionInfo) =>
-    m.acceptanceCriteria.every((_, i) => m.reviews.find((r) => r.index === i)?.verdict === "pass");
+  const canStop = (m: MissionInfo) => ["active", "review"].includes(m.status);
 
   const run = async (fn: () => Promise<unknown>) => {
     if (busy) return;
@@ -298,7 +187,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
     };
     const created = editId
       ? await store.updateMissionContract(editId, input)
-      : await store.createMission(input);
+      : await store.createMission({ ...input, start: true });
     if (created !== null) {
       setGoal(""); setCriteria(""); setScope(""); setConstraints(""); setEditId(null); setShowForm(false);
       setRoomId(""); setOwnerId(""); setMaxAutoRetries(0);
@@ -378,7 +267,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
             <div className="nav-sub mission-hint">{S.missionAutoRetriesHint}</div>
             <div className="form-actions" style={{ marginTop: 4 }}>
               <button className="primary" disabled={busy || !goal.trim() || lines(criteria).length === 0} onClick={() => void saveDraft()}>
-                {editId ? S.missionEditContract : S.missionSaveDraft}
+                {editId ? S.missionEditContract : S.missionCreateAndStart}
               </button>
             </div>
           </div>
@@ -390,7 +279,6 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
         <div className="home-recent">
           {filtered.map((m) => {
             const rm = rooms.find((r) => r.roomId === m.roomId);
-            const canAccept = m.status === "awaiting-acceptance" && allPassed(m);
             return (
               <div key={m.id} className="home-recent-item mission-item" data-mission-id={m.id}>
                 <div className="nav-text" style={{ flex: 1 }}>
@@ -410,7 +298,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                     {S.missionExecutionModes[m.execution.mode] ?? S.missionExecutionModes.unknown}
                     {m.execution.mode === "native-goal" && <>
                       {" · "}{S.missionNativeStatuses[m.execution.goal === null ? "cleared" : m.execution.goal?.status ?? "unknown"]}
-                      {["stopped", "failed"].includes(m.status) && m.execution.stopConfirmed === false && <span className="mission-error"> · {S.missionNativeStatuses.stopping}</span>}
+                      {m.status === "closed" && m.execution.stopConfirmed === false && <span className="mission-error"> · {S.missionNativeStatuses.stopping}</span>}
                       {missionNativeActions(m.status, m.execution).map((action) => <button key={action} className="secondary" disabled={busy}
                         onClick={() => void run(() => store.controlMissionGoal(m.id, action))}>{S.missionNativeActions[action]}</button>)}
                     </>}
@@ -421,70 +309,24 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                   )}
                   {m.supplements.length > 0 && (
                     <span className="nav-sub">
-                      {S.missionSupplement}: {m.supplements.map((s) => `${s.text}(${s.delivery === "queued" ? S.missionQueued : s.delivered ? S.missionDelivered : S.missionRecordedOnly})`).join("；")}
+                      {S.missionSupplement}: {m.supplements.map((s) => s.text).join("；")}
                     </span>
                   )}
-                  {m.status === "awaiting-acceptance" && <span className="nav-sub mission-hint">{S.missionAwaitingHint}</span>}
+                  {m.status === "review" && <span className="nav-sub mission-hint">{S.missionAwaitingHint}</span>}
                   {m.reasonCode && <span className="nav-sub mission-reason">{S.missionReason}: {missionReasonLabel(S, m.reasonCode)}</span>}
                   {m.error && <span className="nav-sub mission-error">{m.error}</span>}
                   <MissionExecSummary mission={m} S={S} />
                   <MissionEvidence mission={m} />
-                  {m.events.length > 0 && (
-                    <details className="nav-sub">
-                      <summary>{S.missionEventsDetail} ({m.events.length})</summary>
-                      {m.events.slice().sort((a, b) => b.at - a.at).map((e) => (
-                        <div key={e.id} className="mission-event-row">
-                          <span className="mission-event-time">{formatMissionTime(e.at)}</span>
-                          <span className="mission-event-text">
-                            [{missionEventKindLabel(S, e.kind)}] {e.text}
-                            {(e.sessionId || e.taskId || e.phase) && (
-                              <span className="mission-event-meta">
-                                {" · "}{[e.sessionId, e.taskId, e.phase ? missionPhaseLabel(S, e.phase) : undefined].filter(Boolean).join(" · ")}
-                              </span>
-                            )}
-                          </span>
-                          {e.flowId != null && (
-                            <button
-                              className="mission-locate-btn"
-                              title={S.missionLocate}
-                              onClick={() => void store.openMissionExecution(m.id, {
-                                ...(e.flowId ? { flowId: e.flowId } : {}),
-                                ...(e.taskId ? { taskId: e.taskId } : {}),
-                                ...(e.dispatchedAt != null ? { dispatchedAt: e.dispatchedAt } : {}),
-                                at: e.at,
-                              })}
-                            >
-                              {S.missionLocate}
-                            </button>
-                          )}
-                        </div>
-                      ))}
-                    </details>
-                  )}
-                  {["accepted", "failed", "stopped"].includes(m.status) && (
-                    <div className="mission-review">
-                      {m.acceptanceCriteria.map((c, i) => {
-                        const rv = m.reviews.find((r) => r.index === i);
-                        return (
-                          <div key={i} className="nav-sub">
-                            {i + 1}. {c} — {rv?.verdict === "pass" ? S.missionReviewPass : rv?.verdict === "fail" ? S.missionReviewFail : S.missionReviewUnverified}
-                            {rv?.note ? ` · ${rv.note}` : ""}
-                          </div>
-                        );
-                      })}
-                      {m.acceptance && <span className="nav-sub">{S.missionAcceptedNote}: {m.acceptance.note}</span>}
-                    </div>
-                  )}
-                  <ReviewBlock mission={m} onReview={(i, v, t, n) => store.reviewMission(m.id, i, v, t, n)} />
-                  {m.status === "awaiting-acceptance" && (
+                  {m.acceptance && <span className="nav-sub">{S.missionAcceptedNote}: {m.acceptance.note}</span>}
+                  {m.status === "review" && (
                     <div className="mission-review-edit">
-                      <input placeholder={S.missionReviewNote} value={acceptNoteMap[m.id] ?? ""} onChange={(e) => setAcceptNoteMap((p) => ({ ...p, [m.id]: e.target.value }))} />
-                      <button className="primary" disabled={!canAccept || busy} onClick={() => void run(async () => { const ok = await store.acceptMission(m.id, acceptNoteMap[m.id] ?? ""); if (ok) setAcceptNoteMap((p) => ({ ...p, [m.id]: "" })); })}>
+                      <input placeholder={S.missionNoteOptional} value={acceptNoteMap[m.id] ?? ""} onChange={(e) => setAcceptNoteMap((p) => ({ ...p, [m.id]: e.target.value }))} />
+                      <button className="primary" disabled={busy} onClick={() => void run(async () => { const ok = await store.acceptMission(m.id, acceptNoteMap[m.id] ?? ""); if (ok) setAcceptNoteMap((p) => ({ ...p, [m.id]: "" })); })}>
                         {S.missionAccept}
                       </button>
                     </div>
                   )}
-                  {(m.status === "running" || m.status === "waiting-user") && (
+                  {m.status === "active" && (
                     suppId === m.id ? (
                       <div className="mission-review-edit">
                         <input value={suppText} onChange={(e) => setSuppText(e.target.value)} />
@@ -497,7 +339,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                       <button className="secondary" onClick={() => { setSuppId(m.id); setSuppText(""); }}>{S.missionSupplement}</button>
                     )
                   )}
-                  {["awaiting-acceptance", "failed", "stopped"].includes(m.status) && (
+                  {["review", "closed"].includes(m.status) && (
                     reworkId === m.id ? (
                       <div className="mission-review-edit">
                         <input placeholder={S.missionReworkNote} value={reworkNote} onChange={(e) => setReworkNote(e.target.value)} />
@@ -564,7 +406,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                 {m.status === "draft" && (
                   <button className="secondary" disabled={busy} onClick={() => void run(() => store.stopMission(m.id))}>{S.missionDraftClose}</button>
                 )}
-                {(m.status === "waiting-user" || m.status === "running") && String((m.flow as Record<string, unknown> | undefined)?.phase ?? "") === "awaiting-retry" && (
+                {m.status === "active" && m.reasonCode === "awaiting-retry" && (
                   <button className="secondary" disabled={busy} onClick={() => void run(() => store.retryMission(m.id))}>{S.missionRetry}</button>
                 )}
                 {rm && (
@@ -572,12 +414,12 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
                     <ExternalLink size={14} />
                   </button>
                 )}
-                {m.status === "awaiting-acceptance" ? (
+                {m.status === "review" ? (
                   <button className="secondary" disabled={busy} title={S.missionDeleteBlocked}
                     onClick={() => alert(S.missionDeleteBlocked)}>{S.missionDelete}</button>
                 ) : (
                   <button className="secondary" disabled={busy} onClick={() => {
-                    const active = m.status === "running" || m.status === "waiting-user";
+                    const active = m.status === "active";
                     const hint = active ? `\n${S.missionDeleteActiveHint}` : "";
                     if (confirm(`${S.missionDeleteConfirm}${hint}`)) void run(() => store.deleteMission(m.id, active));
                   }}>{S.missionDelete}</button>
@@ -597,7 +439,7 @@ export function MissionPanel({ onCreateRoom }: { onCreateRoom: () => void }) {
 function MissionExecSummary({ mission: m, S }: { mission: MissionInfo; S: Strings }) {
   const store = useHubStore();
   const flow = m.flow as Record<string, unknown> | null;
-  const lastAt = m.events.reduce((acc, e) => Math.max(acc, e.at), 0) || m.updatedAt;
+  const lastAt = m.updatedAt;
   const roomDecisions = store.pendingDecisions.filter((d) => d.roomId === m.roomId).length;
   const roomPending = roomDecisions > 0 ? ` · ${S.missionRoomPending}: ${roomDecisions}` : "";
   if (!flow || typeof flow.phase !== "string") {
@@ -725,7 +567,7 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
   const valid = goal.trim() !== "" && lines(criteria).length > 0;
   // auto:true + 会话上下文 + 无重试 + 未绑活跃工单 → 自动创建并启动；其余降级为普通确认卡
   const boundActive = sessionId != null && store.missions.some((m) =>
-    m.boundSessionId === sessionId && !["accepted", "stopped", "failed"].includes(m.status));
+    m.boundSessionId === sessionId && m.status !== "closed");
   const autoMode = draft.auto === true && room == null && sessionId != null && retries === 0 && !boundActive && valid;
   const [autoState, setAutoState] = useState<"idle" | "running" | "done" | "failed">("idle");
   const [autoMission, setAutoMission] = useState<MissionInfo | null>(null);
@@ -802,7 +644,6 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
       <textarea value={constraints} onChange={(e) => setConstraints(e.target.value)} placeholder={S.missionConstraints} rows={2} />
       <div className="mission-draft-actions">
         <button className="secondary" disabled={busy} onClick={() => setDismissed(true)}>{S.missionDismissDraft}</button>
-        <button disabled={!valid || busy} onClick={() => submit(false)}>{S.missionCreateConfirm}</button>
         <button disabled={!valid || busy} onClick={() => submit(true)}>{S.missionCreateAndStart}</button>
       </div>
     </div>

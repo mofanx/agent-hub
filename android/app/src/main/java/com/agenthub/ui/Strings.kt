@@ -569,7 +569,6 @@ interface Strings {
     val missionCriteria: String
     val missionScope: String
     val missionConstraints: String
-    val missionSaveDraft: String
     val missionStart: String
     val missionStop: String
     val missionStartConfirm: String
@@ -583,11 +582,9 @@ interface Strings {
     val missionAwaitingHint: String
     val missionStatusDraft: String
     val missionStatusRunning: String
-    val missionStatusWaitingUser: String
     val missionStatusAwaitingAcceptance: String
-    val missionStatusAccepted: String
-    val missionStatusStopped: String
     val missionStatusFailed: String
+    val missionStatusClosed: String
     val missionReason: String
     val missionReasonAwaitingInput: String
     val missionReasonAwaitingRetry: String
@@ -604,8 +601,6 @@ interface Strings {
     val missionCriteriaShort: String
     val missionFilterAll: String
     val missionFilterActive: String
-    val missionFilterWaiting: String
-    val missionFilterRisk: String
     val missionFilterAcceptance: String
     val missionFilterClosed: String
     val missionNew: String
@@ -613,7 +608,6 @@ interface Strings {
     val promoteToMission: String
     val promoteDraftPrompt: String
     val promoteBoundExisting: String
-    val missionCreateConfirm: String
     val missionCreateAndStart: String
     val missionDismissDraft: String
     val missionCreatedOk: String
@@ -624,12 +618,6 @@ interface Strings {
     val missionDeleteConfirm: String
     val missionDeleteActiveHint: String
     val missionDeleteBlocked: String
-    val missionReview: String
-    val missionReviewPass: String
-    val missionReviewFail: String
-    val missionReviewUnverified: String
-    val missionReviewNote: String
-    val missionReviewTasks: String
     val missionAccept: String
     val missionRework: String
     val missionReworkNote: String
@@ -677,10 +665,6 @@ interface Strings {
     val missionIsolatedCheck: String
     val missionExitZero: String
     val missionSnapshotStale: String
-    val missionDelivered: String
-    val missionRecordedOnly: String
-    val missionQueued: String
-    val missionEventsDetail: String
     val missionOwnerLabel: String
     val backToMission: String
     val missionNavUnavailable: String
@@ -692,13 +676,6 @@ interface Strings {
     val missionExecSummary: String
     val missionNavRetry: String
     val missionRoomPending: String
-    val missionEventLifecycle: String
-    val missionEventFlow: String
-    val missionEventOutput: String
-    val missionEventError: String
-    val missionEventReview: String
-    val missionEventRework: String
-    val missionEventSupplement: String
     val missionOutput: String
     val decisionSection: String
     val decisionFrom: String
@@ -1305,7 +1282,6 @@ object ZhStrings : Strings {
     override val missionCriteria = "验收标准（每行一条）"
     override val missionScope = "范围"
     override val missionConstraints = "禁止事项（每行一条）"
-    override val missionSaveDraft = "保存草稿"
     override val missionStart = "启动"
     override val missionStop = "停止"
     override val missionStartConfirm = "确认启动该目标工作单？请核对目标、验收标准与范围，启动后将按房间现有协作模式派发执行。"
@@ -1319,11 +1295,9 @@ object ZhStrings : Strings {
     override val missionAwaitingHint = "执行已结束，等待你人工验收"
     override val missionStatusDraft = "草稿"
     override val missionStatusRunning = "执行中"
-    override val missionStatusWaitingUser = "等待你答复"
     override val missionStatusAwaitingAcceptance = "待验收"
-    override val missionStatusAccepted = "已验收"
-    override val missionStatusStopped = "已停止"
     override val missionStatusFailed = "失败"
+    override val missionStatusClosed = "已结束"
     override val missionReason = "原因"
     override val missionReasonAwaitingInput = "等待你提供输入"
     override val missionReasonAwaitingRetry = "等待重试决策"
@@ -1340,8 +1314,6 @@ object ZhStrings : Strings {
     override val missionCriteriaShort = "验收标准"
     override val missionFilterAll = "全部"
     override val missionFilterActive = "执行中"
-    override val missionFilterWaiting = "等我处理"
-    override val missionFilterRisk = "风险"
     override val missionFilterAcceptance = "待验收"
     override val missionFilterClosed = "已结束"
     override val missionNew = "新建目标"
@@ -1349,7 +1321,6 @@ object ZhStrings : Strings {
     override val promoteToMission = "升级为目标"
     override val promoteDraftPrompt = "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。"
     override val promoteBoundExisting = "该会话已绑定进行中的目标工单"
-    override val missionCreateConfirm = "创建"
     override val missionCreateAndStart = "创建并启动"
     override val missionDismissDraft = "忽略"
     override val missionCreatedOk = "工单已创建"
@@ -1360,17 +1331,11 @@ object ZhStrings : Strings {
     override val missionDeleteConfirm = "确认删除该目标工单？验收记录与轨迹将一并清除，不可恢复。"
     override val missionDeleteActiveHint = "该工单仍在执行中，删除将先停止在途任务。"
     override val missionDeleteBlocked = "当前状态不能直接删除，请先停止或完成验收。"
-    override val missionReview = "人工验收"
-    override val missionReviewPass = "通过"
-    override val missionReviewFail = "不通过"
-    override val missionReviewUnverified = "未核对"
-    override val missionReviewNote = "验收说明（通过必填）"
-    override val missionReviewTasks = "关联任务证据"
     override val missionAccept = "确认验收"
     override val missionRework = "返工"
     override val missionReworkNote = "返工原因（必填）"
     override val missionSupplement = "补充说明"
-    override val missionAnchorProgress = "%d/%d 已验"
+    override val missionAnchorProgress = "%d 项验收标准"
     override val missionNoteOptional = "附言（可选）"
     override val missionReworkChipWrong = "结果不对"
     override val missionReworkChipMissing = "缺验证"
@@ -1413,10 +1378,6 @@ object ZhStrings : Strings {
     override val missionIsolatedCheck = "Hub 隔离检查"
     override val missionExitZero = "检查进程退出码 0（不代表该标准达标）"
     override val missionSnapshotStale = "快照已过期（工作区已被修改）"
-    override val missionDelivered = "已投递"
-    override val missionRecordedOnly = "仅记录"
-    override val missionQueued = "已排队，尚未确认送达"
-    override val missionEventsDetail = "技术详情"
     override val missionOwnerLabel = "所属工单"
     override val backToMission = "返回工单"
     override val missionNavUnavailable = "工单所属房间不可用"
@@ -1428,13 +1389,6 @@ object ZhStrings : Strings {
     override val missionExecSummary = "执行摘要"
     override val missionNavRetry = "重试定位"
     override val missionRoomPending = "本房间待审批"
-    override val missionEventLifecycle = "生命周期"
-    override val missionEventFlow = "编排"
-    override val missionEventOutput = "输出"
-    override val missionEventError = "错误"
-    override val missionEventReview = "验收"
-    override val missionEventRework = "返工"
-    override val missionEventSupplement = "补充"
     override val missionOutput = "输出摘要"
     override val decisionSection = "待处理决策"
     override val decisionFrom = "来自"
@@ -2041,7 +1995,6 @@ object EnStrings : Strings {
     override val missionCriteria = "Acceptance criteria (one per line)"
     override val missionScope = "Scope"
     override val missionConstraints = "Constraints (one per line)"
-    override val missionSaveDraft = "Save draft"
     override val missionStart = "Start"
     override val missionStop = "Stop"
     override val missionStartConfirm = "Start this mission? Review the goal, acceptance criteria and scope — it will be dispatched using the room's existing collaboration mode."
@@ -2055,11 +2008,9 @@ object EnStrings : Strings {
     override val missionAwaitingHint = "Execution finished, awaiting your manual acceptance"
     override val missionStatusDraft = "Draft"
     override val missionStatusRunning = "Running"
-    override val missionStatusWaitingUser = "Waiting for you"
     override val missionStatusAwaitingAcceptance = "Awaiting acceptance"
-    override val missionStatusAccepted = "Accepted"
-    override val missionStatusStopped = "Stopped"
     override val missionStatusFailed = "Failed"
+    override val missionStatusClosed = "Closed"
     override val missionReason = "Reason"
     override val missionReasonAwaitingInput = "Waiting for your input"
     override val missionReasonAwaitingRetry = "Awaiting retry decision"
@@ -2076,8 +2027,6 @@ object EnStrings : Strings {
     override val missionCriteriaShort = "Acceptance criteria"
     override val missionFilterAll = "All"
     override val missionFilterActive = "Active"
-    override val missionFilterWaiting = "Needs me"
-    override val missionFilterRisk = "Risk"
     override val missionFilterAcceptance = "To accept"
     override val missionFilterClosed = "Closed"
     override val missionNew = "New mission"
@@ -2085,7 +2034,6 @@ object EnStrings : Strings {
     override val promoteToMission = "Promote to goal"
     override val promoteDraftPrompt = "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3)."
     override val promoteBoundExisting = "This session already has an active mission"
-    override val missionCreateConfirm = "Create"
     override val missionCreateAndStart = "Create & start"
     override val missionDismissDraft = "Dismiss"
     override val missionCreatedOk = "Mission created"
@@ -2096,17 +2044,11 @@ object EnStrings : Strings {
     override val missionDeleteConfirm = "Delete this mission? Acceptance records and history will be removed and cannot be recovered."
     override val missionDeleteActiveHint = "This mission is still running — deleting will stop in-flight work first."
     override val missionDeleteBlocked = "This mission cannot be deleted in its current state. Stop it or finish acceptance first."
-    override val missionReview = "Manual review"
-    override val missionReviewPass = "Pass"
-    override val missionReviewFail = "Fail"
-    override val missionReviewUnverified = "Unverified"
-    override val missionReviewNote = "Review note (required to pass)"
-    override val missionReviewTasks = "Linked task evidence"
     override val missionAccept = "Accept"
     override val missionRework = "Rework"
     override val missionReworkNote = "Rework reason (required)"
     override val missionSupplement = "Add supplement"
-    override val missionAnchorProgress = "%d/%d verified"
+    override val missionAnchorProgress = "%d criteria"
     override val missionNoteOptional = "Note (optional)"
     override val missionReworkChipWrong = "Wrong result"
     override val missionReworkChipMissing = "Missing evidence"
@@ -2149,10 +2091,6 @@ object EnStrings : Strings {
     override val missionIsolatedCheck = "Hub isolated check"
     override val missionExitZero = "Check process exited 0 (does not prove the criterion is met)"
     override val missionSnapshotStale = "Snapshot stale (workspace changed since)"
-    override val missionDelivered = "Delivered"
-    override val missionRecordedOnly = "Recorded only"
-    override val missionQueued = "Queued; delivery not yet confirmed"
-    override val missionEventsDetail = "Technical details"
     override val missionOwnerLabel = "Mission"
     override val backToMission = "Back to mission"
     override val missionNavUnavailable = "The mission's room is unavailable"
@@ -2164,13 +2102,6 @@ object EnStrings : Strings {
     override val missionExecSummary = "Execution summary"
     override val missionNavRetry = "Retry locate"
     override val missionRoomPending = "Pending approvals in this room"
-    override val missionEventLifecycle = "Lifecycle"
-    override val missionEventFlow = "Flow"
-    override val missionEventOutput = "Output"
-    override val missionEventError = "Error"
-    override val missionEventReview = "Review"
-    override val missionEventRework = "Rework"
-    override val missionEventSupplement = "Supplement"
     override val missionOutput = "Output summary"
     override val decisionSection = "Pending decisions"
     override val decisionFrom = "From"
@@ -2195,12 +2126,9 @@ fun toolStatusLabel(S: Strings, status: String): String = when (status) {
 
 fun missionStatusLabel(S: Strings, status: String): String = when (status) {
     "draft" -> S.missionStatusDraft
-    "running" -> S.missionStatusRunning
-    "waiting-user" -> S.missionStatusWaitingUser
-    "awaiting-acceptance" -> S.missionStatusAwaitingAcceptance
-    "accepted" -> S.missionStatusAccepted
-    "stopped" -> S.missionStatusStopped
-    "failed" -> S.missionStatusFailed
+    "active" -> S.missionStatusRunning
+    "review" -> S.missionStatusAwaitingAcceptance
+    "closed" -> S.missionStatusClosed
     else -> status
 }
 
@@ -2216,6 +2144,7 @@ fun missionReasonLabel(S: Strings, code: String): String = when (code) {
     "flow-cancelled" -> S.missionReasonFlowCancelled
     "interrupted-restart" -> S.missionReasonInterruptedRestart
     "closed-for-rework" -> S.missionReasonClosedForRework
+    "failed" -> S.missionStatusFailed
     else -> S.missionNativeReasons[code] ?: code
 }
 
@@ -2236,13 +2165,3 @@ fun flowMessageHint(phase: String, mode: String, S: Strings): String? {
     return if (phase in phases) S.sendAsSupplement else null
 }
 
-fun missionEventLabel(S: Strings, kind: String): String = when (kind) {
-    "lifecycle" -> S.missionEventLifecycle
-    "flow" -> S.missionEventFlow
-    "output" -> S.missionEventOutput
-    "error" -> S.missionEventError
-    "review" -> S.missionEventReview
-    "rework" -> S.missionEventRework
-    "supplement" -> S.missionEventSupplement
-    else -> kind
-}

@@ -254,8 +254,8 @@ sealed class ChatItem {
         override val text: String get() =
             snapshot.goal ?: snapshot.tasks.joinToString("\n") { "@${it.name} ${it.task}" }
     }
-    /** 锚卡验收标准：hub kind:"mission" 锚条目快照单条（verdict 来自 reviews 汇总） */
-    data class MissionCriterion(val index: Int, val text: String, val verdict: String, val note: String)
+    /** 锚卡验收标准：hub kind:"mission" 锚条目快照单条 */
+    data class MissionCriterion(val index: Int, val text: String)
     /** 目标工单锚卡：kind:"mission" 房史条目；活态按 missionId join vm.missions，内嵌快照仅兜底 */
     data class Mission(
         override val id: Long,
@@ -454,33 +454,10 @@ data class FlowArtifact(
     val summary: String = "",
 )
 
-data class MissionEvent(
-    val id: String,
-    val at: Long,
-    val kind: String,
-    val text: String,
-    val flowId: String? = null,
-    val taskId: String? = null,
-    val sessionId: String? = null,
-    val dispatchedAt: Long? = null,
-    val phase: String? = null,
-)
-
-data class MissionReview(
-    val index: Int,
-    val verdict: String,
-    val taskIds: List<String>,
-    val note: String,
-    val source: String = "user",
-    val at: Long = 0,
-)
-
 data class MissionSupplement(
     val id: String,
     val at: Long,
     val text: String,
-    val delivered: Boolean,
-    val delivery: String? = null,
 )
 
 data class Mission(
@@ -501,8 +478,6 @@ data class Mission(
     val output: String? = null,
     val error: String? = null,
     val reasonCode: String? = null,
-    val events: List<MissionEvent> = emptyList(),
-    val reviews: List<MissionReview> = emptyList(),
     val acceptanceNote: String? = null,
     val supplements: List<MissionSupplement> = emptyList(),
     val parentMissionId: String? = null,
@@ -3207,26 +3182,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun reviewMission(id: String, index: Int, verdict: String, taskIds: List<String>, note: String, onDone: (Boolean) -> Unit = {}) {
+    /** 锚卡 live==null 兜底：单查 mission.get，404/失败返回 null 由卡面按已结束渲染 */
+    fun fetchMission(id: String, onDone: (Mission?) -> Unit = {}) {
         viewModelScope.launch {
             val gen = missionConnectionGeneration
             try {
-                val result = hubCall("mission.review", buildJsonObject {
-                    put("id", id)
-                    put("index", index)
-                    put("verdict", verdict)
-                    put("taskIds", JsonArray(taskIds.map { JsonPrimitive(it) }))
-                    put("note", note)
-                })
+                val result = hubCall("mission.get", buildJsonObject { put("id", id) })
                 if (gen != missionConnectionGeneration) return@launch
-                upsertMission(parseMission(result["mission"]!!.jsonObject))
-                missionError = null
-                onDone(true)
+                val m = parseMission(result["mission"]!!.jsonObject)
+                upsertMission(m)
+                onDone(m)
             } catch (e: Exception) {
-                if (gen == missionConnectionGeneration) {
-                    missionError = e.message ?: e.toString()
-                    onDone(false)
-                }
+                if (gen == missionConnectionGeneration) onDone(null)
             }
         }
     }
@@ -3437,7 +3404,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun promoteToMission() {
         val s = currentSession ?: return
         if (missions.any { it.boundSessionId == s.sessionId &&
-                it.status !in setOf("accepted", "stopped", "failed") }) {
+                it.status != "closed" }) {
             Toast.makeText(getApplication(), stringsFor(lang).promoteBoundExisting, Toast.LENGTH_SHORT).show()
             return
         }
@@ -3611,30 +3578,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             output = str("output"),
             error = str("error"),
             reasonCode = str("reasonCode"),
-            events = (o["events"] as? JsonArray)?.mapNotNull {
-                val ev = it as? JsonObject ?: return@mapNotNull null
-                MissionEvent(
-                    (ev["id"] as? JsonPrimitive)?.contentOrNull ?: "",
-                    (ev["at"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0,
-                    (ev["kind"] as? JsonPrimitive)?.contentOrNull ?: "",
-                    (ev["text"] as? JsonPrimitive)?.contentOrNull ?: "",
-                    flowId = (ev["flowId"] as? JsonPrimitive)?.contentOrNull,
-                    taskId = (ev["taskId"] as? JsonPrimitive)?.contentOrNull,
-                    sessionId = (ev["sessionId"] as? JsonPrimitive)?.contentOrNull,
-                    dispatchedAt = (ev["dispatchedAt"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull(),
-                    phase = (ev["phase"] as? JsonPrimitive)?.contentOrNull,
-                )
-            } ?: emptyList(),
-            reviews = (o["reviews"] as? JsonArray)?.mapNotNull {
-                val rv = it as? JsonObject ?: return@mapNotNull null
-                MissionReview(
-                    index = (rv["index"] as? JsonPrimitive)?.contentOrNull?.toIntOrNull() ?: 0,
-                    verdict = (rv["verdict"] as? JsonPrimitive)?.contentOrNull ?: "unverified",
-                    taskIds = (rv["taskIds"] as? JsonArray)?.mapNotNull { t -> (t as? JsonPrimitive)?.contentOrNull } ?: emptyList(),
-                    note = (rv["note"] as? JsonPrimitive)?.contentOrNull ?: "",
-                    at = (rv["at"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0,
-                )
-            } ?: emptyList(),
             acceptanceNote = ((o["acceptance"] as? JsonObject)?.get("note") as? JsonPrimitive)?.contentOrNull,
             supplements = (o["supplements"] as? JsonArray)?.mapNotNull {
                 val sp = it as? JsonObject ?: return@mapNotNull null
@@ -3642,8 +3585,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     id = (sp["id"] as? JsonPrimitive)?.contentOrNull ?: "",
                     at = (sp["at"] as? JsonPrimitive)?.contentOrNull?.toLongOrNull() ?: 0,
                     text = (sp["text"] as? JsonPrimitive)?.contentOrNull ?: "",
-                    delivered = (sp["delivered"] as? JsonPrimitive)?.contentOrNull?.toBoolean() ?: false,
-                    delivery = (sp["delivery"] as? JsonPrimitive)?.contentOrNull,
                 )
             } ?: emptyList(),
             parentMissionId = str("parentMissionId"),
@@ -5125,14 +5066,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         screen = Screen.Sessions
     }
 
-    fun openMissionExecution(missionId: String, event: MissionEvent? = null, task: FlowTask? = null) {
+    fun openMissionExecution(missionId: String, task: FlowTask? = null) {
         val m = missions.find { it.id == missionId } ?: return run { missionNavMessage = "unavailable" }
         val room = rooms.find { it.roomId == m.roomId } ?: return run { missionNavMessage = "unavailable" }
-        val flowId = event?.flowId ?: m.flowId
-        val taskId = event?.taskId ?: task?.id
-        val dispatchedAt = event?.dispatchedAt ?: task?.dispatchedAt?.takeIf { it > 0 }
-        val anchor = if (event != null && event.flowId != null && event.flowId != m.flowId) event.at
-            else (m.flow?.get("startedAt")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: m.startedAt ?: event?.at)
+        val flowId = m.flowId
+        val taskId = task?.id
+        val dispatchedAt = task?.dispatchedAt?.takeIf { it > 0 }
+        val anchor = m.flow?.get("startedAt")?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: m.startedAt
         val nonce = System.nanoTime()
         missionNavMessage = null
         openRoom(room, anchor, readOnly = true) {
@@ -5322,8 +5262,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             ChatItem.MissionCriterion(
                                 o["index"]?.jsonPrimitive?.intOrNull ?: 0,
                                 o["text"]?.jsonPrimitive?.contentOrNull ?: "",
-                                o["verdict"]?.jsonPrimitive?.contentOrNull ?: "unverified",
-                                o["note"]?.jsonPrimitive?.contentOrNull ?: "",
                             )
                         } ?: emptyList(),
                         meta["reasonCode"]?.jsonPrimitive?.contentOrNull,

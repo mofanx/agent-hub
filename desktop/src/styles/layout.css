@@ -665,9 +665,11 @@
   background: var(--surface-2);
   color: var(--muted);
 }
+.mission-status-active,
 .mission-status-running {
   color: var(--accent);
 }
+.mission-status-review,
 .mission-status-waiting-user,
 .mission-status-awaiting-acceptance {
   color: var(--warn);
@@ -675,6 +677,7 @@
 .mission-status-failed {
   color: var(--danger);
 }
+.mission-status-closed,
 .mission-status-accepted {
   color: var(--success);
 }

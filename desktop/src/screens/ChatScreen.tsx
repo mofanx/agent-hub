@@ -2917,15 +2917,21 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const store = useHubStore();
   const S = stringsFor(store.lang);
   const live = store.missions.find((m) => m.id === item.missionId);
-  const status = live?.status ?? item.snapshot.status;
+  const [fetched, setFetched] = useState<boolean | null>(null);
+  useEffect(() => {
+    if (live == null && fetched == null) {
+      let cancelled = false;
+      void store.fetchMission(item.missionId).then((m) => { if (!cancelled) setFetched(m != null); });
+      return () => { cancelled = true; };
+    }
+    return undefined;
+  }, [item.missionId, live, fetched, store]);
+  // 懒查 404/失败 → 快照按已结束渲染，动作禁用
+  const status = live?.status ?? (fetched === false ? "closed" : item.snapshot.status);
   const goal = live?.goal || item.snapshot.goal;
   const criteria = live
-    ? live.acceptanceCriteria.map((text, i) => {
-        const rv = live.reviews.find((r) => r.index === i);
-        return { index: i, text, verdict: rv?.verdict ?? "unverified", note: rv?.note ?? "" };
-      })
-    : item.snapshot.criteria.map((c) => ({ ...c, note: c.note ?? "" }));
-  const passed = criteria.filter((c) => c.verdict === "pass").length;
+    ? live.acceptanceCriteria.map((text, i) => ({ index: i, text }))
+    : item.snapshot.criteria;
   const [expanded, setExpanded] = useState(false);
   const [showNote, setShowNote] = useState(false);
   const [note, setNote] = useState("");
@@ -2933,13 +2939,12 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const [reworkNote, setReworkNote] = useState("");
   const [showMore, setShowMore] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [cardError, setCardError] = useState<string | null>(null);
   const canAct = live != null;
   const run = async (f: () => Promise<unknown>) => {
     setBusy(true);
     try { await f(); } finally { setBusy(false); }
   };
-  const verdictLabel = (v: string) =>
-    v === "pass" ? S.missionReviewPass : v === "fail" ? S.missionReviewFail : S.missionReviewUnverified;
   return (
     <div className={`decision-card mission-card`} data-mission-id={item.missionId}>
       <div className="decision-head">
@@ -2950,13 +2955,13 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
       {criteria.length > 0 && (
         <div className="decision-scope">
           <button className="secondary tiny" onClick={() => setExpanded((v) => !v)}>
-            {S.missionAnchorProgress.replace("%d", String(passed)).replace("%d", String(criteria.length))} · {S.missionSelfReport}
+            {S.missionAnchorProgress.replace("%d", String(criteria.length))}
           </button>
           {expanded && (
             <div className="decision-context">
               {criteria.map((c) => (
                 <div key={c.index}>
-                  {c.index + 1}. {c.text} — {verdictLabel(c.verdict)}{c.note ? ` · ${c.note}` : ""}
+                  {c.index + 1}. {c.text}
                 </div>
               ))}
             </div>
@@ -2964,12 +2969,15 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
         </div>
       )}
       <div className="decision-options">
-        {status === "awaiting-acceptance" && (
+        {status === "review" && (
           <>
             <button
               className="primary tiny"
               disabled={!canAct || busy}
-              onClick={() => void run(() => store.acceptMission(item.missionId, note.trim()))}
+              onClick={() => void run(async () => {
+                const ok = await store.acceptMission(item.missionId, note.trim());
+                setCardError(ok ? null : store.missionError);
+              })}
             >
               {S.missionAccept}
             </button>
@@ -2988,11 +2996,11 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           </button>
         )}
         <button className="secondary tiny" onClick={() => setShowMore((v) => !v)}>{S.more}</button>
-        {status === "awaiting-acceptance" && !showNote && (
+        {status === "review" && !showNote && (
           <button className="secondary tiny" onClick={() => setShowNote(true)}>{S.missionNoteOptional}</button>
         )}
       </div>
-      {status === "awaiting-acceptance" && showNote && (
+      {status === "review" && showNote && (
         <input
           className="decision-note"
           value={note}
@@ -3002,7 +3010,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
       )}
       {showMore && (
         <div className="decision-options">
-          {(status === "running" || status === "waiting-user" || status === "awaiting-acceptance" || live?.flowId != null) && (
+          {(status === "active" || status === "review" || live?.flowId != null) && (
             <button className="secondary tiny" disabled={!canAct} onClick={() => void store.openMissionExecution(item.missionId)}>
               {S.missionViewRoom}
             </button>
@@ -3010,12 +3018,12 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           <button className="secondary tiny" disabled={!canAct} onClick={() => store.openMission(item.missionId)}>
             {S.missionSchedule}
           </button>
-          {(status === "awaiting-acceptance" || status === "failed" || status === "stopped") && (
+          {(status === "review" || status === "closed") && (
             <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework(true)}>
               {S.missionRework}
             </button>
           )}
-          {(status === "running" || status === "waiting-user" || status === "awaiting-acceptance") && (
+          {(status === "active" || status === "review") && (
             <button className="secondary tiny" disabled={!canAct || busy} onClick={() => { if (confirm(S.missionStopConfirm)) void run(() => store.stopMission(item.missionId)); }}>
               {S.missionStop}
             </button>
@@ -3024,8 +3032,8 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
             className="secondary tiny"
             disabled={!canAct || busy}
             onClick={() => {
-              if (status === "awaiting-acceptance") { alert(S.missionDeleteBlocked); return; }
-              const active = status === "running" || status === "waiting-user";
+              if (status === "review") { alert(S.missionDeleteBlocked); return; }
+              const active = status === "active";
               if (confirm(`${S.missionDeleteConfirm}${active ? `\n${S.missionDeleteActiveHint}` : ""}`))
                 void run(() => store.deleteMission(item.missionId, active));
             }}
@@ -3034,6 +3042,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           </button>
         </div>
       )}
+      {cardError && <div className="mission-error">{cardError}</div>}
       {showRework && (
         <div className="decision-context">
           <div className="decision-options">
