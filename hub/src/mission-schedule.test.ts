@@ -40,7 +40,10 @@ function makeMissionHarness() {
     hasActiveFlow: () => state.activeFlow,
     isBusy: (sid) => busy.has(sid),
     isAvailable: () => true,
-    dispatch: async () => ({ sent: ["s1"], mentioned: [], skipped: [] }),
+    dispatch: async () => {
+      busy.add("s1");
+      return { sent: ["s1"], mentioned: [], skipped: [] };
+    },
     cancelActive: async () => {},
     cancel: async () => {},
     retryFailedTasks: () => false,
@@ -110,7 +113,7 @@ describe("mission schedule", () => {
     const tpl2 = missionTemplateFrom(h2.mission(), "room", h2.room.roomId);
     const r2 = await runMissionTask(h2.task({ missionTemplate: tpl2, missionAutoStart: true }), h2.deps);
     assert.equal(r2, "started");
-    const started = h2.manager.list().find((x) => x.status === "running");
+    const started = h2.manager.list().find((x) => x.status === "active");
     assert.ok(started);
   });
 

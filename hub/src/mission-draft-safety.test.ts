@@ -58,7 +58,7 @@ function button(tree: any, text: string): any {
   }
 }
 
-for (const status of ["none", "draft", "running", "accepted", "stopped", "failed"]) {
+for (const status of ["none", "draft", "active", "review", "closed"]) {
   test(`mission draft: 渲染或历史重放 ${status} 不产生创建与启动请求`, async () => {
     const { calls } = await render(status === "none" ? [] : [{ id: "m0", boundSessionId: "s1", status }]);
     assert.deepEqual(calls, []);
@@ -77,15 +77,6 @@ test("mission draft: 只有明确点击创建并开始才发送带稳定来源�
   assert.deepEqual(calls, ["promote"]);
   assert.equal(inputs[0]?.sourceId, "session:s1:42:0");
   assert.equal(inputs[0]?.start, true);
-});
-
-test("mission draft: 仅创建按钮不得启动 auto:true 草稿", async () => {
-  const { tree, calls, inputs } = await render();
-  button(tree, "missionCreateConfirm").props.onClick();
-  await new Promise((r) => setImmediate(r));
-  assert.deepEqual(calls, ["promote"]);
-  assert.notEqual(inputs[0]?.start, true);
-  assert.equal(inputs[0]?.sourceId, "session:s1:42:0");
 });
 
 test("Android mission draft: 自动草稿不在组合时发起创建或启动", () => {

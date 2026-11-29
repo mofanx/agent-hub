@@ -142,7 +142,9 @@ it("旧 flow 声称 done 但仍有待办时，工单不能进入人工验收", a
   await h.manager.start(m.id);
   h.state.flow = { ...h.state.flow, phase: "done" };
   h.manager.syncFlow(h.room.roomId, h.state.flow);
-  assert.equal(h.manager.get(m.id)?.status, "waiting-user");
+  assert.equal(h.manager.get(m.id)?.status, "active");
+  assert.equal(h.manager.get(m.id)?.reasonCode, "awaiting-retry");
+  assert.match(h.manager.get(m.id)?.error ?? "", /unfinished/);
 });
 
 function flowView(flowId: string, phase: string, tasks: Record<string, unknown>[] = [], missionId?: string) {
@@ -163,80 +165,86 @@ function pushFlow(h: Harness, phase: string, tasks: Record<string, unknown>[] = 
   h.manager.syncFlow(h.room.roomId, h.state.flow);
 }
 
-function driveToAcceptance(h: Harness, missionId: string) {
+function driveToReview(h: Harness, missionId: string) {
   h.state.activeFlow = false;
   pushFlow(h, "done", [{ id: "t1", status: "done", output: "shipped" }]);
-  assert.equal(h.manager.get(missionId)?.status, "awaiting-acceptance");
+  assert.equal(h.manager.get(missionId)?.status, "review");
 }
 
 const KEBAB = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
 
-describe("迁移表合法边（现状钉住，重构不得回归）", () => {
-  it("draft→running / draft→stopped", async () => {
+describe("迁移表合法边（3 态机现状钉住，重构不得回归）", () => {
+  it("draft→active / draft→closed", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
-    assert.equal(h.manager.get(m.id)?.status, "running");
+    assert.equal(h.manager.get(m.id)?.status, "active");
 
     const m2 = makeMission(h);
     await h.manager.stop(m2.id);
-    assert.equal(h.manager.get(m2.id)?.status, "stopped");
+    assert.equal(h.manager.get(m2.id)?.status, "closed");
+    assert.equal(h.manager.get(m2.id)?.reasonCode, "user-stopped");
   });
 
-  it("running→waiting-user→running（flow phase 往返）", async () => {
+  it("active 内等待徽标往返不占状态位（flow phase 往返）", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "awaiting-input");
-    assert.equal(h.manager.get(m.id)?.status, "waiting-user");
+    assert.equal(h.manager.get(m.id)?.status, "active");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "awaiting-input");
     pushFlow(h, "working", [{ id: "t1", status: "running" }]);
-    assert.equal(h.manager.get(m.id)?.status, "running");
+    assert.equal(h.manager.get(m.id)?.status, "active");
+    assert.equal(h.manager.get(m.id)?.reasonCode, undefined);
   });
 
-  it("running→awaiting-acceptance→accepted；running→failed", async () => {
+  it("active→review→closed（验收）；active→closed（失败任务）", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
-    driveToAcceptance(h, m.id);
-    h.manager.review(m.id, { index: 0, verdict: "pass", note: "ok" });
-    h.manager.review(m.id, { index: 1, verdict: "pass", note: "ok" });
+    driveToReview(h, m.id);
     h.manager.accept(m.id);
-    assert.equal(h.manager.get(m.id)?.status, "accepted");
+    assert.equal(h.manager.get(m.id)?.status, "closed");
+    assert.ok(h.manager.get(m.id)?.acceptance !== undefined);
 
     const h2 = makeHarness(undefined, "conductor");
     const m2 = makeMission(h2);
     await startWithFlow(h2, m2.id);
     h2.state.activeFlow = false;
     pushFlow(h2, "done", [{ id: "t1", status: "failed", failureMessage: "boom" }]);
-    assert.equal(h2.manager.get(m2.id)?.status, "failed");
+    assert.equal(h2.manager.get(m2.id)?.status, "closed");
+    assert.equal(h2.manager.get(m2.id)?.reasonCode, "flow-tasks-failed");
   });
 
-  it("running→stopped（cancelled/stop）；waiting-user→stopped", async () => {
+  it("active→closed（cancelled/stop）；带等待徽标 stop 同路径", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "cancelled");
-    assert.equal(h.manager.get(m.id)?.status, "stopped");
+    assert.equal(h.manager.get(m.id)?.status, "closed");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "flow-cancelled");
 
     const h2 = makeHarness(undefined, "conductor");
     const m2 = makeMission(h2);
     await startWithFlow(h2, m2.id);
     pushFlow(h2, "awaiting-input");
-    assert.equal(h2.manager.get(m2.id)?.status, "waiting-user");
+    assert.equal(h2.manager.get(m2.id)?.status, "active");
     await h2.manager.stop(m2.id);
-    assert.equal(h2.manager.get(m2.id)?.status, "stopped");
+    assert.equal(h2.manager.get(m2.id)?.status, "closed");
+    assert.equal(h2.manager.get(m2.id)?.reasonCode, "user-stopped");
   });
 
-  it("waiting-user→awaiting-acceptance / waiting-user→failed / awaiting-acceptance→stopped", async () => {
+  it("徽标等待中 flow done → review / 失败 → closed；review→closed（stop）", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "awaiting-input");
     h.state.activeFlow = false;
     pushFlow(h, "done", [{ id: "t1", status: "done", output: "ok" }]);
-    assert.equal(h.manager.get(m.id)?.status, "awaiting-acceptance");
+    assert.equal(h.manager.get(m.id)?.status, "review");
     await h.manager.stop(m.id);
-    assert.equal(h.manager.get(m.id)?.status, "stopped");
+    assert.equal(h.manager.get(m.id)?.status, "closed");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "user-stopped");
 
     const h2 = makeHarness(undefined, "conductor");
     const m2 = makeMission(h2);
@@ -244,19 +252,21 @@ describe("迁移表合法边（现状钉住，重构不得回归）", () => {
     pushFlow(h2, "awaiting-input");
     h2.state.activeFlow = false;
     pushFlow(h2, "done", [{ id: "t1", status: "failed", failureMessage: "x" }]);
-    assert.equal(h2.manager.get(m2.id)?.status, "failed");
+    assert.equal(h2.manager.get(m2.id)?.status, "closed");
+    assert.equal(h2.manager.get(m2.id)?.reasonCode, "flow-tasks-failed");
   });
 });
 
 describe("TDD-red：applyFlowPhase 白名单守卫", () => {
-  it("未识别 phase 不得把 waiting-user 拉回 running", async () => {
+  it("未识别 phase 不得清除等待徽标", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "awaiting-input");
-    assert.equal(h.manager.get(m.id)?.status, "waiting-user");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "awaiting-input");
     pushFlow(h, "paused");
-    assert.equal(h.manager.get(m.id)?.status, "waiting-user", "未知 phase 应按白名单忽略而非落入 else→running");
+    assert.equal(h.manager.get(m.id)?.status, "active");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "awaiting-input", "未知 phase 应按白名单忽略而非清除徽标");
   });
 });
 
@@ -300,25 +310,25 @@ describe("TDD-red：history mission_id 归因可区分", () => {
 });
 
 describe("TDD-red：结构化 reasonCode", () => {
-  it("进入 waiting-user/failed 的快照携带 kebab-case reasonCode，回 running 清除", async () => {
+  it("等待/关闭的快照携带 kebab-case reasonCode，回常态执行清除等待徽标", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "awaiting-input");
     const waiting = h.manager.get(m.id) as { status: string; reasonCode?: unknown } | undefined;
-    assert.equal(waiting?.status, "waiting-user");
+    assert.equal(waiting?.status, "active");
     assert.equal(typeof waiting?.reasonCode, "string");
     assert.match(String(waiting?.reasonCode), KEBAB);
 
     pushFlow(h, "working", [{ id: "t1", status: "running" }]);
     const resumed = h.manager.get(m.id) as { status: string; reasonCode?: unknown } | undefined;
-    assert.equal(resumed?.status, "running");
+    assert.equal(resumed?.status, "active");
     assert.equal(resumed?.reasonCode, undefined);
 
     h.state.activeFlow = false;
     pushFlow(h, "done", [{ id: "t1", status: "failed", failureMessage: "boom" }]);
     const failed = h.manager.get(m.id) as { status: string; reasonCode?: unknown } | undefined;
-    assert.equal(failed?.status, "failed");
+    assert.equal(failed?.status, "closed");
     assert.equal(typeof failed?.reasonCode, "string");
     assert.match(String(failed?.reasonCode), KEBAB);
   });
@@ -375,21 +385,18 @@ describe("统一状态迁移表", () => {
   it("合法边集合与设计一致，非法边缺席", () => {
     const legal = (from: string, to: string) =>
       (MISSION_TRANSITIONS as Record<string, ReadonlySet<string>>)[from]?.has(to) === true;
-    // 15 条合法边
     const legalEdges: [string, string][] = [
-      ["draft", "running"], ["draft", "stopped"],
-      ["running", "waiting-user"], ["running", "awaiting-acceptance"], ["running", "stopped"], ["running", "failed"],
-      ["waiting-user", "running"], ["waiting-user", "awaiting-acceptance"], ["waiting-user", "stopped"], ["waiting-user", "failed"],
-      ["awaiting-acceptance", "accepted"], ["awaiting-acceptance", "stopped"],
+      ["draft", "active"], ["draft", "closed"],
+      ["active", "review"], ["active", "closed"],
+      ["review", "active"], ["review", "closed"],
     ];
     for (const [f, t] of legalEdges) assert.ok(legal(f, t), `${f}→${t} 应为合法边`);
     // 非法边：终态出边、跳级、回退
     const illegalEdges: [string, string][] = [
-      ["draft", "accepted"], ["draft", "awaiting-acceptance"], ["draft", "failed"],
-      ["awaiting-acceptance", "running"], ["awaiting-acceptance", "failed"],
-      ["accepted", "running"], ["accepted", "stopped"], ["accepted", "failed"],
-      ["stopped", "running"], ["stopped", "failed"],
-      ["failed", "running"], ["failed", "stopped"], ["failed", "awaiting-acceptance"],
+      ["draft", "review"],
+      ["active", "draft"],
+      ["review", "draft"],
+      ["closed", "draft"], ["closed", "active"], ["closed", "review"],
     ];
     for (const [f, t] of illegalEdges) assert.ok(!legal(f, t), `${f}→${t} 不得为合法边`);
   });
@@ -420,13 +427,12 @@ describe("FlowView 窄化与归属谓词", () => {
     assert.equal(v2.flowId, "f1");
   });
 
-  it("start 经统一迁移表：单条 started 生命周期事件", async () => {
+  it("start 经统一迁移表：draft→active 一次到位", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     const snap = await startWithFlow(h, m.id);
-    assert.equal(snap.status, "running");
-    const started = snap.events.filter((e) => e.kind === "lifecycle" && e.text === "started");
-    assert.equal(started.length, 1, "draft→running 走 transition 只记一次 started");
+    assert.equal(snap.status, "active");
+    assert.equal(snap.reasonCode, undefined);
   });
 
   it("flowOwnerOf：非空 missionId 才认归属", () => {
@@ -436,16 +442,6 @@ describe("FlowView 窄化与归属谓词", () => {
     assert.equal(flowOwnerOf(undefined), undefined);
   });
 
-  it("flowSig 噪声免疫：无关字段变化不再 bump revision", async () => {
-    const h = makeHarness(undefined, "conductor");
-    const m = makeMission(h);
-    await startWithFlow(h, m.id);
-    const rev1 = h.manager.get(m.id)!.revision;
-    // 仅 flow 级无关字段（goal/rounds/results）变化，phase/tasks/missionId 同 → 不产生新 commit
-    h.state.flow = { ...flowView("f1", "working", [{ id: "t1", sessionId: "s1", status: "running" }], m.id), goal: "changed", rounds: 99, results: { x: 1 } };
-    h.manager.syncFlow(h.room.roomId, h.state.flow);
-    assert.equal(h.manager.get(m.id)!.revision, rev1, "无关字段 churn 不应触发 commit");
-  });
 });
 
 describe("history.search missionId 过滤", () => {
@@ -460,27 +456,26 @@ describe("history.search missionId 过滤", () => {
   });
 });
 
-describe("awaiting-acceptance 不占房", () => {
-  it("AA 状态下同房间可开新工单", async () => {
+describe("review 不占房", () => {
+  it("review 状态下同房间可开新工单", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
-    driveToAcceptance(h, m.id);
-    assert.equal(h.manager.get(m.id)?.status, "awaiting-acceptance");
+    driveToReview(h, m.id);
+    assert.equal(h.manager.get(m.id)?.status, "review");
     const m2 = makeMission(h, { goal: "second" });
     const snap = await startWithFlow(h, m2.id);
-    assert.equal(snap.status, "running");
+    assert.equal(snap.status, "active");
   });
 });
 
 describe("m.output 单写者", () => {
-  it("回合输出走 events(kind=output)，output 仅终态 summarizeFlow", async () => {
+  it("output 仅终态 summarizeFlow 写入，中段回合输出不入 output", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     h.manager.onTurnDone("s1", h.room.roomId, "mid-run result");
     const cur = h.manager.get(m.id)!;
-    assert.ok(cur.events.some((e) => e.kind === "output" && e.text.includes("mid-run")));
     // flow 未 done 时 output 不被片段写入
     assert.equal(cur.output?.includes("mid-run") ?? false, false);
     pushFlow(h, "done", [{ id: "t1", name: "coder", status: "done", output: "shipped" }]);
@@ -498,7 +493,7 @@ describe("history clientMessageId NULL 归一", () => {
   });
 });
 
-describe("stopped 五路径 reasonCode（设计 9 码表）", () => {
+describe("closed 五路径 reasonCode", () => {
   const reasonOf = (h: Harness, id: string) =>
     (h.manager.get(id) as { reasonCode?: string } | undefined)?.reasonCode;
 
@@ -520,7 +515,7 @@ describe("stopped 五路径 reasonCode（设计 9 码表）", () => {
     await startWithFlow(h3, m3.id);
     h3.state.flow = undefined;
     h3.manager.syncFlow(h3.room.roomId, undefined);
-    assert.equal(h3.manager.get(m3.id)?.status, "stopped");
+    assert.equal(h3.manager.get(m3.id)?.status, "closed");
     assert.equal(reasonOf(h3, m3.id), "flow-lost");
   });
 
@@ -544,7 +539,7 @@ describe("stopped 五路径 reasonCode（设计 9 码表）", () => {
     });
     r.reconcile();
     const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
-    assert.equal(rec?.status, "stopped");
+    assert.equal(rec?.status, "closed");
     assert.equal(rec?.reasonCode, "interrupted-restart");
   });
 
@@ -552,10 +547,10 @@ describe("stopped 五路径 reasonCode（设计 9 码表）", () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
-    driveToAcceptance(h, m.id);
+    driveToReview(h, m.id);
     const child = h.manager.rework(m.id, "验收不通过");
     assert.equal(reasonOf(h, m.id), "closed-for-rework");
-    assert.equal(h.manager.get(m.id)?.status, "stopped");
+    assert.equal(h.manager.get(m.id)?.status, "closed");
     assert.equal(child.parentMissionId, m.id);
   });
 });
@@ -565,12 +560,10 @@ describe("TDD-red：accept() 固化 finishedAt", () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
-    driveToAcceptance(h, m.id);
+    driveToReview(h, m.id);
     const flowDoneAt = h.manager.get(m.id)?.finishedAt;
     assert.ok(typeof flowDoneAt === "number");
     await new Promise((r) => setTimeout(r, 10));
-    h.manager.review(m.id, { index: 0, verdict: "pass", note: "ok" });
-    h.manager.review(m.id, { index: 1, verdict: "pass", note: "ok" });
     const snap = h.manager.accept(m.id);
     assert.ok(snap.finishedAt !== undefined && snap.finishedAt >= snap.acceptance!.at);
     assert.ok(snap.finishedAt! > flowDoneAt!, "accept 应把 finishedAt 推进到验收时刻");
@@ -603,7 +596,7 @@ describe("P0：reconcile 按归属重绑续跑", () => {
     const r = restoredManager(h, flowView("f1", "done", [{ id: "t1", status: "done" }], m.id), false);
     r.reconcile();
     const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
-    assert.equal(rec?.status, "awaiting-acceptance");
+    assert.equal(rec?.status, "review");
     assert.notEqual(rec?.reasonCode, "interrupted-restart");
   });
 
@@ -614,7 +607,7 @@ describe("P0：reconcile 按归属重绑续跑", () => {
     const r = restoredManager(h, flowView("f1", "done", [{ id: "t1", status: "failed" }], m.id), false);
     r.reconcile();
     const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
-    assert.equal(rec?.status, "failed");
+    assert.equal(rec?.status, "closed");
     assert.equal(rec?.reasonCode, "flow-tasks-failed");
   });
 
@@ -625,19 +618,19 @@ describe("P0：reconcile 按归属重绑续跑", () => {
     const r = restoredManager(h, flowView("f1", "cancelled", [], m.id), false);
     r.reconcile();
     const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
-    assert.equal(rec?.status, "stopped");
+    assert.equal(rec?.status, "closed");
     assert.equal(rec?.reasonCode, "flow-cancelled");
   });
 
-  it("重绑成功补 resumed 审计事件", async () => {
+  it("重绑成功保持 active 且不产生关闭原因", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     const r = restoredManager(h, flowView("f1", "working", [{ id: "t1", sessionId: "s1", status: "running" }], m.id), true);
     r.reconcile();
-    const rec = r.get(m.id) as { status: string; events?: { kind: string; text: string }[] } | undefined;
-    assert.equal(rec?.status, "running");
-    assert.ok(rec?.events?.some((e) => e.text.includes("resumed")), "重绑应记 resumed 审计事件");
+    const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
+    assert.equal(rec?.status, "active");
+    assert.equal(rec?.reasonCode, undefined);
   });
 
   it("flow_snapshots 单房损坏：不抛错、返回 undefined 并删除坏行", async () => {
@@ -653,19 +646,29 @@ describe("P0：reconcile 按归属重绑续跑", () => {
 });
 
 describe("顺手批：supplement 重放 / m.error 保护 / 宽兜底观测", () => {
-  it("delivered:false 的补充在 flow 绑定时重放", async () => {
+  it("未投递的补充在 flow 绑定时重放（无送达簿记，靠 replayed 内存标记去重）", async () => {
     const h = makeHarness(undefined, "conductor");
+    const calls: string[] = [];
+    h.deps.supplementActive = (_r, t) => {
+      calls.push(t);
+      return true;
+    };
     const m = makeMission(h);
     await h.manager.start(m.id); // 默认派发无 flow → 补充仅记录不投递
     await h.manager.supplement(m.id, "extra constraint");
-    let rec = h.manager.get(m.id) as { supplements?: { delivered: boolean }[] } | undefined;
-    assert.equal(rec?.supplements?.[0]?.delivered, false);
+    assert.equal(calls.length, 0, "无绑定 flow 不投递");
+    const rec0 = h.manager.get(m.id)!;
+    assert.equal(rec0.supplements.length, 1, "文本永远入合约轨迹");
+    assert.equal(rec0.supplements[0]!.text, "extra constraint");
     // flow 归属出现并绑定（onTurnDone → syncFlow）触发重放
     h.state.activeFlow = true;
     h.state.flow = flowView("f1", "working", [{ id: "t1", sessionId: "s1", status: "running" }], m.id);
     h.manager.onTurnDone("s1", h.room.roomId, "progress");
-    rec = h.manager.get(m.id) as { supplements?: { delivered: boolean }[] } | undefined;
-    assert.equal(rec?.supplements?.[0]?.delivered, true);
+    assert.equal(calls.length, 1, "绑定后重放一次");
+    assert.match(calls[0]!, /extra constraint/);
+    // 再次 syncFlow 不重复重放
+    h.manager.syncFlow(h.room.roomId, h.state.flow);
+    assert.equal(calls.length, 1, "replayed 标记防重复投递");
   });
 
   it("补充派发失败不覆写 m.error", async () => {
@@ -675,22 +678,9 @@ describe("顺手批：supplement 重放 / m.error 保护 / 宽兜底观测", () 
     h.manager.onTurnDone("s1", h.room.roomId, "progress"); // 绑定 flow
     h.deps.supplementActive = () => { throw new Error("send failed"); };
     await h.manager.supplement(m.id, "boom");
-    const rec = h.manager.get(m.id) as { error?: string; events?: { kind: string; text: string }[] } | undefined;
+    const rec = h.manager.get(m.id) as { error?: string } | undefined;
     assert.equal(rec?.error, undefined);
-    assert.ok(rec?.events?.some((e) => e.text.includes("supplement dispatch failed")));
+    assert.equal(h.manager.get(m.id)!.supplements.some((sp) => sp.text === "boom"), true, "投递失败文本仍入合约轨迹");
   });
 
-  it("dispatching 宽兜底命中记一条观测事件", async () => {
-    const h = makeHarness(undefined, "conductor");
-    const m = makeMission(h);
-    h.setDispatch(async () => {
-      // 派发窗口内 s2 回合完成到达：不在 sent/pending，走宽兜底归因
-      h.manager.onTurnDone("s2", h.room.roomId, "early output");
-      return { sent: ["s1"], mentioned: [], skipped: [] };
-    });
-    await h.manager.start(m.id);
-    const rec = h.manager.get(m.id) as { events?: { kind: string; text: string }[] } | undefined;
-    const hits = rec?.events?.filter((e) => e.text.includes("broad fallback")) ?? [];
-    assert.equal(hits.length, 1);
-  });
 });

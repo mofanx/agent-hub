@@ -30,7 +30,7 @@ test("mission source: 同一来源跨客户端和停止后重放返回原工单"
   assert.equal(f.create().id, first.id);
   await f.manager.stop(first.id);
   assert.equal(f.create().id, first.id);
-  assert.equal(f.create().status, "stopped");
+  assert.equal(f.create().status, "closed");
   assert.equal(f.manager.list().length, 1);
 });
 
@@ -40,7 +40,7 @@ test("mission source: 重启后来源去重仍有效，不重新启动终态工�
   await f.manager.stop(first.id);
   const restored = fixture(f.meta);
   assert.equal(restored.create().id, first.id);
-  assert.equal(restored.create().status, "stopped");
+  assert.equal(restored.create().status, "closed");
 });
 
 test("mission source: 删除工单后来源仍已消费，不能由旧卡重建", async () => {

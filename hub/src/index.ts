@@ -810,22 +810,23 @@ const missionManager = new MissionManager({
     broadcast({ method, params } as HubEvent);
     // mission 进入终态 → "task.done" 事件唤醒（roomId 取自 mission 快照）
     if (method === "mission.update") {
-      const m = (params as { mission?: { id?: string; roomId?: string; status?: string; reasonCode?: string } }).mission;
+      const m = (params as { mission?: { id?: string; roomId?: string; status?: string; reasonCode?: string; acceptance?: unknown } }).mission;
       if (!m?.roomId) return;
-      if (m.status === "accepted" || m.status === "stopped" || m.status === "failed") {
+      if (m.status === "closed") {
         fireEventTasks(m.roomId, "task.done", { status: m.status });
-        if (m.status === "accepted") notifyOffline(m.roomId, "task.done");
+        if (m.acceptance !== undefined) notifyOffline(m.roomId, "task.done");
         // 系统原因失败/中断对用户可见（user-stopped/closed-for-rework 是用户自己点的）
-        else if (m.status === "failed" || (m.reasonCode !== undefined && m.reasonCode !== "user-stopped" && m.reasonCode !== "closed-for-rework"))
+        else if (m.reasonCode !== undefined && m.reasonCode !== "user-stopped" && m.reasonCode !== "closed-for-rework")
           pushMissionAttention(m);
-      } else if (m.status === "waiting-user") {
+      } else if (m.status === "active" && m.reasonCode !== undefined) {
+        // waiting 降徽标位：active+reasonCode（awaiting-input/retry、native-goal-*）仍需用户关注
         pushMissionAttention(m);
       } else if (m.id) {
         lastMissionAttention.delete(m.id);
       }
-      // awaiting-acceptance 提醒定时器：进入排一次，离开取消
+      // 待验收挂起提醒定时器：进入排一次，离开取消
       if (m.id) {
-        if (m.status === "awaiting-acceptance") scheduleAaReminder(m.id, m.roomId);
+        if (m.status === "review") scheduleAaReminder(m.id, m.roomId);
         else clearAaReminder(m.id);
       }
     }
@@ -982,7 +983,7 @@ restoreRuntime
       persistState();
       // aaReminders 为内存态：重启后对存量 awaiting-acceptance 单补排一次性提醒
       for (const snap of missionManager.list()) {
-        if (snap.status === "awaiting-acceptance") scheduleAaReminder(snap.id, snap.roomId);
+        if (snap.status === "review") scheduleAaReminder(snap.id, snap.roomId);
       }
     } catch (err) {
       logError("post-restore reconcile", err);
@@ -1084,6 +1085,7 @@ const REASON_LABEL: Record<string, string> = {
   "interrupted-restart": "重启中断",
   "closed-for-rework": "返工关闭",
   "awaiting-acceptance": "等待验收",
+  "review": "等待验收",
 };
 const reasonLabel = (code: string | undefined): string | undefined =>
   code === undefined ? undefined : (REASON_LABEL[code] ?? code);
@@ -1106,8 +1108,8 @@ function scheduleAaReminder(id: string, roomId: string): void {
   if (aaReminders.has(id)) return;
   const t = setTimeout(() => {
     aaReminders.delete(id);
-    if (missionManager.get(id)?.status === "awaiting-acceptance")
-      notifyOffline(roomId, "attention", reasonLabel("awaiting-acceptance"), id);
+    if (missionManager.get(id)?.status === "review")
+      notifyOffline(roomId, "attention", reasonLabel("review"), id);
   }, AWAITING_ACCEPTANCE_REMINDER_MS);
   t.unref?.();
   aaReminders.set(id, t);
@@ -2082,9 +2084,6 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
   "mission.submitForReview": (p) => ({ mission: missionManager.submitForReview(missionIdOf(p)) }),
   "mission.stop": (p) =>
     missionManager.stop(missionIdOf(p), typeof p.reason === "string" ? p.reason : undefined).then((mission) => ({ mission })),
-  "mission.review": (p) => ({
-    mission: missionManager.review(missionIdOf(p), { index: p.index, verdict: p.verdict, taskIds: p.taskIds, note: p.note }),
-  }),
   "mission.accept": (p) => ({ mission: missionManager.accept(missionIdOf(p), p.note) }),
   "mission.rework": (p) => ({ mission: missionManager.rework(missionIdOf(p), p.note) }),
   "mission.updateContract": (p) => ({

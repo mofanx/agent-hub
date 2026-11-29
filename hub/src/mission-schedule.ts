@@ -171,7 +171,7 @@ export async function runMissionTask(
     deps.hasActiveFlow(room.roomId) ||
     room.members.some((mem) => deps.isMemberBusy(mem.sessionId)) ||
     deps.activeMissions(room.roomId).some((x) =>
-      ["running", "waiting-user", "awaiting-acceptance"].includes(x.status),
+      ["active", "review"].includes(x.status),
     );
   if (occupied) throw new Error(`room ${room.roomId} occupied; mission task skipped`);
   const draft = deps.createMission({

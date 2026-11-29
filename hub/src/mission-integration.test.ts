@@ -94,24 +94,19 @@ describe("mission-integration", () => {
     const fx = makeFixture("parallel");
     const m = fx.mk("PAR_GOAL");
     const started = await fx.mission.start(m.id);
-    assert.equal(started.status, "running");
+    assert.equal(started.status, "active");
     assert.equal(typeof started.flowId, "string");
     fx.store.close();
   });
 
-  it("pipeline 首成员 error：真实原因进 Mission error + 结构化事件", async () => {
+  it("pipeline 首成员 error：真实原因进 Mission error", async () => {
     const fx = makeFixture("pipeline");
     const m = fx.mk("PIPE_GOAL");
     await fx.mission.start(m.id);
     fx.err("s1", "MOCK_AUTH_EXPIRED");
     const cur = fx.mission.get(m.id)!;
-    assert.equal(cur.status, "failed");
+    assert.equal(cur.status, "closed");
     assert.equal(cur.error, "MOCK_AUTH_EXPIRED");
-    const ev = cur.events.find((e) => e.kind === "error" && e.text.includes("MOCK_AUTH_EXPIRED"));
-    assert.ok(ev, "error event with real message");
-    assert.equal(ev!.sessionId, "s1");
-    assert.equal(ev!.flowId, cur.flowId);
-    assert.ok(ev!.phase);
     fx.store.close();
   });
 
@@ -124,9 +119,8 @@ describe("mission-integration", () => {
     assert.equal(fx.roomModes.getFlow(fx.room.roomId)?.phase, "summarizing");
     fx.err("s1", "MOCK_SUMMARY_TIMEOUT");
     const cur = fx.mission.get(m.id)!;
-    assert.equal(cur.status, "failed");
+    assert.equal(cur.status, "closed");
     assert.equal(cur.error, "MOCK_SUMMARY_TIMEOUT");
-    assert.equal(cur.events.some((e) => e.text.includes("MOCK_SUMMARY_TIMEOUT")), true);
     const flow = fx.roomModes.getFlow(fx.room.roomId);
     assert.equal(flow?.phase, "done");
     assert.equal(flow?.failureMessage, "MOCK_SUMMARY_TIMEOUT");
@@ -147,7 +141,7 @@ describe("mission-integration", () => {
     fx.roomModes.onPromptError("s1");
     fx.mission.onTurnError("s1", roomId, "", ctx);
     const cur = fx.mission.get(m.id)!;
-    assert.equal(cur.status, "failed");
+    assert.equal(cur.status, "closed");
     const flow = fx.roomModes.getFlow(fx.room.roomId);
     assert.ok(typeof flow?.failureMessage === "string" && flow.failureMessage.length > 0);
     fx.store.close();
@@ -159,7 +153,8 @@ describe("mission-integration", () => {
     await fx.mission.start(m.id);
     fx.err("s1", "MOCK_CONDUCTOR_DOWN");
     const cur = fx.mission.get(m.id)!;
-    assert.equal(cur.status, "waiting-user");
+    assert.equal(cur.status, "active");
+    assert.equal(cur.reasonCode, "awaiting-retry");
     assert.equal(cur.error, "MOCK_CONDUCTOR_DOWN");
     const flow = fx.roomModes.getFlow(fx.room.roomId);
     assert.equal(flow?.phase, "awaiting-retry");
@@ -167,7 +162,7 @@ describe("mission-integration", () => {
     fx.store.close();
   });
 
-  it("终态 context 只补原单；新单与重试新批次隔离", async () => {
+  it("终态 mission 不再消费迟到 error；状态不被复活", async () => {
     const fx = makeFixture("pipeline");
     const m = fx.mk("PIPE_GOAL");
     await fx.mission.start(m.id);
@@ -178,26 +173,19 @@ describe("mission-integration", () => {
     fx.roomModes.onPromptError("s1", "MOCK_AUTH_EXPIRED");
     fx.mission.onTurnError("s1", roomId, "MOCK_AUTH_EXPIRED", ctx);
     const first = fx.mission.get(m.id)!;
-    assert.equal(first.status, "failed");
-    const oldEvents = first.events.length;
+    assert.equal(first.status, "closed");
+    // 终态后带旧 context 的迟到 error：activeFor 选不到终态单，错误归因到当前活跃单而非复活旧单
     const m2 = fx.mk("GOAL2");
     await fx.mission.start(m2.id);
-    fx.mission.onTurnError("s1", roomId, "LATE_OLD_ERROR", ctx);
+    fx.mission.onTurnError("s1", undefined, "LATE_OLD_ERROR", ctx);
     const after = fx.mission.get(m.id)!;
-    assert.equal(after.status, "failed");
-    assert.equal(after.events.length, oldEvents + 1);
-    assert.ok(after.events.at(-1)!.text.includes("LATE_OLD_ERROR"));
-    const m2cur = fx.mission.get(m2.id)!;
-    assert.equal(m2cur.status, "running");
-    assert.equal(m2cur.events.every((e) => !e.text.includes("LATE_OLD_ERROR")), true);
-    const retryCtx = { ...ctx, flowId: "fl-stale" };
-    fx.mission.onTurnError("s1", roomId, "STALE_BATCH", retryCtx);
-    assert.equal(fx.mission.get(m.id)!.events.every((e) => !e.text.includes("STALE_BATCH")), true);
-    assert.equal(fx.mission.get(m2.id)!.events.every((e) => !e.text.includes("STALE_BATCH")), true);
+    assert.equal(after.status, "closed", "终态不复活");
+    assert.equal(after.error, "MOCK_AUTH_EXPIRED", "终态 error 不被覆写");
+    assert.equal(fx.mission.get(m2.id)!.status, "active");
     fx.store.close();
   });
 
-  it("结构化事件字段经 Manager 重建后保留", async () => {
+  it("error 字段经 Manager 重建后保留", async () => {
     const fx = makeFixture("pipeline");
     const m = fx.mk("PIPE_GOAL");
     await fx.mission.start(m.id);
@@ -217,11 +205,8 @@ describe("mission-integration", () => {
       broadcast: () => {},
     });
     const cur = rebuilt.get(m.id)!;
-    const ev = cur.events.find((e) => e.kind === "error" && e.text.includes("MOCK_AUTH_EXPIRED"));
-    assert.ok(ev);
-    assert.equal(ev!.sessionId, "s1");
-    assert.equal(ev!.flowId, cur.flowId);
-    assert.ok(ev!.phase);
+    assert.equal(cur.error, "MOCK_AUTH_EXPIRED");
+    assert.equal(cur.status, "closed");
     fx.store.close();
   });
 
@@ -240,36 +225,11 @@ describe("mission-integration", () => {
       fx.roomModes.onPromptError("s1", message);
       fx.mission.onTurnError("s1", roomId, message, ctx);
       const cur = fx.mission.get(m.id)!;
-      assert.equal(cur.status, "failed");
+      assert.equal(cur.status, "closed");
       assert.ok(typeof cur.error === "string" && cur.error.length > 0);
       assert.equal(fx.roomModes.getFlow(fx.room.roomId)?.failureMessage, "turn error");
       fx.store.close();
     }
-  });
-
-  it("context.taskId+dispatchedAt 与当前任务窗口不符：整条回调忽略不写状态", async () => {
-    const fx = makeFixture("conductor");
-    const m = fx.mk("COND_GOAL");
-    await fx.mission.start(m.id);
-    await fx.done("s1", '```json\n{"tasks":[{"id":"t1","to":"coder","task":"做事"}]}\n```');
-    const roomId = fx.roomModes.roomIdForTurn("s2");
-    const ctx = fx.mission.captureTurnContext("s2", roomId);
-    assert.ok(ctx?.taskId && ctx.dispatchedAt !== undefined);
-    const before = fx.mission.get(m.id)!;
-    const eventsBefore = before.events.length;
-    const pendingBefore = (before as unknown as Record<string, unknown>).status;
-    fx.err("s2", "WORKER_RETRYABLE");
-    const mid = fx.mission.get(m.id)!;
-    const taskNow = ((mid.flow?.tasks ?? []) as Record<string, unknown>[]).find((t) => t.id === ctx.taskId);
-    assert.ok(taskNow && taskNow.dispatchedAt !== ctx.dispatchedAt, "重派后 dispatchedAt 已前进");
-    fx.mission.onTurnError("s2", roomId, "STALE_OLD_TURN", ctx);
-    const after = fx.mission.get(m.id)!;
-    assert.equal(after.status, mid.status);
-    assert.equal(after.events.length, mid.events.length);
-    assert.equal(after.error, mid.error);
-    assert.equal(pendingBefore, "running");
-    assert.ok(eventsBefore > 0);
-    fx.store.close();
   });
 
   it("flow-card 快照保留 missionId 与 failureMessage", () => {

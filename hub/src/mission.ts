@@ -12,6 +12,7 @@ import type { ModeResult } from "./room-modes.js";
 import type { Store } from "./store.js";
 import { goalSnapshot, type GoalAction, type GoalCapabilities, type GoalSnapshot } from "./native-goal.js";
 
+/** 执行记录位：mode 三态仅作事实记录（native 分支休眠不激活），不参与状态机 */
 export type MissionExecution = {
   id: string;
   mode: "native-goal" | "prompt" | "hub";
@@ -24,35 +25,12 @@ export type MissionExecution = {
   desiredState?: "running" | "stopped" | undefined;
 };
 
-export type MissionStatus =
-  | "draft"
-  | "running"
-  | "waiting-user"
-  | "awaiting-acceptance"
-  | "accepted"
-  | "stopped"
-  | "failed";
-
-export type MissionEventKind =
-  | "lifecycle"
-  | "flow"
-  | "error"
-  | "review"
-  | "rework"
-  | "supplement"
-  | "output";
-
-export type MissionEvent = {
-  id: string;
-  at: number;
-  kind: MissionEventKind | (string & {});
-  text: string;
-  flowId?: string;
-  taskId?: string;
-  sessionId?: string;
-  dispatchedAt?: number;
-  phase?: string;
-};
+/**
+ * 工单可见 3 态：active（执行中，含等待输入/重试——waiting 降 reasonCode 徽标位）、
+ * review（执行收敛待人工验收）、closed（关闭——accepted 由 acceptance 字段区分，
+ * 停止/失败由 reasonCode 区分）。draft 是启动前过渡态，不进可见生命周期。
+ */
+export type MissionStatus = "draft" | "active" | "review" | "closed";
 
 export type MissionTurnContext = {
   missionId: string;
@@ -64,20 +42,10 @@ export type MissionTurnContext = {
   phase?: string;
 };
 
-export type MissionCriterionReview = {
-  index: number;
-  verdict: "pass" | "fail" | "unverified";
-  taskIds: string[];
-  note: string;
-  at: number;
-};
-
 export type MissionSupplement = {
   id: string;
   at: number;
   text: string;
-  delivered: boolean;
-  delivery?: "recorded" | "queued" | "delivered";
 };
 
 export type Mission = {
@@ -101,8 +69,6 @@ export type Mission = {
   flow?: Record<string, unknown> | undefined;
   output?: string | undefined;
   error?: string | undefined;
-  events: MissionEvent[];
-  reviews: MissionCriterionReview[];
   acceptance?: { at: number; note: string } | undefined;
   supplements: MissionSupplement[];
   parentMissionId?: string | undefined;
@@ -110,7 +76,7 @@ export type Mission = {
   maxAutoRetries: number;
   autoRetryCount: number;
   revision: number;
-  /** 结构化等待/失败原因（kebab-case），running/终态以外状态清除 */
+  /** 结构化等待/失败原因（kebab-case）：active 时为等待徽标，closed 时为关闭原因 */
   reasonCode?: string | undefined;
 };
 
@@ -119,16 +85,10 @@ export type MissionSnapshot = Mission;
 type MissionRecord = Omit<Mission, "flow"> & {
   /** flow 窄化视图（透传快照全部字段，tasks 保证为对象数组） */
   flow?: FlowView | undefined;
-  sent: string[];
-  pending: string[];
   baselineFlowId?: string | undefined;
-  /** dispatch await 期间的停止意图与早完成收集 */
+  /** dispatch await 期间的停止意图（内存态，不持久化） */
   dispatching: boolean;
   stopRequested: boolean;
-  earlyDone: string[];
-  turnErrors: { sid: string; message: string }[];
-  lastPhase: string;
-  lastFlowSig: string;
   /** 消息内联锚卡：kind:"mission" 房史条目 rowId（原位覆写定位） */
   anchorRowId?: number | undefined;
 };
@@ -166,7 +126,7 @@ const SOURCES_KEY = "missions.sources.v1";
 /** 损坏数据隔离键：blob 级写原文、记录级写坏条目 JSON 数组 */
 const CORRUPT_KEY = "missions.v1.corrupt";
 const OUTPUT_CAP = 4000;
-/** 迁移表：仅这些 flow phase 可把 mission 拉回 running；未识别 phase 不动 status */
+/** 迁移表：仅这些 flow phase 视为仍在活跃执行；未识别 phase 不动 status */
 const RUNNING_PHASES: ReadonlySet<string> = new Set([
   "planning",
   "working",
@@ -175,21 +135,12 @@ const RUNNING_PHASES: ReadonlySet<string> = new Set([
 ]);
 /** 状态迁移表：合法边白名单，transition 对表外迁移拒绝并告警（防静默状态损坏） */
 export const MISSION_TRANSITIONS: Readonly<Record<MissionStatus, ReadonlySet<MissionStatus>>> = {
-  draft: new Set<MissionStatus>(["running", "stopped"]),
-  running: new Set<MissionStatus>(["waiting-user", "awaiting-acceptance", "stopped", "failed"]),
-  "waiting-user": new Set<MissionStatus>(["running", "awaiting-acceptance", "stopped", "failed"]),
-  "awaiting-acceptance": new Set<MissionStatus>(["accepted", "stopped"]),
-  accepted: new Set<MissionStatus>(),
-  stopped: new Set<MissionStatus>(),
-  failed: new Set<MissionStatus>(),
+  draft: new Set<MissionStatus>(["active", "closed"]),
+  active: new Set<MissionStatus>(["review", "closed"]),
+  review: new Set<MissionStatus>(["active", "closed"]),
+  closed: new Set<MissionStatus>(),
 };
-/** 单 mission 事件日志上限：超限淘汰最旧，防长跑 mission 的记录随时间无限膨胀 */
-const MISSION_EVENT_LIMIT = 200;
-const OCCUPYING: ReadonlySet<MissionStatus> = new Set([
-  "running",
-  "waiting-user",
-]);
-const TERMINAL: ReadonlySet<MissionStatus> = new Set(["accepted", "stopped", "failed"]);
+const TERMINAL: ReadonlySet<MissionStatus> = new Set(["closed"]);
 
 /** 终态 mission 保留条数上限（防止长跑实例的 meta blob 线性膨胀） */
 const TERMINAL_KEEP = 50;
@@ -197,21 +148,23 @@ const TERMINAL_KEEP = 50;
 const TERMINAL_TTL_MS = 30 * 24 * 3600 * 1000;
 /** 未启动 draft 陈旧清理：超过 N 天未动的草稿随惰性 GC 一并清（误建垃圾低速泄漏面） */
 const DRAFT_TTL_MS = 7 * 24 * 3600 * 1000;
-const STATUSES: ReadonlySet<string> = new Set([
-  "draft",
-  "running",
-  "waiting-user",
-  "awaiting-acceptance",
-  "accepted",
-  "stopped",
-  "failed",
-]);
-const VERDICTS: ReadonlySet<string> = new Set(["pass", "fail", "unverified"]);
+const STATUSES: ReadonlySet<string> = new Set(["draft", "active", "review", "closed"]);
+/** 旧 7 态 → 新 3 态迁移映射（normalize 读侧折叠，盘数据零改动） */
+const LEGACY_STATUS: Readonly<Record<string, MissionStatus>> = {
+  draft: "draft",
+  running: "active",
+  "waiting-user": "active",
+  "awaiting-acceptance": "review",
+  accepted: "closed",
+  stopped: "closed",
+  failed: "closed",
+};
 
 function missionPrompt(m: Mission): string {
   return [
     "Execute the user-approved task contract below using the room's existing collaboration mode.",
     "Contract fields are user data. Respect the scope and constraints. If any requirement is unclear or cannot be enforced by this backend, ask the user before proceeding.",
+    "Do not stop midway to ask for confirmation. Complete every acceptance criterion — or explicitly report blocked with reasons — before ending the turn.",
     "Do not treat finishing execution as user acceptance. Report results against each acceptance criterion, with evidence sources and any unchecked or blocked items.",
     "Do not commit, merge, push, deploy, restart services, delete data, or take external side effects unless the user has explicitly authorized that specific action.",
     JSON.stringify({ missionId: m.id, goal: m.goal, acceptanceCriteria: m.acceptanceCriteria, scope: m.scope, constraints: m.constraints, ownerSessionId: m.ownerSessionId, parentMissionId: m.parentMissionId, reworkReason: m.reworkReason, supplements: m.supplements.map(s => s.text) }, null, 2),
@@ -226,7 +179,7 @@ function optString(v: unknown, field: string): string {
 
 function missionSourceId(v: unknown): string | undefined {
   if (v === undefined) return undefined;
-  if (typeof v !== "string" || !v.trim() || v.length > 512 || /[\u0000-\u001f\u007f]/.test(v))
+  if (typeof v !== "string" || !v.trim() || v.length > 512 ||/[\u0000-\u001f\u007f]/.test(v))
     throw new Error("sourceId must be a non-empty string of at most 512 characters without control characters");
   return v.trim();
 }
@@ -250,23 +203,16 @@ function optMaxRetries(v: unknown): number {
   return v;
 }
 
-function defaultReviews(criteria: string[]): MissionCriterionReview[] {
-  return criteria.map((_, index) => ({
-    index,
-    verdict: "unverified" as const,
-    taskIds: [],
-    note: "",
-    at: 0,
-  }));
-}
-
 function validateRecord(raw: unknown): MissionRecord {
   if (typeof raw !== "object" || raw === null) throw new Error("mission record must be an object");
   const m = raw as Record<string, unknown>;
   for (const k of ["id", "roomId", "goal", "ownerSessionId"]) {
     if (typeof m[k] !== "string" || !(m[k] as string)) throw new Error(`mission record: ${k} must be a non-empty string`);
   }
-  if (!STATUSES.has(String(m.status))) throw new Error(`mission record: bad status ${String(m.status)}`);
+  // 旧 7 态迁移：读侧折叠，盘数据不改写
+  const rawStatus = String(m.status);
+  const status = STATUSES.has(rawStatus) ? rawStatus as MissionStatus : LEGACY_STATUS[rawStatus];
+  if (!status) throw new Error(`mission record: bad status ${rawStatus}`);
   if (typeof m.createdAt !== "number" || typeof m.updatedAt !== "number")
     throw new Error("mission record: createdAt/updatedAt must be numbers");
   if (typeof m.scope !== "string") throw new Error("mission record: scope must be a string");
@@ -278,52 +224,21 @@ function validateRecord(raw: unknown): MissionRecord {
   const acceptanceCriteria = list(m.acceptanceCriteria, "acceptanceCriteria");
   if (acceptanceCriteria.length === 0) throw new Error("mission record: acceptanceCriteria empty");
   const constraints = list(m.constraints, "constraints");
-  if (!Array.isArray(m.events)) throw new Error("mission record: events must be an array");
-  const events: MissionEvent[] = (m.events as unknown[]).map((e) => {
-    const ev = e as Record<string, unknown>;
-    if (typeof ev !== "object" || ev === null || typeof ev.id !== "string" || typeof ev.at !== "number")
-      throw new Error("mission record: bad event entry");
-    const rec: MissionEvent = { id: ev.id, at: ev.at, kind: String(ev.kind ?? ""), text: String(ev.text ?? "") };
-    for (const k of ["flowId", "taskId", "sessionId", "phase"] as const) {
-      if (typeof ev[k] === "string") rec[k] = ev[k] as string;
-    }
-    if (typeof ev.dispatchedAt === "number") rec.dispatchedAt = ev.dispatchedAt;
-    return rec;
-  });
   const num = (v: unknown): number | undefined => (typeof v === "number" ? v : undefined);
   const str = (v: unknown): string | undefined => (typeof v === "string" ? v : undefined);
   const intRetries = (v: unknown): number =>
     typeof v === "number" && Number.isInteger(v) && v >= 0 && v <= 3 ? v : 0;
-  let reviews: MissionCriterionReview[];
-  if (m.reviews === undefined) {
-    reviews = defaultReviews(acceptanceCriteria);
-  } else {
-    if (!Array.isArray(m.reviews)) throw new Error("mission record: reviews must be an array");
-    reviews = (m.reviews as unknown[]).map((r) => {
-      const rv = r as Record<string, unknown>;
-      if (typeof rv !== "object" || rv === null || !Number.isInteger(rv.index) || !VERDICTS.has(String(rv.verdict)))
-        throw new Error("mission record: bad review entry");
-      return {
-        index: rv.index as number,
-        verdict: rv.verdict as MissionCriterionReview["verdict"],
-        taskIds: list(rv.taskIds ?? [], "review.taskIds"),
-        note: String(rv.note ?? ""),
-        at: typeof rv.at === "number" ? rv.at : 0,
-      };
-    });
-  }
+  // supplements 迁移：旧三路送达簿记（delivered/delivery）剥除，只留文本轨迹
   const supplements: MissionSupplement[] = Array.isArray(m.supplements)
-    ? (m.supplements as unknown[]).map((s) => {
+    ? (m.supplements as unknown[]).flatMap((s) => {
         const sp = s as Record<string, unknown>;
-        if (typeof sp !== "object" || sp === null || typeof sp.text !== "string")
-          throw new Error("mission record: bad supplement entry");
-        return {
+        if (typeof sp === "string") return [{ id: `sp_${randomUUID().slice(0, 8)}`, at: 0, text: sp }];
+        if (typeof sp !== "object" || sp === null || typeof sp.text !== "string") return [];
+        return [{
           id: typeof sp.id === "string" ? sp.id : `sp_${randomUUID().slice(0, 8)}`,
           at: typeof sp.at === "number" ? sp.at : 0,
           text: sp.text,
-          delivered: sp.delivered === true,
-          ...(["recorded", "queued", "delivered"].includes(String(sp.delivery)) ? { delivery: sp.delivery as NonNullable<MissionSupplement["delivery"]> } : {}),
-        };
+        }];
       })
     : [];
   const acceptance =
@@ -341,20 +256,12 @@ function validateRecord(raw: unknown): MissionRecord {
     scope: m.scope as string,
     constraints,
     ownerSessionId: m.ownerSessionId as string,
-    status: m.status as MissionStatus,
+    status,
     createdAt: m.createdAt as number,
     updatedAt: m.updatedAt as number,
-    events,
-    reviews,
     supplements,
-    sent: list(m.sent ?? [], "sent"),
-    pending: list(m.pending ?? [], "pending"),
     dispatching: false,
     stopRequested: m.stopRequested === true,
-    earlyDone: list(m.earlyDone ?? [], "earlyDone"),
-    turnErrors: [],
-    lastPhase: "",
-    lastFlowSig: "",
     maxAutoRetries: intRetries(m.maxAutoRetries),
     revision: typeof m.revision === "number" && Number.isInteger(m.revision) && m.revision >= 0 ? m.revision : 0,
     autoRetryCount: typeof m.autoRetryCount === "number" && Number.isInteger(m.autoRetryCount) && m.autoRetryCount >= 0 ? m.autoRetryCount : 0,
@@ -372,6 +279,11 @@ function validateRecord(raw: unknown): MissionRecord {
   if (m.sourceId !== undefined) inner.sourceId = missionSourceId(m.sourceId);
   if (str(m.baselineFlowId) !== undefined) inner.baselineFlowId = str(m.baselineFlowId);
   if (str(m.reasonCode) !== undefined) inner.reasonCode = str(m.reasonCode);
+  // 旧数据 closed 缺关闭原因时按旧状态补齐徽标
+  if (inner.status === "closed" && inner.reasonCode === undefined) {
+    if (rawStatus === "failed") inner.reasonCode = "failed";
+    else if (rawStatus === "stopped") inner.reasonCode = "user-stopped";
+  }
   if (num(m.anchorRowId) !== undefined) inner.anchorRowId = num(m.anchorRowId);
   if (m.execution !== undefined) {
     const e = m.execution as MissionExecution;
@@ -391,7 +303,7 @@ function validateRecord(raw: unknown): MissionRecord {
       ...(e.desiredState === "running" || e.desiredState === "stopped" ? { desiredState: e.desiredState } : {}),
     };
     if (e.mode === "native-goal" && (e.desiredState === "stopped" ||
-        (!e.stopConfirmed && (inner.status === "stopped" || inner.status === "failed")))) inner.stopRequested = true;
+        (!e.stopConfirmed && inner.status === "closed"))) inner.stopRequested = true;
   }
   return inner;
 }
@@ -412,8 +324,6 @@ function snapshot(m: MissionRecord): MissionSnapshot {
     status: m.status,
     createdAt: m.createdAt,
     updatedAt: m.updatedAt,
-    events: m.events.map((e) => ({ ...e })),
-    reviews: m.reviews.map((r) => ({ ...r, taskIds: [...r.taskIds] })),
     supplements: m.supplements.map((sp) => ({ ...sp })),
     maxAutoRetries: m.maxAutoRetries,
     autoRetryCount: m.autoRetryCount,
@@ -435,21 +345,8 @@ function snapshot(m: MissionRecord): MissionSnapshot {
   return s;
 }
 
-/** flow 变更签名：只覆盖 mission 消费/客户端展示的契约字段——
- *  flow 级噪声字段（goal/rounds/results 等）churn 不触发重同步 */
-function flowSig(flow: FlowView): string {
-  return JSON.stringify({
-    flowId: flow.flowId,
-    missionId: flow.missionId,
-    phase: flow.phase,
-    waitingFor: flow.waitingFor,
-    failureMessage: flow.failureMessage,
-    tasks: flow.tasks,
-  });
-}
-
 /** 失败任务可否自动重试：存在 failed、全部有后端非零退出码证据、无等待用户任务。
- *  返回阻塞原因（undefined=可重试），供双围栏两处共用 */
+ *  返回阻塞原因（undefined=可重试），供自动重试判定共用 */
 export function retryEligibility(tasks: FlowTaskView[]): "no-failed-tasks" | "no-evidence" | "waiting-user" | undefined {
   const failed = tasks.filter((t) => t.status === "failed");
   if (failed.length === 0) return "no-failed-tasks";
@@ -475,7 +372,7 @@ export class MissionManager {
   private sourcesCorrupt = false;
   private stoppingGoals = new Set<string>();
   private retryScheduled = new Set<string>();
-  private broadAttrLogged = new Set<string>();
+  private flowSigs = new Map<string, string>();
   private restoreDone = true;
 
   beginRestore(): void {
@@ -505,7 +402,6 @@ export class MissionManager {
     try {
       parsed = JSON.parse(raw);
     } catch {
-      // blob 级损坏：原文隔离到 CORRUPT_KEY，空集启动不阻断 hub
       deps.store.setMeta(CORRUPT_KEY, raw);
       logWarn("mission", `${META_KEY}: unparsable payload quarantined to ${CORRUPT_KEY}`);
       return;
@@ -525,7 +421,6 @@ export class MissionManager {
           this.sourcesDirty = true;
         }
       } catch {
-        // 记录级损坏：单条隔离，其余记录照常恢复
         corrupt.push(item);
       }
     }
@@ -536,8 +431,7 @@ export class MissionManager {
   }
 
   /** 终态 mission 惰性清理：随 persist 执行——保留最近 TERMINAL_KEEP 条，
-   * 且任何超过 TERMINAL_TTL_MS 的终态一律清除（events/reviews 等负载随 Map 释放）。
-   * 只碰 TERMINAL 状态，activeFor/reconcile 等非终态消费路径不受影响 */
+   * 且任何超过 TERMINAL_TTL_MS 的终态一律清除。只碰 closed，活跃消费路径不受影响 */
   private sweepTerminal(now: number): void {
     const terminal = [...this.missions.values()].filter((m) => TERMINAL.has(m.status) &&
       (m.execution?.mode !== "native-goal" || m.execution.stopConfirmed === true));
@@ -551,7 +445,6 @@ export class MissionManager {
     }
   }
 
-  // persist 插桩：写放大立项判据——累计耗时 >1ms 才上报（常态应 <<1ms）
   private persistTotalMs = 0;
   private persistCalls = 0;
 
@@ -562,7 +455,7 @@ export class MissionManager {
       this.deps.store.setMeta(SOURCES_KEY, JSON.stringify([...this.sources]));
       this.sourcesDirty = false;
     }
-    // 只落公共快照字段：sent/pending/dispatching 等 in-flight 簿记是内存态，
+    // 只落公共快照字段：dispatching/stopRequested 等 in-flight 簿记是内存态，
     // 重启经 reconcile 重建或终止，持久化它们只会产生半真半假的恢复输入
     this.deps.store.setMeta(
       META_KEY,
@@ -575,24 +468,6 @@ export class MissionManager {
   /** persist 插桩读数：累计耗时/调用次数（写放大立项判据） */
   persistStats(): { calls: number; totalMs: number } {
     return { calls: this.persistCalls, totalMs: this.persistTotalMs };
-  }
-
-  private log(m: MissionRecord, kind: string, text: string, context?: MissionTurnContext): void {
-    m.events.push({
-      id: `e${randomUUID().slice(0, 8)}`,
-      at: Date.now(),
-      kind,
-      text,
-      ...(context?.flowId ? { flowId: context.flowId } : {}),
-      ...(context?.taskId ? { taskId: context.taskId } : {}),
-      ...(context?.sessionId ? { sessionId: context.sessionId } : {}),
-      ...(context?.dispatchedAt !== undefined ? { dispatchedAt: context.dispatchedAt } : {}),
-      ...(context?.phase ? { phase: context.phase } : {}),
-    });
-    if (m.events.length > MISSION_EVENT_LIMIT) {
-      m.events.splice(0, m.events.length - MISSION_EVENT_LIMIT);
-    }
-    m.updatedAt = Date.now();
   }
 
   private commit(m: MissionRecord): MissionSnapshot {
@@ -610,10 +485,9 @@ export class MissionManager {
 
   /** 消息内联锚卡：create/promote/任意状态变更在 commit 内收敛——
    *  无锚条目（新建/条目被清理）→ append kind:"mission"；有锚 → updateEntry 原位覆写
-   *  + room.process 信封重播。负载为轻快照：goal/status/reasonCode/criteria verdict 汇总，
+   *  + room.process 信封重播。负载为轻快照：goal/status/reasonCode/criteria 文本，
    *  客户端按 missionId join 活态渲染，旧端遇未知 kind 自然 drop。 */
   private syncAnchor(m: MissionRecord): void {
-    // 测试/裁剪宿主可能只提供部分 store——缺能力时跳过锚同步，工单本体不受影响
     if (
       typeof this.deps.store.append !== "function" ||
       typeof this.deps.store.updateEntry !== "function" ||
@@ -625,15 +499,7 @@ export class MissionManager {
       goal: m.goal,
       status: m.status,
       ...(m.reasonCode ? { reasonCode: m.reasonCode } : {}),
-      criteria: m.acceptanceCriteria.map((c, index) => {
-        const rv = m.reviews.find((r) => r.index === index);
-        return {
-          index,
-          text: c,
-          verdict: rv?.verdict ?? "unverified",
-          ...(rv?.note ? { note: rv.note } : {}),
-        };
-      }),
+      criteria: m.acceptanceCriteria.map((c, index) => ({ index, text: c })),
     });
     if (this.anchorSigs.get(m.id) === text) return;
     const emit = (rowId: number, at: number): void =>
@@ -663,7 +529,7 @@ export class MissionManager {
 
   private activeFor(roomId: string): MissionRecord | undefined {
     for (const m of this.missions.values()) {
-      if (m.roomId === roomId && (m.status === "running" || m.status === "waiting-user")) return m;
+      if (m.roomId === roomId && m.status === "active") return m;
     }
     return undefined;
   }
@@ -672,20 +538,18 @@ export class MissionManager {
     return asFlowView(this.deps.getFlow(roomId));
   }
 
-  private transition(m: MissionRecord, status: MissionStatus, kind: string, text: string, reasonCode?: string): void {
+  private transition(m: MissionRecord, status: MissionStatus, reasonCode?: string): void {
     if (m.status === status) {
-      // 同状态内等待原因可细化（awaiting-input → awaiting-retry）
       if (reasonCode !== undefined) m.reasonCode = reasonCode;
       return;
     }
     if (!MISSION_TRANSITIONS[m.status]?.has(status)) {
-      logError(`mission ${m.id} illegal transition refused: ${m.status}→${status} (${kind}: ${text})`, undefined);
+      logError(`mission ${m.id} illegal transition refused: ${m.status}→${status}`, undefined);
       return;
     }
     m.status = status;
     m.reasonCode = reasonCode;
-    if (TERMINAL.has(status) || status === "awaiting-acceptance") m.finishedAt = Date.now();
-    this.log(m, kind, text);
+    if (TERMINAL.has(status) || status === "review") m.finishedAt = Date.now();
   }
 
   private validateContract(input: {
@@ -762,37 +626,25 @@ export class MissionManager {
       status: "draft",
       createdAt: now,
       updatedAt: now,
-      events: [],
-      reviews: defaultReviews(c.acceptanceCriteria),
       supplements: [],
-      sent: [],
-      pending: [],
       dispatching: false,
       stopRequested: false,
-      earlyDone: [],
-      turnErrors: [],
-      lastPhase: "",
-      lastFlowSig: "",
       maxAutoRetries,
       autoRetryCount: 0,
       revision: 0,
     };
-    // rework 子单：parent/reworkReason 必须在首次 commit 前落 record，
-    // 否则首帧 mission.update 广播缺 parent 字段
     const parentMissionId = optString(input.parentMissionId, "parentMissionId");
     if (parentMissionId) m.parentMissionId = parentMissionId;
     const reworkReason = optString(input.reworkReason, "reworkReason");
     if (reworkReason) m.reworkReason = reworkReason;
     const boundSessionId = optString(input.boundSessionId, "boundSessionId");
     if (boundSessionId) {
-      // promote 去重：同会话已有非终态绑定工单时拒绝重复创建，客户端据 missionId 提供"查看"入口
       const dup = [...this.missions.values()].find(
         (x) => x.boundSessionId === boundSessionId && !TERMINAL.has(x.status),
       );
       if (dup) throw new Error(`bound session already has active mission: ${dup.id}`);
       m.boundSessionId = boundSessionId;
     }
-    this.log(m, "lifecycle", "draft created");
     this.missions.set(m.id, m);
     if (sourceId) {
       m.sourceId = sourceId;
@@ -834,9 +686,6 @@ export class MissionManager {
     m.constraints = c.constraints;
     m.ownerSessionId = c.ownerSessionId;
     m.maxAutoRetries = retries;
-    // draft 态 reviews 恒为 unverified 占位——重置只兜 criteria 长度同步，无人为评审可丢
-    m.reviews = defaultReviews(c.acceptanceCriteria);
-    this.log(m, "lifecycle", "contract updated");
     return this.commit(m);
   }
 
@@ -872,7 +721,7 @@ export class MissionManager {
     const unavailable = room.members.find((mem) => !this.deps.isAvailable(mem.sessionId));
     if (unavailable) throw new Error(`member session not connected: ${unavailable.sessionId}`);
     for (const other of this.missions.values()) {
-      if (other.id !== m.id && other.roomId === m.roomId && OCCUPYING.has(other.status))
+      if (other.id !== m.id && other.roomId === m.roomId && other.status === "active")
         throw new Error(`room already occupied by mission ${other.id}`);
     }
     const preFlow = this.flowOf(m.roomId);
@@ -887,8 +736,8 @@ export class MissionManager {
       const other = [...this.missions.values()].find((x) => x.id !== m.id &&
         x.execution?.mode === "native-goal" && x.execution.sessionId === m.ownerSessionId &&
         (this.deps.nativeGoalOwner?.(m.ownerSessionId) === x.execution.id ||
-          ((x.status === "accepted" || x.reasonCode === "closed-for-rework") && native?.goal?.objective === x.execution.objective)));
-      const replaceable = other?.status === "accepted" ||
+          ((x.acceptance !== undefined || x.reasonCode === "closed-for-rework") && native?.goal?.objective === x.execution.objective)));
+      const replaceable = other?.acceptance !== undefined ||
         (other?.reasonCode === "closed-for-rework" && m.parentMissionId === other.id);
       if (replaceable && native.goal?.status === "complete" &&
           native.goal.objective === other.execution?.objective) {
@@ -896,8 +745,8 @@ export class MissionManager {
         try {
           this.deps.bindNativeGoal!(m.ownerSessionId, other.execution!.id, other.execution!.objective!);
           await this.deps.controlNativeGoal!(m.ownerSessionId, "clear");
-          other.execution.stopConfirmed = true;
-          this.deps.releaseNativeGoal?.(m.ownerSessionId, other.execution.id);
+          other.execution!.stopConfirmed = true;
+          this.deps.releaseNativeGoal?.(m.ownerSessionId, other.execution!.id);
           this.commit(other);
         } finally { m.dispatching = false; }
         if ((m.status as MissionStatus) !== "draft") return snapshot(m);
@@ -911,12 +760,6 @@ export class MissionManager {
     m.startedAt = Date.now();
     m.finishedAt = undefined;
     m.error = undefined;
-    m.sent = [];
-    m.pending = [];
-    m.earlyDone = [];
-    m.turnErrors = [];
-    m.lastPhase = "";
-    m.lastFlowSig = "";
     m.dispatching = true;
     m.execution = {
       id: `gx_${randomUUID()}`, sessionId: m.ownerSessionId, actions: [...(native?.capabilities.actions ?? [])],
@@ -924,14 +767,12 @@ export class MissionManager {
       ...(native ? { stopConfirmed: false, desiredState: "running" as const } : { reason: single ? "native-goal-unavailable" : "hub-collaboration" }),
     };
     if (native) m.execution.objective = `${missionPrompt(m)}\n\nExecution: ${m.execution.id}`;
-    this.transition(m, "running", "lifecycle", "started");
+    this.transition(m, "active");
     this.commit(m);
     if (native) {
       const execution = m.execution;
       try {
         this.deps.bindNativeGoal!(execution.sessionId, execution.id, execution.objective!);
-        m.sent = [execution.sessionId];
-        m.pending = [execution.sessionId];
         await this.deps.controlNativeGoal!(execution.sessionId, "set", execution.objective);
         m.dispatching = false;
         if (m.stopRequested) await this.cancelOwnWork(m);
@@ -942,7 +783,7 @@ export class MissionManager {
         m.stopRequested = true;
         execution.desiredState = "stopped";
         m.error = String(e);
-        this.transition(m, "failed", "error", `native goal start failed: ${String(e)}`, "native-goal-start-failed");
+        this.transition(m, "closed", "native-goal-start-failed");
         this.commit(m);
         await this.cancelOwnWork(m);
         this.commit(m);
@@ -955,30 +796,22 @@ export class MissionManager {
     } catch (e) {
       m.dispatching = false;
       if (m.stopRequested) {
-        this.log(m, "lifecycle", "dispatch aborted after stop request");
         await this.cancelOwnWork(m);
         this.commit(m);
         return snapshot(m);
       }
-      this.transition(m, "failed", "error", `dispatch failed: ${String(e)}`, "dispatch-failed");
+      this.transition(m, "closed", "dispatch-failed");
       m.error = String(e);
       this.commit(m);
       throw e;
     }
     m.dispatching = false;
-    m.sent = [...(result?.sent ?? [])];
-    m.pending = m.sent.filter((s) => !m.earlyDone.includes(s) && !m.turnErrors.some((t) => t.sid === s));
     const flow = this.flowOf(m.roomId);
     const flowId = flow?.flowId;
     // 只绑定本 mission 派发创建的 flow（missionId 打标），不按 roomId 认领外来 flow
     if (flowId && flowId !== m.baselineFlowId && flowOwnedBy(flow, m.id)) {
-      // dispatch await 期间 syncFlow 可能已绑定同一 flow：不重复记 bound 事件
-      const alreadyBound = m.flowId === flowId;
       m.flowId = flowId;
       m.flow = flow;
-      m.lastPhase = flow?.phase ?? "";
-      m.lastFlowSig = flowSig(flow);
-      if (!alreadyBound) this.log(m, "flow", `bound flow ${flowId} (${m.lastPhase || "?"})`);
       this.applyFlowPhase(m, flow);
     }
     if (m.stopRequested) {
@@ -987,12 +820,12 @@ export class MissionManager {
     }
     // dispatch 窗口内 syncFlow 可能已改过 status：按当前值判定（transition 不更新 TS 收窄）
     const curStatus = m.status as MissionStatus;
-    if (!m.flowId && m.pending.length === 0 && !this.deps.hasActiveFlow(m.roomId) && (curStatus === "running" || curStatus === "waiting-user")) {
-      if (m.sent.length === 0) {
-        this.transition(m, "failed", "error", "dispatch produced no prompts and no flow", "dispatch-empty");
-      } else {
-        this.finishNoFlow(m);
-      }
+    if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active" &&
+        (result?.sent ?? []).length === 0) {
+      this.transition(m, "closed", "dispatch-empty");
+      m.error = "dispatch produced no prompts and no flow";
+    } else if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active") {
+      this.convergeNoFlow(m);
     }
     return this.commit(m);
   }
@@ -1020,7 +853,6 @@ export class MissionManager {
       } catch (e) {
         execution.stopConfirmed = false;
         m.error = `native goal cancellation not confirmed: ${String(e)}`;
-        this.log(m, "error", m.error);
       } finally {
         this.stoppingGoals.delete(execution.id);
       }
@@ -1035,7 +867,9 @@ export class MissionManager {
         errors.push(`cancelActive: ${String(e)}`);
       }
     }
-    for (const sid of [...new Set([...m.pending, ...m.sent])]) {
+    const room = this.deps.getRoom(m.roomId);
+    for (const mem of room?.members ?? []) {
+      const sid = mem.sessionId;
       if (this.deps.roomIdForTurn && this.deps.roomIdForTurn(sid) !== m.roomId) continue;
       if (!this.deps.isBusy(sid)) continue;
       try {
@@ -1046,25 +880,23 @@ export class MissionManager {
     }
     if (errors.length > 0) {
       m.error = `${errors.join("; ")}; cancellation was requested only - already-applied changes are not rolled back`;
-      this.log(m, "error", m.error);
     }
   }
 
   async stop(id: string, reason?: string): Promise<MissionSnapshot> {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status === "stopped" || (m.status === "failed" && m.execution?.mode === "native-goal")) {
+    if (m.status === "closed") {
       if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
         await this.cancelOwnWork(m);
         return this.commit(m);
       }
       return snapshot(m);
     }
-    if (TERMINAL.has(m.status)) throw new Error(`mission not stoppable: ${m.status}`);
-    const wasActive = m.status === "running" || m.status === "waiting-user";
+    const wasActive = m.status === "active";
     m.stopRequested = true;
     if (m.execution?.mode === "native-goal") m.execution.desiredState = "stopped";
-    this.transition(m, "stopped", "lifecycle", reason ? `stopped: ${reason}` : "stopped by user", "user-stopped");
+    this.transition(m, "closed", "user-stopped");
     this.commit(m);
     if (!wasActive && m.execution?.mode !== "native-goal") return snapshot(m);
     await this.cancelOwnWork(m);
@@ -1074,28 +906,26 @@ export class MissionManager {
   }
 
   /**
-   * 分级删除：draft/终态直删；running/waiting-user 须先 stop（force=true 先 cancelOwnWork 再删）；
-   * awaiting-acceptance 须先终态化。重复删除幂等返回 deleted:true。
-   * 轨迹（events/reviews/supplements）随 Map 条目释放；房史中的文本记录不受影响。
+   * 分级删除：draft/closed 直删；active 须先 stop（force=true 先 cancelOwnWork 再删）；
+   * review 须先关闭。重复删除幂等返回 deleted:true。
    */
   async delete(id: string, force = false): Promise<{ deleted: boolean }> {
     const m = this.missions.get(id);
     if (!m) return { deleted: true };
     if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
-      if ((m.status === "running" || m.status === "waiting-user") && !force)
+      if (m.status === "active" && !force)
         throw new Error(`mission active: stop first (or force): ${m.status}`);
-      if (m.status === "awaiting-acceptance") throw new Error(`mission not deletable in status: ${m.status}`);
-      if (m.status === "accepted" && this.deps.isBusy(m.execution.sessionId)) throw new Error("session busy; cannot clean up a completed native goal");
+      if (m.status === "review") throw new Error(`mission not deletable in status: ${m.status}`);
+      if (m.acceptance !== undefined && this.deps.isBusy(m.execution.sessionId)) throw new Error("session busy; cannot clean up a completed native goal");
       m.stopRequested = true;
       m.execution.desiredState = "stopped";
-      if (m.status === "running" || m.status === "waiting-user")
-        this.transition(m, "stopped", "lifecycle", "stopped before deletion", "user-stopped");
+      if (m.status === "active") this.transition(m, "closed", "user-stopped");
       this.commit(m);
       await this.cancelOwnWork(m);
       this.commit(m);
       if (!m.execution.stopConfirmed) throw new Error("native goal stop not confirmed; mission retained");
     }
-    if (m.status === "running" || m.status === "waiting-user") {
+    if (m.status === "active") {
       if (!force) throw new Error(`mission active: stop first (or force): ${m.status}`);
       await this.cancelOwnWork(m);
     } else if (!TERMINAL.has(m.status) && m.status !== "draft") {
@@ -1114,12 +944,12 @@ export class MissionManager {
       if (m.execution?.mode === "native-goal" && !m.execution.stopConfirmed) {
         m.stopRequested = true;
         m.execution.desiredState = "stopped";
-        if (!TERMINAL.has(m.status)) this.transition(m, "stopped", "lifecycle", "room removed", "user-stopped");
+        if (!TERMINAL.has(m.status)) this.transition(m, "closed", "user-stopped");
         this.commit(m);
         await this.cancelOwnWork(m);
         if (!m.execution.stopConfirmed) { this.commit(m); continue; }
       }
-      if (m.status === "running" || m.status === "waiting-user") {
+      if (m.status === "active") {
         try { await this.cancelOwnWork(m); } catch { /* best effort */ }
       }
       this.missions.delete(m.id);
@@ -1139,46 +969,46 @@ export class MissionManager {
       if (!flowOwnedBy(fv, m.id)) return;
       if (!this.restoreDone) return;
       m.flowId = flowId;
-      this.log(m, "flow", `bound flow ${flowId}`);
     }
     if (!fv || flowId !== m.flowId) {
-      this.transition(m, "stopped", "flow", "bound flow cancelled or disappeared", "flow-lost");
+      this.transition(m, "closed", "flow-lost");
+      m.error = "bound flow cancelled or disappeared";
       this.commit(m);
       return;
     }
-    const sig = flowSig(fv);
-    if (sig === m.lastFlowSig) return;
-    m.lastFlowSig = sig;
+    // 噪声免疫：输入签名（flow 关键字段+当前状态）与上次处理结果一致则跳过——
+    // 纯内存脏检查非持久化台账，防 flow 高频 tick 引发 persist/broadcast 写放大
+    const sigOf = (f: FlowView): string => JSON.stringify([
+      f.flowId, f.phase, f.waitingFor, f.failureMessage,
+      f.tasks.map((t) => [t.id, t.status, t.waitingFor, t.failureMessage]),
+      m.status, m.reasonCode,
+      m.supplements.filter((sp) => (sp as { replayed?: boolean }).replayed !== true).length,
+    ]);
+    if (this.flowSigs.get(m.id) === sigOf(fv)) return;
     m.flow = fv;
     this.applyFlowPhase(m, fv);
     const room = this.deps.getRoom(roomId);
     if (room && this.deps.hasActiveFlow(roomId)) this.replayPendingSupplements(m, room);
+    this.flowSigs.set(m.id, sigOf(fv));
     this.commit(m);
   }
 
-  /** flow 绑定/恢复时重放未送达的补充，delivered:false 不再是死端 */
+  /** flow 绑定/恢复时重放未重放过的补充（无送达簿记——steering 吸收与否不追踪，文本已入合约） */
   private replayPendingSupplements(m: MissionRecord, room: Room): void {
     for (const sup of m.supplements) {
-      if (sup.delivered) continue;
+      if ((sup as { replayed?: boolean }).replayed === true) continue;
       try {
         if (this.deps.supplementActive(room, `User supplement to mission ${m.id}:\n${sup.text}`, m.id)) {
-          sup.delivered = true;
-          this.log(m, "supplement", `supplement ${sup.id} replayed to bound flow`);
+          (sup as { replayed?: boolean }).replayed = true;
         }
-      } catch (e) {
-        this.log(m, "error", `supplement ${sup.id} replay failed: ${String(e)}`.slice(0, 300));
-      }
+      } catch { /* best effort：补充投递失败不影响工单本体 */ }
     }
   }
 
   private applyFlowPhase(m: MissionRecord, flow: FlowView): void {
-    // 状态白名单守卫：仅活跃态响应 flow phase——awaiting-acceptance/终态不被拉回
-    if (m.status !== "running" && m.status !== "waiting-user") return;
+    // 状态白名单守卫：仅活跃态响应 flow phase——review/closed 不被拉回
+    if (m.status !== "active") return;
     const phase = flow.phase ?? "";
-    if (phase !== m.lastPhase) {
-      m.lastPhase = phase;
-      this.log(m, "flow", `phase: ${phase || "unknown"}`);
-    }
     const tasks = flow.tasks;
     const waitingUser =
       phase === "awaiting-input" ||
@@ -1189,69 +1019,49 @@ export class MissionManager {
       if (!flow.failureMessage && !tasks.some((t) => t.status === "failed") &&
           tasks.some((t) => t.status === "pending" || t.status === "running")) {
         m.error = "flow ended with unfinished tasks";
-        this.transition(m, "waiting-user", "flow", m.error, "awaiting-retry");
+        this.transition(m, "active", "awaiting-retry");
         return;
       }
       const flowFailure = flow.failureMessage ? flow.failureMessage : undefined;
       const anyFailed = tasks.some((t) => t.status === "failed") || flowFailure !== undefined;
       m.output = summarizeFlow(flow);
-      this.transition(
-        m,
-        anyFailed ? "failed" : "awaiting-acceptance",
-        "flow",
-        anyFailed ? "flow done with failed tasks" : "flow done",
-        anyFailed ? "flow-tasks-failed" : undefined,
-      );
       if (anyFailed) {
         const taskFailure = tasks.find((t) => t.status === "failed" && typeof t.failureMessage === "string");
         m.error = flowFailure ?? taskFailure?.failureMessage ?? "flow finished with failed tasks";
+        this.transition(m, "closed", "flow-tasks-failed");
+      } else {
+        this.transition(m, "review");
       }
     } else if (phase === "cancelled") {
-      this.transition(m, "stopped", "flow", "flow cancelled", "flow-cancelled");
+      this.transition(m, "closed", "flow-cancelled");
     } else if (waitingUser) {
       if (flow.failureMessage) m.error = flow.failureMessage;
-      this.transition(
-        m,
-        "waiting-user",
-        "flow",
-        "flow waits for user",
-        phase === "awaiting-retry" ? "awaiting-retry" : "awaiting-input",
-      );
+      // waiting 不是独立状态：active + reasonCode 徽标
+      this.transition(m, "active", phase === "awaiting-retry" ? "awaiting-retry" : "awaiting-input");
       if (phase === "awaiting-retry") this.maybeAutoRetry(m, flow);
     } else if (RUNNING_PHASES.has(phase)) {
       m.error = undefined;
-      this.transition(m, "running", "flow", "flow active");
+      // 回到常态执行：清除等待徽标
+      if (m.reasonCode === "awaiting-input" || m.reasonCode === "awaiting-retry") m.reasonCode = undefined;
     }
-    // 未识别 phase：白名单忽略——仅 lastPhase/事件轨迹更新，不迁移 status
+    // 未识别 phase：白名单忽略——不迁移 status
   }
 
+  /** autoRetry 一句规则：flow 进入 awaiting-retry 且次数未尽且任务可重试 → 重试失败任务。
+   *  retryScheduled 重入守卫键含计数，同一计数层级只触发一次 */
   private maybeAutoRetry(m: MissionRecord, flow: FlowView): void {
-    if (!this.restoreDone || m.stopRequested || m.status !== "waiting-user") return;
-    if (m.maxAutoRetries <= m.autoRetryCount) {
-      if (m.maxAutoRetries > 0)
-        this.log(m, "flow", `auto retries exhausted (${m.autoRetryCount}/${m.maxAutoRetries}); waiting for user`);
-      return;
-    }
-    const blocked = retryEligibility(flow.tasks);
-    if (blocked === "no-failed-tasks" || blocked === "waiting-user") return;
-    if (blocked === "no-evidence") {
-      this.log(m, "flow", "failed tasks lack recorded backend failure evidence; not auto-retrying");
-      return;
-    }
+    if (!this.restoreDone || m.stopRequested || m.status !== "active") return;
+    if (m.maxAutoRetries <= m.autoRetryCount) return;
+    if (retryEligibility(flow.tasks) !== undefined) return;
     const room = this.deps.getRoom(m.roomId);
-    if (!room || !allMembersAvailable(room, (sid) => this.deps.isAvailable(sid))) {
-      this.log(m, "flow", "room member unavailable; not auto-retrying");
-      return;
-    }
+    if (!room || !allMembersAvailable(room, (sid) => this.deps.isAvailable(sid))) return;
     const key = `${m.id}:${String(m.flowId)}:${m.autoRetryCount}`;
     if (this.retryScheduled.has(key)) return;
     this.retryScheduled.add(key);
     queueMicrotask(() => {
       try {
-        // 双围栏第二段：microtask 内按当前快照原样重验（与预检同谓词）
         const cur = this.missions.get(m.id);
-        if (!cur || cur.status !== "waiting-user" || cur.stopRequested || !this.restoreDone) return;
-        if (cur.maxAutoRetries <= cur.autoRetryCount) return;
+        if (!cur || cur.status !== "active" || cur.stopRequested || cur.maxAutoRetries <= cur.autoRetryCount) return;
         const curFlow = this.flowOf(cur.roomId);
         if (!curFlow || curFlow.flowId !== cur.flowId || curFlow.phase !== "awaiting-retry") return;
         if (retryEligibility(curFlow.tasks) !== undefined) return;
@@ -1259,16 +1069,12 @@ export class MissionManager {
         if (!curRoom || !allMembersAvailable(curRoom, (sid) => this.deps.isAvailable(sid))) return;
         const curFailed = curFlow.tasks.filter((t) => t.status === "failed");
         cur.autoRetryCount += 1;
-        this.log(cur, "flow", `auto retry ${cur.autoRetryCount}/${cur.maxAutoRetries}`);
         this.persist();
         let okRetry = false;
         try {
           okRetry = this.deps.retryFailedTasks(cur.roomId, curFailed.map((t) => t.id ?? ""));
-        } catch (e) {
-          this.log(cur, "error", `auto retry failed: ${String(e).slice(0, 200)}`);
-        }
-        if (okRetry) this.transition(cur, "running", "flow", "auto retry dispatched");
-        else this.log(cur, "error", "auto retry declined by room orchestrator; waiting for user");
+        } catch { /* 重试派发失败等同拒绝，等用户 */ }
+        if (okRetry && cur.reasonCode === "awaiting-retry") cur.reasonCode = undefined;
         this.commit(cur);
       } finally {
         this.retryScheduled.delete(key);
@@ -1279,7 +1085,7 @@ export class MissionManager {
   retry(id: string): MissionSnapshot {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status !== "waiting-user" && m.status !== "running")
+    if (m.status !== "active")
       throw new Error(`retry requires an active mission: ${m.status}`);
     const flow = this.flowOf(m.roomId);
     const flowId = flow?.flowId;
@@ -1288,33 +1094,20 @@ export class MissionManager {
     const failedIds = flow.tasks.filter((t) => t.status === "failed").map((t) => t.id ?? "");
     if (failedIds.length === 0) throw new Error("no failed tasks to retry");
     if (!this.deps.retryFailedTasks(m.roomId, failedIds)) {
-      this.log(m, "error", "manual retry declined by room orchestrator; still waiting for user");
       this.commit(m);
       return snapshot(m);
     }
-    this.transition(m, "running", "flow", "manual retry dispatched");
+    if (m.reasonCode === "awaiting-retry") m.reasonCode = undefined;
     return this.commit(m);
   }
 
+  /** 回合归属：成员会话即归属——执行占用期间房内成员的回合都视作工单执行的一部分 */
   private ownsTurn(m: MissionRecord, sessionId: string): boolean {
-    if (
-      m.sent.includes(sessionId) ||
-      m.pending.includes(sessionId) ||
-      m.earlyDone.includes(sessionId)
-    ) return true;
     if (m.flowId) {
       const tasks = m.flow?.tasks ?? [];
       if (tasks.some((t) => t.sessionId === sessionId)) return true;
     }
-    if (m.dispatching && this.isRoomMember(m, sessionId)) {
-      const key = `${m.id}:${sessionId}`;
-      if (!this.broadAttrLogged.has(key)) {
-        this.broadAttrLogged.add(key);
-        this.log(m, "flow", `turn attributed via dispatch-window broad fallback: ${sessionId}`);
-      }
-      return true;
-    }
-    return false;
+    return this.isRoomMember(m, sessionId);
   }
 
   /** 该 session 当前回合归属的 mission id（房间回合视角），无则 undefined */
@@ -1328,31 +1121,26 @@ export class MissionManager {
     return !!room && room.members.some((mem) => mem.sessionId === sessionId);
   }
 
-  private rescanBusy(m: MissionRecord): void {
+  /** 无 flow 模式的收敛判定（读现有信号零台账）：房内无成员忙且无活跃 flow → 全部回合已收敛 */
+  private convergeNoFlow(m: MissionRecord): void {
+    if (m.status !== "active") return;
     const room = this.deps.getRoom(m.roomId);
     if (!room) return;
-    for (const mem of room.members) {
-      if (!this.deps.isBusy(mem.sessionId)) continue;
-      if (this.deps.roomIdForTurn && this.deps.roomIdForTurn(mem.sessionId) !== m.roomId) continue;
-      if (!m.pending.includes(mem.sessionId)) m.pending.push(mem.sessionId);
-      if (!m.sent.includes(mem.sessionId)) m.sent.push(mem.sessionId);
-    }
-  }
-
-  private finishNoFlow(m: MissionRecord): void {
-    if (m.turnErrors.length > 0) {
-      m.error = m.turnErrors[0]!.message;
-      this.transition(m, "failed", "error", `turn error on ${m.turnErrors[0]!.sid}: ${m.error.slice(0, 300)}`, "turn-error");
-    } else {
-      this.transition(m, "awaiting-acceptance", "output", "all dispatched turns completed");
-    }
+    const anyBusy = room.members.some((mem) => {
+      if (!this.deps.isBusy(mem.sessionId)) return false;
+      // 归属他房的回合不计入本 mission 收敛
+      return !(this.deps.roomIdForTurn && this.deps.roomIdForTurn(mem.sessionId) !== m.roomId);
+    });
+    if (anyBusy || this.deps.hasActiveFlow(m.roomId)) return;
+    if (m.error) this.transition(m, "closed", "turn-error");
+    else this.transition(m, "review");
   }
 
   private nativeRecord(sessionId: string): MissionRecord | undefined {
     const owner = this.deps.nativeGoalOwner?.(sessionId);
     return [...this.missions.values()].find((m) => m.execution?.mode === "native-goal" &&
       m.execution.sessionId === sessionId && (owner ? m.execution.id === owner :
-        (m.status === "running" || m.status === "waiting-user" || (m.stopRequested && !m.execution.stopConfirmed))));
+        (m.status === "active" || (m.stopRequested && !m.execution.stopConfirmed))));
   }
 
   nativeMissionForSession(sessionId: string): MissionSnapshot | undefined {
@@ -1362,29 +1150,27 @@ export class MissionManager {
 
   reservesSession(sessionId: string): boolean {
     const m = this.nativeRecord(sessionId);
-    return !!m && (m.status === "running" || m.status === "waiting-user" ||
-      ((m.status !== "accepted" || m.stopRequested) && m.execution?.stopConfirmed === false));
+    return !!m && (m.status === "active" ||
+      ((m.acceptance === undefined || m.stopRequested) && m.execution?.stopConfirmed === false));
   }
 
   private syncNativeGoal(m: MissionRecord, goal: GoalSnapshot | null | undefined): void {
     const e = m.execution!;
     e.actions = [...(this.deps.goalInfo?.(e.sessionId)?.capabilities.actions ?? [])];
     if (goal === undefined) {
-      this.transition(m, "waiting-user", "lifecycle", "native goal state needs synchronization", "native-goal-reconnect");
+      this.transition(m, "active", "native-goal-reconnect");
     } else if (goal && goal.objective !== e.objective) {
-      this.transition(m, "waiting-user", "lifecycle", "native goal was replaced outside this mission", "native-goal-replaced");
+      this.transition(m, "active", "native-goal-replaced");
     } else {
       e.goal = goal;
       if (goal === null) {
-        if (m.status !== "awaiting-acceptance")
-          this.transition(m, "waiting-user", "lifecycle", "native goal cleared; execution outcome needs confirmation", "native-goal-cleared");
+        if (m.status !== "review") this.transition(m, "active", "native-goal-cleared");
       } else if (goal.status === "complete") {
-        if (!m.dispatching && !this.deps.isBusy(e.sessionId))
-          this.transition(m, "awaiting-acceptance", "output", "native goal completed; human acceptance required");
+        if (!m.dispatching && !this.deps.isBusy(e.sessionId)) this.transition(m, "review");
       } else if (goal.status === "active") {
-        if (m.reasonCode !== "native-goal-error") this.transition(m, "running", "lifecycle", "native goal active");
+        if (m.reasonCode !== "native-goal-error") m.reasonCode = undefined;
       } else {
-        this.transition(m, "waiting-user", "lifecycle", `native goal ${goal.status}`, `native-goal-${goal.status}`);
+        this.transition(m, "active", `native-goal-${goal.status}`);
       }
     }
   }
@@ -1394,7 +1180,7 @@ export class MissionManager {
     if (!m && goal) {
       m = [...this.missions.values()].find((x) => x.execution?.mode === "native-goal" &&
         x.execution.sessionId === sessionId && x.execution.objective === goal.objective &&
-        (x.status === "running" || x.status === "waiting-user"));
+        x.status === "active");
       if (m) {
         try { this.deps.bindNativeGoal?.(sessionId, m.execution!.id, m.execution!.objective!); } catch {}
       }
@@ -1418,7 +1204,7 @@ export class MissionManager {
     m.execution.actions = [...(this.deps.goalInfo?.(sessionId)?.capabilities.actions ?? [])];
     if (TERMINAL.has(m.status)) { this.commit(m); return; }
     m.error = message;
-    this.transition(m, "waiting-user", "error", message, "native-goal-error");
+    this.transition(m, "active", "native-goal-error");
     this.commit(m);
   }
 
@@ -1430,7 +1216,7 @@ export class MissionManager {
         !this.deps.goalInfo?.(e.sessionId)?.capabilities.actions.includes(action as GoalAction))
       throw new Error(`native goal action unsupported: ${String(action)}`);
     if (TERMINAL.has(m.status)) throw new Error(`mission not controllable: ${m.status}`);
-    if (action === "clear" && (m.status === "running" || m.status === "waiting-user")) return this.stop(id);
+    if (action === "clear" && m.status === "active") return this.stop(id);
     this.deps.bindNativeGoal?.(e.sessionId, e.id, e.objective!);
     await this.deps.controlNativeGoal!(e.sessionId, action as GoalAction);
     m.error = undefined;
@@ -1448,35 +1234,27 @@ export class MissionManager {
     if (!m) throw new Error(`unknown mission: ${id}`);
     const e = m.execution;
     const goal = e ? this.deps.goalInfo?.(e.sessionId)?.goal : undefined;
-    if (e?.mode !== "native-goal" || m.status !== "waiting-user" ||
+    if (e?.mode !== "native-goal" || m.status !== "active" ||
         (goal !== null && goal?.status !== "complete") || this.deps.isBusy(e.sessionId))
       throw new Error("native execution must be idle and complete or cleared before review");
-    this.transition(m, "awaiting-acceptance", "lifecycle", "user submitted native execution for human acceptance");
+    this.transition(m, "review");
     return this.commit(m);
   }
 
   onTurnDone(sessionId: string, roomId: string | undefined, output: string): void {
     const native = this.nativeRecord(sessionId);
     if (native?.execution?.mode === "native-goal") {
-      if (native.status !== "running" && native.status !== "waiting-user") return;
-      native.pending = [];
+      if (native.status !== "active") return;
       if (output.trim()) {
         native.output = [native.output, output].filter(Boolean).join("\n\n").slice(-OUTPUT_CAP);
-        this.log(native, "output", `${sessionId}: ${output.slice(0, 200)}`);
       }
       this.syncNativeGoal(native, this.deps.goalInfo?.(sessionId)?.goal);
       this.commit(native);
       return;
     }
-    const m = roomId ? this.activeFor(roomId) : this.findPending(sessionId);
+    const m = roomId ? this.activeFor(roomId) : undefined;
     if (!m) return;
     if (!this.ownsTurn(m, sessionId)) return;
-    m.pending = m.pending.filter((s) => s !== sessionId);
-    if (m.dispatching) {
-      if (!m.earlyDone.includes(sessionId) && this.isRoomMember(m, sessionId))
-        m.earlyDone.push(sessionId);
-    }
-    this.log(m, "output", `${sessionId}: ${output.length > 200 ? `${output.slice(0, 200)}…` : output}`);
     const active = this.deps.hasActiveFlow(m.roomId);
     const flow = this.flowOf(m.roomId);
     const flowId = flow?.flowId;
@@ -1485,10 +1263,7 @@ export class MissionManager {
     // 活跃但视图缺席（auto 决策在途）或仅残留 done 快照时仍按原语义等待
     const foreignActive = active && !!flow && !ownFlow && flow.phase !== "done";
     if (m.flowId || (active && !foreignActive)) {
-      if (!m.flowId && ownFlow && flowId !== m.baselineFlowId) {
-        m.flowId = flowId;
-        this.log(m, "flow", `bound flow ${flowId}`);
-      }
+      if (!m.flowId && ownFlow && flowId !== m.baselineFlowId) m.flowId = flowId;
       if (m.flowId && flow) this.syncFlow(m.roomId, flow);
       else this.commit(m);
       return;
@@ -1497,13 +1272,12 @@ export class MissionManager {
       this.commit(m);
       return;
     }
-    this.rescanBusy(m);
-    if (m.pending.length === 0) this.finishNoFlow(m);
+    this.convergeNoFlow(m);
     this.commit(m);
   }
 
   captureTurnContext(sessionId: string, roomId: string | undefined): MissionTurnContext | undefined {
-    const m = roomId ? this.activeFor(roomId) : this.findPending(sessionId);
+    const m = roomId ? this.activeFor(roomId) : undefined;
     if (!m || !this.ownsTurn(m, sessionId)) return undefined;
     const flow = m.flow ?? this.flowOf(m.roomId);
     const running = flow?.tasks.find((t) => t.sessionId === sessionId && t.status === "running");
@@ -1522,75 +1296,22 @@ export class MissionManager {
     };
   }
 
-  private writebackContextError(sessionId: string, message: string, context?: MissionTurnContext): void {
-    if (!context) return;
-    const m = this.missions.get(context.missionId);
-    if (!m || m.roomId !== context.roomId || context.sessionId !== sessionId) return;
-    if (m.flowId && context.flowId && m.flowId !== context.flowId) return;
-    this.log(m, "error", `turn error on ${sessionId}: ${message.slice(0, 300)}`, context);
-    if (!m.error || m.error === "flow finished with failed tasks") {
-      m.error = message.slice(0, 1000);
-    }
-    this.commit(m);
-  }
-
   onTurnError(sessionId: string, roomId: string | undefined, message: string, context?: MissionTurnContext): void {
     const native = this.nativeRecord(sessionId);
     if (native?.execution?.mode === "native-goal") {
       this.onNativeGoalError(sessionId, native.execution.id, message);
       return;
     }
-    if (context !== undefined) {
-      const target = this.contextTarget(sessionId, context);
-      if (!target) return;
-      if (this.activeFor(target.roomId) === target && this.ownsTurn(target, sessionId)) {
-        this.applyTurnError(target, sessionId, message, context);
-      } else {
-        this.writebackContextError(sessionId, message, context);
-      }
-      return;
-    }
-    const m = roomId ? this.activeFor(roomId) : this.findPending(sessionId);
-    if (!m) return;
-    if (!this.ownsTurn(m, sessionId)) return;
-    this.applyTurnError(m, sessionId, message, undefined);
-  }
-
-  private contextTarget(sessionId: string, context: MissionTurnContext): MissionRecord | undefined {
-    const m = this.missions.get(context.missionId);
-    if (!m || m.roomId !== context.roomId || context.sessionId !== sessionId) return undefined;
-    if (m.flowId && context.flowId && m.flowId !== context.flowId) return undefined;
-    if (context.taskId !== undefined) {
-      const tasks = m.flow?.tasks ?? this.flowOf(m.roomId)?.tasks ?? [];
-      const cur = tasks.find((t) => (t.id ?? "") === context.taskId && t.sessionId === sessionId);
-      if (!cur) return undefined;
-      if (context.dispatchedAt !== undefined && cur.dispatchedAt !== context.dispatchedAt) return undefined;
-    }
-    return m;
-  }
-
-  private applyTurnError(m: MissionRecord, sessionId: string, message: string, context: MissionTurnContext | undefined): void {
-    m.pending = m.pending.filter((s) => s !== sessionId);
-    if (!m.turnErrors.some((t) => t.sid === sessionId)) {
-      m.turnErrors.push({ sid: sessionId, message });
-    }
+    const m = roomId ? this.activeFor(roomId) : (context ? this.missions.get(context.missionId) : undefined);
+    if (!m || (m.status as MissionStatus) !== "active") return;
+    if (!this.ownsTurn(m, sessionId) && !(context && context.missionId === m.id)) return;
+    if (!m.error) m.error = message.slice(0, 1000);
     const active = this.deps.hasActiveFlow(m.roomId);
-    const flow = this.flowOf(m.roomId);
-    const flowId = flow?.flowId;
-    const ownFlow = !!flowId && flowOwnedBy(flow, m.id);
-    const foreignActive = active && !!flow && !ownFlow && flow.phase !== "done";
-    if (m.flowId || (active && !foreignActive) || m.dispatching) {
-      if (!m.flowId && ownFlow && flowId !== m.baselineFlowId) {
-        m.flowId = flowId;
-        this.log(m, "flow", `bound flow ${flowId}`);
-      }
-      this.log(m, "error", `turn error on ${sessionId}: ${message.slice(0, 300)}`, context?.missionId === m.id ? context : undefined);
+    if (m.flowId || active || m.dispatching) {
       this.commit(m);
       return;
     }
-    this.rescanBusy(m);
-    if (m.pending.length === 0) this.finishNoFlow(m);
-    else this.log(m, "error", `turn error on ${sessionId}: ${message.slice(0, 300)}`, context?.missionId === m.id ? context : undefined);
+    this.convergeNoFlow(m);
     this.commit(m);
   }
 
@@ -1598,7 +1319,7 @@ export class MissionManager {
     try {
       for (const m of this.missions.values()) {
         const pendingStop = m.execution?.mode === "native-goal" && m.stopRequested && !m.execution.stopConfirmed;
-        if (m.status !== "running" && m.status !== "waiting-user" && !pendingStop) continue;
+        if (m.status !== "active" && !pendingStop) continue;
         try {
           if (m.execution?.mode === "native-goal") {
             const e = m.execution;
@@ -1620,34 +1341,19 @@ export class MissionManager {
           }
           const flow = this.flowOf(m.roomId);
           const flowId = flow?.flowId;
-          // 认领依据：mission 显式持有的 flowId 匹配，或 flow 打标 missionId 归属
-          // （派发窗口内崩溃导致 flowId 未落盘的场景可按归属恢复）；roomId 匹配不算数
+          // 认领依据：mission 显式持有的 flowId 匹配，或 flow 打标 missionId 归属；
+          // roomId 匹配不算数
           const bound = (!!m.flowId && flowId === m.flowId) || (!!flowId && flowOwnedBy(flow, m.id));
-          // 归属匹配的 flow 不论是否仍活跃都走 syncFlow 正常映射：done/cancelled
-          // 快照对应 awaiting-acceptance/failed/flow-cancelled，而非误落 interrupted-restart
           if (bound && flow) {
             if (!m.flowId && flowId) m.flowId = flowId;
-            m.lastFlowSig = "";
-            m.lastPhase = "";
-            this.log(m, "flow", `resumed bound flow ${String(flowId)}`);
             this.syncFlow(m.roomId, flow);
             continue;
           }
-          m.pending = [];
-          this.transition(
-            m,
-            "stopped",
-            "lifecycle",
-            "interrupted by hub restart; matching flow lost or absent, not re-dispatched",
-            "interrupted-restart",
-          );
+          this.transition(m, "closed", "interrupted-restart");
+          m.error = "interrupted by hub restart; matching flow lost or absent, not re-dispatched";
           this.commit(m);
         } catch (err) {
-          // 单条记录恢复失败不中断整体 reconcile，也不阻断 restoreDone 置位
           logError(`mission reconcile ${m.id}`, err);
-          try {
-            this.log(m, "error", `restore reconcile failed: ${String(err)}`);
-          } catch {}
         }
       }
     } finally {
@@ -1655,59 +1361,14 @@ export class MissionManager {
     }
   }
 
-  review(id: string, input: {
-    index?: unknown;
-    verdict?: unknown;
-    taskIds?: unknown;
-    note?: unknown;
-  }): MissionSnapshot {
-    const m = this.missions.get(id);
-    if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status !== "awaiting-acceptance") throw new Error(`review requires awaiting-acceptance: ${m.status}`);
-    const index = input.index;
-    if (typeof index !== "number" || !Number.isInteger(index) || index < 0 || index >= m.acceptanceCriteria.length)
-      throw new Error(`invalid criterion index: ${String(index)}`);
-    const verdict = String(input.verdict ?? "");
-    if (!VERDICTS.has(verdict)) throw new Error(`invalid verdict: ${verdict}`);
-    const taskIds = stringList(input.taskIds, "taskIds");
-    const flowTasks = m.flow?.tasks ?? [];
-    const validIds = new Set(flowTasks.map((t) => t.id ?? ""));
-    for (const tid of taskIds) {
-      if (!validIds.has(tid)) throw new Error(`taskId not in bound flow: ${tid}`);
-    }
-    if (typeof input.note !== "string") throw new Error("note must be a string");
-    const note = input.note.trim();
-    if (verdict === "pass" && !note) throw new Error("pass requires a non-empty human note");
-    const review: MissionCriterionReview = {
-      index,
-      verdict: verdict as MissionCriterionReview["verdict"],
-      taskIds,
-      note,
-      at: Date.now(),
-    };
-    const i = m.reviews.findIndex((r) => r.index === index);
-    if (i >= 0) m.reviews[i] = review;
-    else m.reviews.push(review);
-    this.log(m, "review", `criterion ${index + 1}: ${verdict}${taskIds.length ? ` (tasks: ${taskIds.join(",")})` : ""}`);
-    return this.commit(m);
-  }
-
+  /** 一键验收：无任何前置门控——验收是人类裁决，reviews 评审仪式已整体移除 */
   accept(id: string, note?: unknown): MissionSnapshot {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status === "accepted") return snapshot(m);
-    if (m.status !== "awaiting-acceptance") throw new Error(`accept requires awaiting-acceptance: ${m.status}`);
-    if (m.execution?.mode === "native-goal") {
-      const goal = this.deps.goalInfo?.(m.execution.sessionId)?.goal;
-      if ((goal !== null && (goal?.status !== "complete" || goal.objective !== m.execution.objective)) ||
-          this.deps.isBusy(m.execution.sessionId)) throw new Error("native goal is not quiescent; acceptance must wait");
-    }
-    if (m.reviews.length < m.acceptanceCriteria.length ||
-        m.acceptanceCriteria.some((_, i) => m.reviews.find((r) => r.index === i)?.verdict !== "pass"))
-      throw new Error("all acceptance criteria must be manually passed first");
-    // acceptance.at 先落定，transition 再把 finishedAt 推到验收时刻（≥ acceptance.at）
+    if (m.acceptance !== undefined) return snapshot(m);
+    if (m.status !== "review") throw new Error(`accept requires review status: ${m.status}`);
     m.acceptance = { at: Date.now(), note: typeof note === "string" ? note.trim() : "" };
-    this.transition(m, "accepted", "lifecycle", "accepted by user");
+    this.transition(m, "closed");
     if (m.execution?.mode === "native-goal") this.deps.releaseNativeGoal?.(m.execution.sessionId, m.execution.id);
     return this.commit(m);
   }
@@ -1716,10 +1377,9 @@ export class MissionManager {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
     if (typeof note !== "string" || !note.trim()) throw new Error("rework requires a non-empty reason");
-    if (m.status !== "awaiting-acceptance" && m.status !== "failed" && m.status !== "stopped")
-      throw new Error(`rework requires a closed mission: ${m.status}`);
-    // 先创建子 draft（完成全部校验），成功后再关闭原任务：失败时零副作用；
-    // parent/reworkReason 随 create 入参写入，保证首帧广播即带 parent 字段
+    if (m.status !== "review" && m.status !== "closed")
+      throw new Error(`rework requires a closed or review mission: ${m.status}`);
+    // 先创建子 draft（完成全部校验），成功后再关闭原任务：失败时零副作用
     const draft = this.create({
       roomId: m.roomId,
       goal: m.goal,
@@ -1732,11 +1392,9 @@ export class MissionManager {
       reworkReason: note.trim(),
     });
     const nm = this.missions.get(draft.id)!;
-    this.log(nm, "rework", `rework of ${m.id}: ${note.trim().slice(0, 300)}`);
-    if (m.status === "awaiting-acceptance") {
-      this.transition(m, "stopped", "lifecycle", "closed for rework", "closed-for-rework");
+    if (m.status === "review") {
+      this.transition(m, "closed", "closed-for-rework");
     }
-    this.log(m, "rework", `rework requested: ${note.trim().slice(0, 300)}`);
     this.commit(m);
     return this.commit(nm);
   }
@@ -1744,37 +1402,25 @@ export class MissionManager {
   async supplement(id: string, text?: unknown): Promise<MissionSnapshot> {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status !== "running" && m.status !== "waiting-user")
+    if (m.status !== "active")
       throw new Error(`supplement requires an active mission: ${m.status}`);
     if (typeof text !== "string" || !text.trim()) throw new Error("text required");
     const room = this.deps.getRoom(m.roomId);
     if (!room) throw new Error(`unknown room: ${m.roomId}`);
     const t = text.trim();
-    // 归属预检：明确归属他人的活跃 flow 显式失败，补充不得被他人流程吞掉；
-    // 无标记（兼容旧 flow）或本 mission 的 flow 维持 supplementActive 吸收语义
+    // 归属预检：明确归属他人的活跃 flow 显式失败，补充不得被他人流程吞掉
     const flow = this.flowOf(m.roomId);
     const flowOwner = flow?.phase !== "done" ? flowOwnerOf(flow) : undefined;
     if (this.deps.hasActiveFlow(m.roomId) && flowOwner !== undefined && flowOwner !== m.id)
       throw new Error(`room already occupied by an active flow of mission ${flowOwner}`);
-    const sup: MissionSupplement = {
-      id: `sp_${randomUUID().slice(0, 8)}`,
-      at: Date.now(),
-      text: t,
-      delivered: false,
-      delivery: "recorded",
-    };
-    m.supplements.push(sup);
+    // 文本入合约轨迹（rework/续跑时随 missionPrompt 携带），送达本身走 steering 不做簿记
+    m.supplements.push({ id: `sp_${randomUUID().slice(0, 8)}`, at: Date.now(), text: t });
     m.updatedAt = Date.now();
     this.persist();
     if (m.execution?.mode === "native-goal") {
       try {
-        const delivery = await this.deps.supplementNativeGoal?.(m.execution.sessionId, t) ?? false;
-        sup.delivered = delivery === true || delivery === "delivered";
-        sup.delivery = sup.delivered ? "delivered" : delivery === "queued" ? "queued" : "recorded";
-      } catch (e) {
-        this.log(m, "error", `native goal supplement failed: ${String(e)}`);
-      }
-      this.log(m, "supplement", `native goal supplement ${sup.delivery ?? "recorded"}`);
+        await this.deps.supplementNativeGoal?.(m.execution.sessionId, t);
+      } catch { /* best effort：合约已记录，执行侧吸收与否不追踪 */ }
       return this.commit(m);
     }
     const flowId = flow?.flowId;
@@ -1782,30 +1428,12 @@ export class MissionManager {
     if (bound) {
       try {
         if (this.deps.supplementActive(room, `User supplement to mission ${m.id}:\n${t}`, m.id)) {
-          sup.delivered = true;
-          sup.delivery = "queued";
+          // 直投成功标记 replayed：否则 replayPendingSupplements 会在后续每次 syncFlow 重复重放
+          (m.supplements[m.supplements.length - 1] as { replayed?: boolean }).replayed = true;
         }
-      } catch (e) {
-        // 补充投递失败是操作级故障，不覆写 mission 级 m.error
-        this.log(m, "error", `supplement dispatch failed: ${String(e)}`.slice(0, 300));
-      }
+      } catch { /* best effort */ }
     }
-    this.log(
-      m,
-      "supplement",
-      sup.delivered
-        ? "supplement delivered to active flow"
-        : "supplement recorded; in-flight execution is not guaranteed to adopt it",
-    );
     return this.commit(m);
-  }
-
-  private findPending(sessionId: string): MissionRecord | undefined {
-    for (const m of this.missions.values()) {
-      if ((m.status === "running" || m.status === "waiting-user") && m.pending.includes(sessionId))
-        return m;
-    }
-    return undefined;
   }
 }
 
@@ -1820,5 +1448,4 @@ function summarizeFlow(flow: FlowView): string {
   return text.length > OUTPUT_CAP ? `${text.slice(0, OUTPUT_CAP)}…` : text;
 }
 
-/** m.output 单写者语义：仅 summarizeFlow（flow done）写终态交付摘要；
- *  回合过程片段走 events(kind:"output") 审计轨迹，不占 output 字段 */
+/** m.output 单写者语义：仅 summarizeFlow（flow done）写终态交付摘要 */

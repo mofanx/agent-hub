@@ -19,18 +19,17 @@ const native = (status: string | null, capabilities = ["set", "pause", "resume",
 });
 
 test("native UI: 只显示真实协商动作，Claude 不出现暂停/恢复", () => {
-  assert.deepEqual(actions("running", native("active")), ["pause"]);
-  assert.deepEqual(actions("waiting-user", native("paused")), ["resume"]);
-  assert.deepEqual(actions("running", native("active", ["set", "clear"])), []);
-  assert.deepEqual(actions("running", { mode: "prompt", actions: ["pause"] }), []);
-  assert.deepEqual(actions("accepted", native("complete")), []);
+  assert.deepEqual(actions("active", native("active")), ["pause"]);
+  assert.deepEqual(actions("active", native("paused")), ["resume"]);
+  assert.deepEqual(actions("active", native("active", ["set", "clear"])), []);
+  assert.deepEqual(actions("active", { mode: "prompt", actions: ["pause"] }), []);
+  assert.deepEqual(actions("closed", native("complete")), []);
 });
 
 test("native UI: 清除后只允许明确提交验收，不自动验收；停止未确认可重试", () => {
-  assert.deepEqual(actions("waiting-user", native(null)), ["review"]);
-  assert.deepEqual(actions("stopped", { ...native("active"), stopConfirmed: false }), ["stop"]);
-  assert.deepEqual(actions("failed", { ...native("active"), stopConfirmed: false }), ["stop"]);
-  assert.deepEqual(actions("stopped", { ...native(null), stopConfirmed: true }), []);
+  assert.deepEqual(actions("active", native(null)), ["review"]);
+  assert.deepEqual(actions("closed", { ...native("active"), stopConfirmed: false }), ["stop"]);
+  assert.deepEqual(actions("closed", { ...native(null), stopConfirmed: true }), []);
 });
 
 test("native UI: 执行模式、状态与控制文案中英齐全，完成与验收文案分离", () => {
@@ -40,7 +39,7 @@ test("native UI: 执行模式、状态与控制文案中英齐全，完成与验
     for (const key of ["active", "paused", "blocked", "limited", "complete", "cleared", "unknown", "stopping"])
       assert.ok(S.missionNativeStatuses[key]);
     for (const key of ["pause", "resume", "clear", "review", "stop"]) assert.ok(S.missionNativeActions[key]);
-    assert.notEqual(S.missionNativeStatuses.complete, S.missionStatusAccepted);
+    assert.notEqual(S.missionNativeStatuses.complete, S.missionStatusClosed);
   }
 });
 

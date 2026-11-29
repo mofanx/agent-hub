@@ -62,11 +62,14 @@ test("native mission: prompt 完成不等于 Goal 完成，最终只进入人工
   const f = fixture();
   const m = await f.manager.start(f.create().id);
   f.manager.onTurnDone("s1", undefined, "partial");
-  assert.equal(f.manager.get(m.id)?.status, "running");
+  assert.equal(f.manager.get(m.id)?.status, "active");
   f.state.goal = { ...f.state.goal!, status: "complete" };
   f.manager.onNativeGoal("s1", f.state.goal);
-  assert.equal(f.manager.get(m.id)?.status, "awaiting-acceptance");
-  assert.throws(() => f.manager.accept(m.id), /manually passed/);
+  assert.equal(f.manager.get(m.id)?.status, "review");
+  // 一键验收无门控：review 即可验收，执行完成本身不验收
+  const acc = f.manager.accept(m.id);
+  assert.equal(acc.status, "closed");
+  assert.ok(acc.acceptance !== undefined);
 });
 
 test("native mission: Goal complete 在途时等输出收尾，重复快照幂等", async () => {
@@ -75,10 +78,10 @@ test("native mission: Goal complete 在途时等输出收尾，重复快照幂�
   f.state.busy = true;
   f.state.goal = { ...f.state.goal!, status: "complete" };
   f.manager.onNativeGoal("s1", f.state.goal);
-  assert.equal(f.manager.get(m.id)?.status, "running");
+  assert.equal(f.manager.get(m.id)?.status, "active");
   f.state.busy = false;
   f.manager.onTurnDone("s1", undefined, "final");
-  assert.equal(f.manager.get(m.id)?.status, "awaiting-acceptance");
+  assert.equal(f.manager.get(m.id)?.status, "review");
   const revision = f.manager.get(m.id)?.revision;
   f.manager.onNativeGoal("s1", f.state.goal);
   assert.equal(f.manager.get(m.id)?.revision, revision);
@@ -88,9 +91,11 @@ test("native mission: 暂停/限额交还用户，恢复只调用原生动作", 
   const f = fixture();
   const m = await f.manager.start(f.create().id);
   await f.manager.goalControl(m.id, "pause");
-  assert.equal(f.manager.get(m.id)?.status, "waiting-user");
+  assert.equal(f.manager.get(m.id)?.status, "active");
+  assert.equal(f.manager.get(m.id)?.reasonCode, "native-goal-paused");
   await f.manager.goalControl(m.id, "resume");
-  assert.equal(f.manager.get(m.id)?.status, "running");
+  assert.equal(f.manager.get(m.id)?.status, "active");
+  assert.equal(f.manager.get(m.id)?.reasonCode, undefined);
   f.state.goal = { ...f.state.goal!, status: "limited", tokenBudget: 100, tokensUsed: 100 };
   f.manager.onNativeGoal("s1", f.state.goal);
   assert.equal(f.manager.get(m.id)?.reasonCode, "native-goal-limited");
@@ -102,7 +107,8 @@ test("native mission: 空闲期停止也清除目标，不靠 busy 判定", asyn
   const m = await f.manager.start(f.create().id);
   await f.manager.stop(m.id);
   assert.equal(f.controls.at(-1)?.action, "clear");
-  assert.equal(f.manager.get(m.id)?.status, "stopped");
+  assert.equal(f.manager.get(m.id)?.status, "closed");
+  assert.equal(f.manager.get(m.id)?.reasonCode, "user-stopped");
   assert.equal(f.manager.get(m.id)?.execution?.stopConfirmed, true);
 });
 
@@ -143,7 +149,7 @@ test("native mission: 重启后只读重关联，不发送 set/resume/prompt", a
   restored.manager.beginRestore();
   restored.manager.reconcile();
   assert.equal(restored.manager.get(m.id)?.execution?.id, m.execution?.id);
-  assert.notEqual(restored.manager.get(m.id)?.status, "stopped");
+  assert.notEqual(restored.manager.get(m.id)?.status, "closed");
   assert.equal(restored.controls.length, 0);
   assert.equal(restored.prompts.length, 0);
 });
@@ -153,7 +159,7 @@ test("native mission: 验收后释放消息归属，不截走下一次普通群�
   const m = await f.manager.start(f.create().id);
   f.state.goal = { ...f.state.goal!, status: "complete" };
   f.manager.onNativeGoal("s1", f.state.goal);
-  f.manager.review(m.id, { index: 0, verdict: "pass", note: "verified" });
+  assert.equal(f.manager.get(m.id)?.status, "review");
   f.manager.accept(m.id);
   assert.equal(f.state.owner, undefined);
   assert.equal(f.manager.nativeMissionForSession("s1"), undefined);
@@ -164,24 +170,24 @@ test("native mission: 已验收目标重启后可安全接替，不删除陌生�
   const m = await first.manager.start(first.create().id);
   first.state.goal = { ...first.state.goal!, status: "complete" };
   first.manager.onNativeGoal("s1", first.state.goal);
-  first.manager.review(m.id, { index: 0, verdict: "pass", note: "verified" });
   first.manager.accept(m.id);
   const f = fixture({ meta: first.meta });
   f.state.goal = first.state.goal;
   const next = await f.manager.start(f.create().id);
-  assert.equal(next.status, "running");
+  assert.equal(next.status, "active");
   assert.deepEqual(f.controls.map((c) => c.action), ["clear", "set"]);
 });
 
-test("native mission: 补充明确区分已记录、已排队和已注入，重启保留", async () => {
+test("native mission: 补充文本入合约轨迹且重启保留，送达结果不做簿记", async () => {
   for (const delivery of ["recorded", "queued", "delivered"] as const) {
     const f = fixture();
     (f.manager as any).deps.supplementNativeGoal = async () => delivery;
     const m = await f.manager.start(f.create().id);
     const updated = await f.manager.supplement(m.id, "new constraint");
-    assert.equal(updated.supplements[0]?.delivery, delivery);
-    assert.equal(updated.supplements[0]?.delivered, delivery === "delivered");
-    assert.equal(fixture({ meta: f.meta }).manager.get(m.id)?.supplements[0]?.delivery, delivery);
+    assert.equal(updated.supplements[0]?.text, "new constraint");
+    assert.equal("delivered" in updated.supplements[0]!, false, "无送达簿记字段");
+    assert.equal("delivery" in updated.supplements[0]!, false, "无三路送达字段");
+    assert.equal(fixture({ meta: f.meta }).manager.get(m.id)?.supplements[0]?.text, "new constraint");
   }
 });
 
@@ -191,7 +197,7 @@ test("native mission: 待验收后返工可替换自己已完成的目标", asyn
   f.state.goal = { ...f.state.goal!, status: "complete" };
   f.manager.onNativeGoal("s1", f.state.goal);
   const draft = f.manager.rework(m.id, "review requested changes");
-  assert.equal((await f.manager.start(draft.id)).status, "running");
+  assert.equal((await f.manager.start(draft.id)).status, "active");
   assert.deepEqual(f.controls.map((c) => c.action), ["set", "clear", "set"]);
 });
 
@@ -210,7 +216,7 @@ test("native mission: 删除房间也保留未确认的原生停止意图", asyn
   const m = await f.manager.start(f.create().id);
   f.state.fail = "offline";
   await f.manager.onRoomRemoved("r1");
-  assert.equal(f.manager.get(m.id)?.status, "stopped");
+  assert.equal(f.manager.get(m.id)?.status, "closed");
   assert.equal(f.manager.get(m.id)?.execution?.stopConfirmed, false);
 });
 
