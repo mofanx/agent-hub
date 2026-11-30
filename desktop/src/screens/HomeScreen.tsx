@@ -130,7 +130,7 @@ export function HomeScreen() {
           </>
         )}
 
-        <MissionPanel onCreateRoom={() => setDialog("room")} />
+        <MissionPanel />
 
         {archivedItems.length > 0 && (
           <>

@@ -3311,11 +3311,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
     openMission: (id: string) => {
       roomOpenSeq++;
       set({ missionExecutionTarget: null });
-      if (!get().missions.some((m) => m.id === id)) {
+      const m = get().missions.find((x) => x.id === id);
+      const room = m ? get().rooms.find((r) => r.roomId === m.roomId) : undefined;
+      if (!m || !room) {
         set({ connectError: stringsFor(get().lang).missionNavUnavailable });
         return;
       }
-      set({ missionFocusId: id, searchQuery: "", screen: "sessions" });
+      // 锚卡是工单唯一时间线表面：打开所属房间，由 ChatScreen 滚动定位到卡
+      set({ missionFocusId: id, searchQuery: "" });
+      if (get().currentRoom?.roomId !== room.roomId) void get().openRoom(room);
     },
 
     openMissionClear: () => {

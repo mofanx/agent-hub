@@ -676,6 +676,7 @@ interface Strings {
     val missionShowAll: String
     val missionLocate: String
     val missionExecSummary: String
+    val missionReworkChild: String
     val missionNavRetry: String
     val missionRoomPending: String
     val missionOutput: String
@@ -1391,6 +1392,7 @@ object ZhStrings : Strings {
     override val missionShowAll = "显示全部工单"
     override val missionLocate = "定位"
     override val missionExecSummary = "执行摘要"
+    override val missionReworkChild = "返工自上一轮"
     override val missionNavRetry = "重试定位"
     override val missionRoomPending = "本房间待审批"
     override val missionOutput = "输出摘要"
@@ -2106,6 +2108,7 @@ object EnStrings : Strings {
     override val missionShowAll = "Show all missions"
     override val missionLocate = "Locate"
     override val missionExecSummary = "Execution summary"
+    override val missionReworkChild = "Rework of previous round"
     override val missionNavRetry = "Retry locate"
     override val missionRoomPending = "Pending approvals in this room"
     override val missionOutput = "Output summary"

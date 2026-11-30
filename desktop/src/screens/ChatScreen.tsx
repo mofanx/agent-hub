@@ -990,6 +990,20 @@ export function ChatScreen() {
     el.classList.add("flow-card-flash");
     setTimeout(() => el.classList.remove("flow-card-flash"), 1600);
   }, [navTarget?.nonce, hasExactFlow, navTick, store.currentRoom?.roomId]);
+  // openMission 定位：focusId 指向本房工单锚卡时滚动到卡并闪一下；卡未加载（历史分页）则保留 focusId 等 chatItems 再试
+  const focusMissionId = store.missionFocusId;
+  useEffect(() => {
+    if (!focusMissionId || !store.currentRoom) return;
+    const m = store.missions.find((x) => x.id === focusMissionId);
+    if (!m || m.roomId !== store.currentRoom.roomId) return;
+    const root = messagesRef.current;
+    const el = root?.querySelector<HTMLElement>(`[data-mission-id="${CSS.escape(focusMissionId)}"]`);
+    if (!el) return;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("flow-card-flash");
+    setTimeout(() => el.classList.remove("flow-card-flash"), 1600);
+    store.openMissionClear();
+  }, [focusMissionId, store.currentRoom?.roomId, store.chatItems.length, store.missions, store]);
   const navSnapshot: Extract<ChatItem, { kind: "flow" }> | null =
     navSnapOk
       ? { kind: "flow", flowId: navSnapRaw!.flowId!, snapshot: navSnapRaw as never, author: "" } as Extract<ChatItem, { kind: "flow" }>
@@ -1948,6 +1962,20 @@ const ChatMessage = memo(function ChatMessage({
   const lang = useHubStore((s) => s.lang);
   const setQuote = useHubStore((s) => s.setQuote);
   const answerPermission = useHubStore((s) => s.answerPermission);
+  // flow 卡抑制（对齐 android 三条件）：snapshot.missionId 或 flowId 反查到存活工单，
+  // 且锚卡已在时间线时由锚卡内嵌呈现，独立编排卡不再渲染；删工单/锚卡未加载（深历史）自动恢复
+  const flowMissionBound = useHubStore((s) => {
+    if (item.kind !== "flow") return false;
+    const boundId =
+      item.snapshot.missionId ??
+      s.missions.find((m) => m.flowId != null && m.flowId === item.flowId)?.id ??
+      null;
+    return (
+      boundId != null &&
+      s.missions.some((m) => m.id === boundId) &&
+      s.chatItems.some((it) => it.kind === "mission" && it.missionId === boundId)
+    );
+  });
   const S = stringsFor(lang);
   const [menu, setMenu] = useState<{ x: number; y: number } | null>(null);
   const [selectOpen, setSelectOpen] = useState(false);
@@ -2281,6 +2309,7 @@ const ChatMessage = memo(function ChatMessage({
       );
 
     case "flow":
+      if (flowMissionBound) return null;
       return <FlowCard item={item} currentMatchClass={currentMatchClass} />;
 
     case "mission":
@@ -2928,7 +2957,8 @@ function DecisionCard({ meta }: { meta: DecisionMeta }) {
 }
 
 /** 房史工单锚卡（kind:"mission" 条目）：活态按 missionId join store.missions，内嵌快照兜底。
- *  折叠默认：status+goal+「N/M 已验·成员自报」；验收=一次点击（附言可选），返工=chips+必填说明。 */
+ *  唯一时间线表面——吸收 flow 进度节（live flow 或 m.flow 快照），goal 截断可展开，
+ *  验收标准/执行进度默认折叠，footer 按状态语境化；closed 塌缩单行点击展开只读详情。 */
 function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const store = useHubStore();
   const S = stringsFor(store.lang);
@@ -2949,11 +2979,34 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const criteria = live
     ? live.acceptanceCriteria.map((text, i) => ({ index: i, text }))
     : item.snapshot.criteria;
+  // 执行进度节：仅工单自有 flow——live flow 优先，否则用工单内嵌 flow 快照（review/closed 回溯）
+  const snapFlow = live?.flow as FlowView | null | undefined;
+  const liveFlow =
+    live?.flowId != null && store.flow && (store.flow.flowId ?? "__live") === live.flowId ? store.flow : null;
+  const flowView =
+    liveFlow ??
+    (snapFlow && typeof snapFlow.phase === "string" && snapFlow.progress && Array.isArray(snapFlow.tasks)
+      ? snapFlow
+      : null);
+  // 中断/重试只对本房间当前活跃 flow 生效：快照回溯不暴露可操作入口（与独立 flow 卡同门限）
+  const flowShowRetry = liveFlow != null && liveFlow.phase === "awaiting-retry";
+  const flowCanAbort =
+    liveFlow != null && !["done", "summarizing", "reviewing", "cancelled"].includes(liveFlow.phase);
   const [expanded, setExpanded] = useState(false);
+  const [goalOpen, setGoalOpen] = useState(false);
+  // 派生式展开：未手动选择时每帧按 status 派生——draft→active 自动展开（对齐 android）
+  const [flowOpenChoice, setFlowOpenChoice] = useState<boolean | null>(null);
+  const flowOpen = flowOpenChoice ?? status === "active";
+  const [closedOpen, setClosedOpen] = useState(false);
   const [showNote, setShowNote] = useState(false);
   const [note, setNote] = useState("");
   const [showRework, setShowRework] = useState(false);
   const [reworkNote, setReworkNote] = useState("");
+  const [showSupp, setShowSupp] = useState(false);
+  const [suppText, setSuppText] = useState("");
+  const [schedOpen, setSchedOpen] = useState(false);
+  const [schedTime, setSchedTime] = useState("09:00");
+  const [schedAuto, setSchedAuto] = useState(false);
   const [showMore, setShowMore] = useState(false);
   const [busy, setBusy] = useState(false);
   const [cardError, setCardError] = useState<string | null>(null);
@@ -2962,13 +3015,33 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
     setBusy(true);
     try { await f(); } finally { setBusy(false); }
   };
+  if (status === "closed" && !closedOpen) {
+    return (
+      <div className="decision-card mission-card mission-collapsed" data-mission-id={item.missionId}>
+        <button className="mission-collapsed-line" onClick={() => setClosedOpen(true)}>
+          ✓ {S.missionSection} · {missionStatusLabel(S, status)} · {goal}
+        </button>
+      </div>
+    );
+  }
   return (
     <div className={`decision-card mission-card`} data-mission-id={item.missionId}>
       <div className="decision-head">
         <span className="decision-type">{S.missionSection}</span>
         <span className="decision-title">{missionStatusLabel(S, status)}</span>
+        {live?.parentMissionId != null && (
+          <span className="decision-title mission-lineage" title={live.reworkReason ?? ""}>
+            {S.missionReworkFrom}
+          </span>
+        )}
       </div>
-      <div className="decision-context">{goal}</div>
+      <div
+        className={`decision-context mission-goal${goalOpen ? "" : " clamped"}`}
+        title={goal}
+        onClick={() => setGoalOpen((v) => !v)}
+      >
+        {goal}
+      </div>
       {goalBadge && <div className="decision-context">{goalBadge}</div>}
       {criteria.length > 0 && (
         <div className="decision-scope">
@@ -2985,6 +3058,61 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
             </div>
           )}
         </div>
+      )}
+      {flowView && (
+        <div className="decision-scope">
+          <button className="secondary tiny" onClick={() => setFlowOpenChoice(!flowOpen)}>
+            {S.missionFlowSection} · {FLOW_PHASE_LABEL_KEYS(S)[flowView.phase] ?? flowView.phase} · {flowView.progress.done}/{flowView.progress.total}
+          </button>
+          {flowOpen && (
+            <div className="mission-flow-embed">
+              <FlowCardBody flow={{ ...flowView, acceptanceCriteria: undefined }} showRetry={flowShowRetry} />
+              {(flowCanAbort || flowShowRetry) && (
+                <div className="flow-card-actions">
+                  {flowCanAbort && (
+                    <button
+                      className="flow-cancel-btn"
+                      title={S.abortFlowTitle}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (confirm(S.confirmAbortFlow)) void store.cancelFlow();
+                      }}
+                    >
+                      <X size={12} /> {S.abortLabel}
+                    </button>
+                  )}
+                  {flowShowRetry && (
+                    <button
+                      className="flow-task-retry-btn"
+                      onClick={() => {
+                        const client = store.client;
+                        const roomId = store.currentRoom?.roomId;
+                        if (client && roomId) void client.call("room.retryTasks", { roomId }).catch(() => {});
+                      }}
+                    >
+                      <RotateCcw size={11} /> {S.retryAllFailed}
+                    </button>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+      {live != null && (
+        <>
+          {live.supplements.length > 0 && (
+            <div className="decision-context">
+              {S.missionSupplement} ({live.supplements.length})
+              {live.supplements.slice(-3).map((s, i) => (
+                <div key={i}>· {s.text.slice(0, 200)}</div>
+              ))}
+            </div>
+          )}
+          {live.reworkReason && <div className="decision-context">{S.missionReworkReason}: {live.reworkReason}</div>}
+          {live.acceptance && <div className="decision-context">{S.missionAcceptedNote}: {live.acceptance.note}</div>}
+          {live.error && <div className="decision-context mission-error">{live.error}</div>}
+        </>
       )}
       <div className="decision-options">
         {status === "review" && (
@@ -3013,10 +3141,26 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
             {S.missionStart}
           </button>
         )}
-        <button className="secondary tiny" onClick={() => setShowMore((v) => !v)}>{S.more}</button>
-        {status === "review" && !showNote && (
-          <button className="secondary tiny" onClick={() => setShowNote(true)}>{S.missionNoteOptional}</button>
+        {status === "active" && (
+          <>
+            <button className="secondary tiny" disabled={!canAct} onClick={() => { setShowSupp((v) => !v); setSuppText(""); }}>
+              {S.missionSupplement}
+            </button>
+            {live?.reasonCode === "awaiting-retry" && (
+              <button className="secondary tiny" disabled={!canAct || busy} onClick={() => void run(() => store.retryMission(item.missionId))}>
+                {S.missionRetry}
+              </button>
+            )}
+            <button
+              className="secondary tiny"
+              disabled={!canAct || busy}
+              onClick={() => { if (confirm(S.missionStopConfirm)) void run(() => store.stopMission(item.missionId)); }}
+            >
+              {S.missionStop}
+            </button>
+          </>
         )}
+        <button className="secondary tiny" disabled={!canAct && status !== "closed"} onClick={() => setShowMore((v) => !v)}>{S.more}</button>
       </div>
       {status === "review" && showNote && (
         <input
@@ -3026,22 +3170,70 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           placeholder={S.missionNoteOptional}
         />
       )}
+      {status === "active" && showSupp && (
+        <div className="decision-context">
+          <input
+            className="decision-note"
+            value={suppText}
+            onChange={(e) => setSuppText(e.target.value)}
+            placeholder={S.missionSupplementHint}
+          />
+          <button
+            className="secondary tiny"
+            disabled={!suppText.trim() || !canAct || busy}
+            onClick={() => void run(async () => {
+              const ok = await store.supplementMission(item.missionId, suppText.trim());
+              if (ok) { setShowSupp(false); setSuppText(""); }
+            })}
+          >
+            {S.missionSupplement}
+          </button>
+        </div>
+      )}
+      {schedOpen && live != null && (
+        <div className="decision-context">
+          <div className="nav-sub">{S.missionFrozenContract}: {live.goal}</div>
+          {live.scope && <div className="nav-sub">{S.missionScope}: {live.scope}</div>}
+          {live.constraints.length > 0 && <div className="nav-sub">{live.constraints.join("；")}</div>}
+          <div className="nav-sub">{S.missionScheduleDraftOnly}</div>
+          <div className="decision-options">
+            <input type="time" value={schedTime} onChange={(e) => setSchedTime(e.target.value)} />
+            <label className="nav-sub">
+              <input type="checkbox" checked={schedAuto} onChange={(e) => setSchedAuto(e.target.checked)} />
+              {S.missionAutoStart}
+            </label>
+            <button className="secondary tiny" disabled={busy} onClick={() => {
+              if (schedAuto && !confirm(S.missionAutoStartConfirm)) return;
+              void run(async () => {
+                const rm = store.rooms.find((r) => r.roomId === live.roomId);
+                const t = await store.createMissionSchedule({
+                  name: live.goal.slice(0, 40), targetType: "room", targetId: live.roomId,
+                  targetName: rm?.name ?? live.roomId, message: `${S.missionSchedule}: ${live.goal.slice(0, 80)}`,
+                  schedule: { mode: "simple", kind: "daily", time: schedTime },
+                  enabled: true, missionId: live.id, missionAutoStart: schedAuto,
+                });
+                if (t) setSchedOpen(false);
+              });
+            }}>{S.missionScheduleSave}</button>
+          </div>
+        </div>
+      )}
       {showMore && (
         <div className="decision-options">
-          {(status === "active" || status === "review" || live?.flowId != null) && (
-            <button className="secondary tiny" disabled={!canAct} onClick={() => void store.openMissionExecution(item.missionId)}>
-              {S.missionViewRoom}
+          {status === "review" && !showNote && (
+            <button className="secondary tiny" onClick={() => setShowNote(true)}>{S.missionNoteOptional}</button>
+          )}
+          {status === "draft" && (
+            <button className="secondary tiny" disabled={!canAct} onClick={() => setSchedOpen(true)}>
+              {S.missionSchedule}
             </button>
           )}
-          <button className="secondary tiny" disabled={!canAct} onClick={() => store.openMission(item.missionId)}>
-            {S.missionSchedule}
-          </button>
-          {(status === "review" || status === "closed") && (
+          {status === "closed" && (
             <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework(true)}>
               {S.missionRework}
             </button>
           )}
-          {(status === "active" || status === "review") && (
+          {status === "review" && (
             <button className="secondary tiny" disabled={!canAct || busy} onClick={() => { if (confirm(S.missionStopConfirm)) void run(() => store.stopMission(item.missionId)); }}>
               {S.missionStop}
             </button>
@@ -3061,7 +3253,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
         </div>
       )}
       {cardError && <div className="mission-error">{cardError}</div>}
-      {showRework && (
+      {showRework && (status === "review" || status === "closed") && (
         <div className="decision-context">
           <div className="decision-options">
             {[S.missionReworkChipWrong, S.missionReworkChipMissing, S.missionReworkChipOfftrack].map((chip) => (

@@ -19,12 +19,16 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -150,457 +154,15 @@ private fun DecisionBlock(vm: ChatViewModel, S: Strings) {
     }
 }
 
-private val FILTERS = listOf("all", "active", "review", "closed")
-
-private fun filterLabel(S: Strings, k: String) = when (k) {
-    "active" -> S.missionFilterActive
-    "review" -> S.missionFilterAcceptance
-    "closed" -> S.missionFilterClosed
-    else -> S.missionFilterAll
-}
-
-private fun filterMatch(m: Mission, k: String) = when (k) {
-    "active" -> m.status == "active"
-    "review" -> m.status == "review"
-    "closed" -> m.status == "closed"
-    else -> true
-}
-
 @Composable
-fun MissionSection(vm: ChatViewModel, S: Strings, onCreateRoom: () -> Unit) {
-    if (!vm.missionSupported) return
-    val rooms = vm.rooms.filter { !it.archived }
-    var filter by rememberSaveable { mutableStateOf("all") }
-    var showForm by rememberSaveable { mutableStateOf(false) }
-    var roomId by rememberSaveable { mutableStateOf("") }
-    val room = rooms.firstOrNull { it.roomId == roomId } ?: rooms.firstOrNull()
-    var ownerId by rememberSaveable { mutableStateOf("") }
-    var goal by rememberSaveable { mutableStateOf("") }
-    var criteria by rememberSaveable { mutableStateOf("") }
-    var scopeText by rememberSaveable { mutableStateOf("") }
-    var constraints by rememberSaveable { mutableStateOf("") }
-    var busy by remember { mutableStateOf(false) }
-    var confirmStart by remember { mutableStateOf<Mission?>(null) }
-    var confirmStop by remember { mutableStateOf<Mission?>(null) }
-    var confirmDelete by remember { mutableStateOf<Mission?>(null) }
-    var suppId by remember { mutableStateOf<String?>(null) }
-    var suppText by rememberSaveable { mutableStateOf("") }
-    var reworkId by remember { mutableStateOf<String?>(null) }
-    var reworkNote by rememberSaveable { mutableStateOf("") }
-    var editId by remember { mutableStateOf<String?>(null) }
-    var schedId by remember { mutableStateOf<Mission?>(null) }
-    var schedTime by rememberSaveable { mutableStateOf("09:00") }
-    var schedAuto by rememberSaveable { mutableStateOf(false) }
-    var schedAutoConfirm by remember { mutableStateOf(false) }
-    var maxAutoRetries by rememberSaveable { mutableStateOf(0) }
-
-    androidx.compose.runtime.LaunchedEffect(vm.currentProfile) {
-        confirmStart = null
-        confirmStop = null
-        suppId = null
-        reworkId = null
-        editId = null
-        showForm = false
-        busy = false
-        schedId = null
-        schedAutoConfirm = false
-        goal = ""
-        criteria = ""
-        scopeText = ""
-        constraints = ""
-        ownerId = ""
-        maxAutoRetries = 0
-    }
-
-    val lines = { v: String -> v.split("\n").map { it.trim() }.filter { it.isNotEmpty() } }
-    // 需我处理（待用户/待验收/失败）→ 执行中 → 草稿 → 其他；同档按 updatedAt 倒序
-    val actionRank = { s: String ->
-        when (s) {
-            "review" -> 0
-            "active" -> 1
-            "draft" -> 2
-            else -> 3
-        }
-    }
-    val missions = vm.missions.sortedWith(
-        compareBy<Mission> { actionRank(it.status) }.thenByDescending { it.updatedAt },
-    )
-    val focusId = vm.missionFocusId
-    val filtered = if (focusId != null) missions.filter { it.id == focusId } else missions.filter { filterMatch(it, filter) }
-    // 无活跃工单（执行中/待用户/待验收）时默认收起列表，可展开查看全部
-    var expanded by rememberSaveable { mutableStateOf(false) }
-    val hasActive = missions.any { it.status in setOf("active", "review") }
-    val collapsed = !hasActive && !expanded && focusId == null
-
+fun PendingDecisionSection(vm: ChatViewModel, S: Strings) {
+    if (vm.pendingDecisions.isEmpty()) return
     Card(
         Modifier.fillMaxWidth().padding(vertical = 8.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
-    ) {
-        Column(Modifier.padding(12.dp)) {
-            DecisionBlock(vm, S)
-            vm.missionNavMessage?.let { code ->
-                if (code == "unavailable") {
-                    Text(S.missionNavUnavailable, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text("${S.missionSection} (${filtered.size})", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
-                if (focusId != null) {
-                    TextButton(onClick = { vm.missionFocusId = null }) { Text(S.missionShowAll) }
-                }
-                if (collapsed) {
-                    TextButton(onClick = { expanded = true }) { Text(S.missionExpand) }
-                }
-                TextButton(onClick = { showForm = !showForm }) { Text(S.missionNew) }
-            }
-            if (!collapsed) {
-            Row(Modifier.horizontalScroll(rememberScrollState())) {
-                FILTERS.forEach { k ->
-                    val count = missions.count { filterMatch(it, k) }
-                    TextButton(onClick = { filter = k }) {
-                        Text("${filterLabel(S, k)} $count", color = if (filter == k) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-            }
-            Text(S.missionRiskNotice, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            vm.missionError?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-            if (showForm) {
-                if (rooms.isEmpty()) {
-                    Text(S.missionNoRoom, style = MaterialTheme.typography.bodySmall)
-                    TextButton(onClick = onCreateRoom) { Text(S.missionCreateRoom) }
-                } else {
-                    var roomMenu by remember { mutableStateOf(false) }
-                    var ownerMenu by remember { mutableStateOf(false) }
-                    Column {
-                        Box {
-                            OutlinedButton(onClick = { if (editId == null) roomMenu = true }, enabled = editId == null) { Text(room?.name ?: "-") }
-                            DropdownMenu(expanded = roomMenu, onDismissRequest = { roomMenu = false }) {
-                                rooms.forEach { r ->
-                                    DropdownMenuItem(text = { Text(r.name) }, onClick = { roomId = r.roomId; ownerId = ""; roomMenu = false })
-                                }
-                            }
-                        }
-                        Spacer(Modifier.height(4.dp))
-                        Box {
-                            OutlinedButton(onClick = { ownerMenu = true }) { Text(if (ownerId.isBlank()) S.missionOwnerAuto else ownerName(room, ownerId)) }
-                            DropdownMenu(expanded = ownerMenu, onDismissRequest = { ownerMenu = false }) {
-                                DropdownMenuItem(text = { Text(S.missionOwnerAuto) }, onClick = { ownerId = ""; ownerMenu = false })
-                                (room?.members ?: emptyList()).forEach { (sid, name) ->
-                                    DropdownMenuItem(text = { Text(name) }, onClick = { ownerId = sid; ownerMenu = false })
-                                }
-                            }
-                        }
-                    }
-                    OutlinedTextField(value = goal, onValueChange = { goal = it }, label = { Text(S.missionGoal) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    OutlinedTextField(value = criteria, onValueChange = { criteria = it }, label = { Text(S.missionCriteria) }, modifier = Modifier.fillMaxWidth())
-                    OutlinedTextField(value = scopeText, onValueChange = { scopeText = it }, label = { Text(S.missionScope) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-                    OutlinedTextField(value = constraints, onValueChange = { constraints = it }, label = { Text(S.missionConstraints) }, modifier = Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(S.missionAutoRetries, style = MaterialTheme.typography.bodySmall, modifier = Modifier.weight(1f))
-                        (0..3).forEach { n ->
-                            TextButton(onClick = { maxAutoRetries = n }) { Text("$n", color = if (maxAutoRetries == n) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant) }
-                        }
-                    }
-                    Text(S.missionAutoRetriesHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Spacer(Modifier.height(4.dp))
-                    Button(
-                        onClick = {
-                            if (busy || room == null) return@Button
-                            val ac = lines(criteria)
-                            if (goal.isBlank() || ac.isEmpty()) return@Button
-                            busy = true
-                            if (editId != null) {
-                                vm.updateMissionContract(editId!!, goal.trim(), ac, scopeText.trim(), lines(constraints), ownerId.ifBlank { null }, maxAutoRetries) { ok ->
-                                    busy = false
-                                    if (ok) { editId = null; showForm = false; goal = ""; criteria = ""; scopeText = ""; constraints = ""; maxAutoRetries = 0 }
-                                }
-                            } else {
-                                vm.createMission(room.roomId, goal.trim(), ac, scopeText.trim(), lines(constraints), ownerId.ifBlank { null }, maxAutoRetries, start = true) { created ->
-                                    busy = false
-                                    if (created != null) { showForm = false; goal = ""; criteria = ""; scopeText = ""; constraints = ""; maxAutoRetries = 0 }
-                                }
-                            }
-                        },
-                        enabled = !busy && goal.isNotBlank() && lines(criteria).isNotEmpty(),
-                    ) { Text(if (editId != null) S.missionEditContract else S.missionCreateAndStart) }
-                }
-            }
-            if (!collapsed) {
-            if (filtered.isEmpty()) {
-                Text(S.missionEmpty, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            }
-            filtered.forEach { m ->
-                androidx.compose.runtime.key(m.id) {
-                val rm = rooms.firstOrNull { it.roomId == m.roomId }
-                var acceptNote by rememberSaveable(m.id) { mutableStateOf("") }
-                Card(
-                    Modifier.fillMaxWidth().padding(vertical = 4.dp),
-                    colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)),
-                ) {
-                    Column(Modifier.padding(10.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(missionStatusLabel(S, m.status), style = MaterialTheme.typography.labelSmall, color = missionColor(m.status))
-                            Spacer(Modifier.width(8.dp))
-                            Text(m.goal, Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
-                        }
-                        Text(
-                            buildString {
-                                append(rm?.name ?: m.roomId)
-                                append(" · ${S.missionOwner}: ${ownerName(rm, m.ownerSessionId)}")
-                                if (m.scope.isNotBlank()) append(" · ${S.missionScope}: ${m.scope}")
-                                if (m.constraints.isNotEmpty()) append(" · ${m.constraints.joinToString("；")}")
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Text("${S.missionCriteriaShort}: ${m.acceptanceCriteria.joinToString("；")}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        m.execution?.let { e ->
-                            val mode = (e["mode"] as? JsonPrimitive)?.content
-                            Text(S.missionExecutionModes[mode] ?: S.missionExecutionModes.getValue("unknown"), style = MaterialTheme.typography.bodySmall)
-                        }
-                        GoalChip(missionGoalSnap(m, vm.sessionGoals), S)
-                        m.reworkReason?.let { Text("${S.missionReworkReason}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        if (m.maxAutoRetries > 0 || m.autoRetryCount > 0) {
-                            Text(String.format(S.missionAutoRetryCount, m.autoRetryCount, m.maxAutoRetries), style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                        if (m.supplements.isNotEmpty()) {
-                            Text(
-                                "${S.missionSupplement}: ${m.supplements.joinToString("；") { it.text }}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
-                        if (m.status == "review") {
-                            Text(S.missionAwaitingHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
-                        }
-                        m.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
-                        m.reasonCode?.let { Text("${S.missionReason}: ${missionReasonLabel(S, it)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        val roomDecisions = vm.pendingDecisions.count { it.roomId == m.roomId }
-                        if (roomDecisions > 0) {
-                            Text(
-                                "${S.missionRoomPending}: $roomDecisions",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.tertiary,
-                            )
-                        }
-                        val execFlow = m.flow?.let { vm.parseMissionFlow(it, m.roomId) }
-                        if (execFlow != null) {
-                            val ph = when (execFlow.phase) {
-                                "planning" -> S.phasePlanning
-                                "awaiting-input" -> S.flowAwaitingInput
-                                "working" -> S.phaseWorking
-                                "reviewing" -> S.phaseReviewing
-                                "summarizing" -> S.phaseSummarizing
-                                "awaiting-retry" -> S.phaseAwaitingRetry
-                                "done" -> S.phaseDone
-                                "cancelled" -> S.phaseCancelled
-                                else -> execFlow.phase
-                            }
-                            val lastAt = m.updatedAt
-                            Text(
-                                "${S.missionExecSummary}: $ph · ${S.flowProgressFmt.format(execFlow.progress.done, execFlow.progress.total, execFlow.progress.running, execFlow.progress.pending)}" +
-                                    " · ${formatMissionTime(lastAt)}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                            execFlow.failureMessage?.takeIf { it.isNotBlank() }?.let {
-                                Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                            }
-                            execFlow.tasks.forEach { t ->
-                                var taskOpen by remember(t.id + t.dispatchedAt.toString()) { mutableStateOf(false) }
-                                Column {
-                                    Row(verticalAlignment = Alignment.CenterVertically) {
-                                        val tIcon = when (t.status) { "done" -> "✓"; "running" -> "▶"; "failed" -> "✗"; else -> "○" }
-                                        Text(
-                                            "$tIcon ${missionTaskStatusStr(S, t.status)} @${t.name} ${t.task}",
-                                            Modifier.weight(1f).clickable { taskOpen = !taskOpen },
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = if (t.status == "failed") MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = if (taskOpen) Int.MAX_VALUE else 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        TextButton(
-                                            onClick = { vm.openMissionExecution(m.id, task = t) },
-                                            contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
-                                        ) { Text(S.missionLocate, style = MaterialTheme.typography.labelSmall) }
-                                    }
-                                    if (taskOpen) {
-                                        t.failureMessage?.let {
-                                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                                        }
-                                        t.waitingQuestion?.let {
-                                            Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.tertiary)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        MissionEvidence(m, S)
-                        m.acceptanceNote?.let { Text("${S.missionAcceptedNote}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
-                        if (m.status == "review") {
-                            OutlinedTextField(value = acceptNote, onValueChange = { acceptNote = it }, label = { Text(S.missionNoteOptional) }, modifier = Modifier.fillMaxWidth())
-                            Button(
-                                onClick = { busy = true; vm.acceptMission(m.id, acceptNote) { ok -> busy = false; if (ok) acceptNote = "" } },
-                                enabled = !busy,
-                            ) { Text(S.missionAccept) }
-                        }
-                        androidx.compose.foundation.layout.FlowRow {
-                            if (m.status == "draft") {
-                                TextButton(onClick = { confirmStart = m }, enabled = !busy) { Text(S.missionStart) }
-                                TextButton(onClick = {
-                                    editId = m.id
-                                    showForm = true
-                                    roomId = m.roomId
-                                    ownerId = m.ownerSessionId
-                                    maxAutoRetries = m.maxAutoRetries
-                                    goal = m.goal
-                                    criteria = m.acceptanceCriteria.joinToString("\n")
-                                    scopeText = m.scope
-                                    constraints = m.constraints.joinToString("\n")
-                                }) { Text(S.missionEditContract) }
-                            }
-                            if (m.status == "draft") {
-                                TextButton(onClick = { confirmStop = m }, enabled = !busy) { Text(S.missionDraftClose, color = MaterialTheme.colorScheme.error) }
-                            }
-                            if (m.status == "active" && m.reasonCode == "awaiting-retry") {
-                                TextButton(onClick = { busy = true; vm.retryMission(m.id) { busy = false } }, enabled = !busy) { Text(S.missionRetry) }
-                            }
-                            if (m.status in listOf("active", "review")) {
-                                TextButton(onClick = { confirmStop = m }, enabled = !busy) { Text(S.missionStop, color = MaterialTheme.colorScheme.error) }
-                            }
-                            if (m.status == "active") {
-                                if (suppId == m.id) {
-                                    OutlinedTextField(value = suppText, onValueChange = { suppText = it }, modifier = Modifier.fillMaxWidth())
-                                    TextButton(onClick = { busy = true; vm.supplementMission(m.id, suppText) { ok -> busy = false; if (ok) { suppId = null; suppText = "" } } }, enabled = suppText.isNotBlank() && !busy) { Text(S.missionSupplement) }
-                                } else {
-                                    TextButton(onClick = { suppId = m.id; suppText = "" }) { Text(S.missionSupplement) }
-                                }
-                            }
-                            if (m.status in listOf("review", "closed")) {
-                                if (reworkId == m.id) {
-                                    OutlinedTextField(value = reworkNote, onValueChange = { reworkNote = it }, modifier = Modifier.fillMaxWidth(), label = { Text(S.missionReworkNote) })
-                                    TextButton(onClick = { busy = true; vm.reworkMission(m.id, reworkNote) { ok -> busy = false; if (ok != null) { reworkId = null; reworkNote = "" } } }, enabled = reworkNote.isNotBlank() && !busy) { Text(S.missionRework) }
-                                } else {
-                                    TextButton(onClick = { reworkId = m.id; reworkNote = "" }) { Text(S.missionRework) }
-                                }
-                            }
-                            TextButton(onClick = { schedId = m; schedAuto = false }) { Text(S.missionSchedule) }
-                            if (rm != null) {
-                                TextButton(onClick = { vm.openMissionExecution(m.id) }) { Text(S.missionViewRoom) }
-                            }
-                            TextButton(onClick = { confirmDelete = m }, enabled = !busy) { Text(S.missionDelete, color = MaterialTheme.colorScheme.error) }
-                        }
-                        if (suppId == m.id) {
-                            Text(S.missionSupplementHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        }
-                    }
-                }
-                }
-            }
-            }
-        }
-    }
-
-    confirmStart?.let { m ->
-        AlertDialog(
-            onDismissRequest = { confirmStart = null },
-            title = { Text(S.missionStart) },
-            text = { Text("${S.missionStartConfirm}\n\n${m.goal}\n${S.missionRiskNotice}") },
-            confirmButton = {
-                TextButton(onClick = { busy = true; vm.startMission(m.id) { busy = false }; confirmStart = null }) { Text(S.missionStart) }
-            },
-            dismissButton = { TextButton(onClick = { confirmStart = null }) { Text(S.cancel) } },
-        )
-    }
-    confirmStop?.let { m ->
-        AlertDialog(
-            onDismissRequest = { confirmStop = null },
-            title = { Text(S.missionStop) },
-            text = { Text(S.missionStopConfirm) },
-            confirmButton = {
-                TextButton(onClick = { busy = true; vm.stopMission(m.id) { busy = false }; confirmStop = null }) { Text(S.missionStop, color = MaterialTheme.colorScheme.error) }
-            },
-            dismissButton = { TextButton(onClick = { confirmStop = null }) { Text(S.cancel) } },
-        )
-    }
-    confirmDelete?.let { m ->
-        val active = m.status == "active"
-        val blocked = m.status == "review"
-        AlertDialog(
-            onDismissRequest = { confirmDelete = null },
-            title = { Text(S.missionDelete) },
-            text = { Text(if (blocked) S.missionDeleteBlocked else "${S.missionDeleteConfirm}${if (active) "\n${S.missionDeleteActiveHint}" else ""}") },
-            confirmButton = {
-                if (!blocked) {
-                    TextButton(onClick = { busy = true; vm.deleteMission(m.id, force = active) { busy = false }; confirmDelete = null }) { Text(S.missionDelete, color = MaterialTheme.colorScheme.error) }
-                }
-            },
-            dismissButton = { TextButton(onClick = { confirmDelete = null }) { Text(S.cancel) } },
-        )
-    }
-    schedId?.let { m ->
-        val rm = rooms.firstOrNull { it.roomId == m.roomId }
-        AlertDialog(
-            onDismissRequest = { schedId = null; schedAutoConfirm = false },
-            title = { Text(S.missionSchedule) },
-            text = {
-                Column {
-                    Text("${S.missionFrozenContract}: ${m.goal}", style = MaterialTheme.typography.bodySmall)
-                    m.acceptanceCriteria.forEach { Text("· $it", style = MaterialTheme.typography.bodySmall) }
-                    if (m.scope.isNotBlank()) Text("${S.missionScope}: ${m.scope}", style = MaterialTheme.typography.bodySmall)
-                    if (m.constraints.isNotEmpty()) Text(m.constraints.joinToString("；"), style = MaterialTheme.typography.bodySmall)
-                    Text(S.missionScheduleDraftOnly, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    OutlinedTextField(value = schedTime, onValueChange = { schedTime = it }, label = { Text(S.missionTimeLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        androidx.compose.material3.Checkbox(checked = schedAuto, onCheckedChange = { schedAuto = it; schedAutoConfirm = false })
-                        Text(S.missionAutoStart, style = MaterialTheme.typography.bodySmall)
-                    }
-                    if (schedAuto) Text(S.missionAutoStartConfirm, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                }
-            },
-            confirmButton = {
-                TextButton(onClick = {
-                    if (schedAuto && !schedAutoConfirm) { schedAutoConfirm = true; return@TextButton }
-                    busy = true
-                    vm.createMissionSchedule(m.goal.take(40), m.roomId, rm?.name ?: m.roomId, "${S.missionSchedule}: ${m.goal.take(80)}", schedTime, m.id, schedAuto) { ok -> busy = false; if (ok) schedId = null }
-                }, enabled = !busy) { Text(S.missionScheduleSave) }
-            },
-            dismissButton = { TextButton(onClick = { schedId = null; schedAutoConfirm = false }) { Text(S.cancel) } },
-        )
-    }
-    if (schedAutoConfirm && schedId != null) {
-        AlertDialog(
-            onDismissRequest = { schedAutoConfirm = false },
-            title = { Text(S.missionAutoStart) },
-            text = { Text(S.missionAutoStartConfirm) },
-            confirmButton = {
-                TextButton(onClick = {
-                    val m = schedId ?: return@TextButton
-                    val rm = rooms.firstOrNull { it.roomId == m.roomId }
-                    busy = true
-                    schedAutoConfirm = false
-                    vm.createMissionSchedule(m.goal.take(40), m.roomId, rm?.name ?: m.roomId, "${S.missionSchedule}: ${m.goal.take(80)}", schedTime, m.id, true) { ok -> busy = false; if (ok) schedId = null }
-                }, enabled = !busy) { Text(S.missionAutoStart) }
-            },
-            dismissButton = { TextButton(onClick = { schedAutoConfirm = false }) { Text(S.cancel) } },
-        )
-    }
+    ) { Column(Modifier.padding(12.dp)) { DecisionBlock(vm, S) } }
 }
 
-
-private fun formatMissionTime(at: Long): String =
-    if (at <= 0) "" else DateFormat.getDateTimeInstance(DateFormat.SHORT, DateFormat.SHORT).format(Date(at))
-
-
-
-private fun missionTaskStatusStr(S: Strings, status: String): String = when (status) {
-    "done" -> S.phaseDone
-    "running" -> S.phaseWorking
-    "failed" -> S.missionStatusFailed
-    "pending" -> S.toolStatusPending
-    else -> status
-}
 
 // ---- 聊天内工单草稿卡（```mission JSON 块 → 可编辑确认卡） ----
 
@@ -758,11 +320,13 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
     }
 }
 
-// ---- 房史工单锚卡（kind:"mission" 条目） ----
+// ---- 房史工单锚卡（kind:"mission" 条目）——工单×编排融合卡 ----
 
-/** 消息内联工单卡：锚定房史流；活态按 missionId join vm.missions，内嵌快照仅兜底。
- *  折叠默认：status+goal+「N 条标准」+主按钮；展开见 criteria 明细。
- *  验收=一次点击（附言可选收起），返工=chips+必填说明（说明即 worker 下段 prompt）。 */
+/** 融合卡=工单唯一时间线表面。分层：头=类型+状态徽标+reasonCode+返工 lineage；
+ *  goal 2 行截断点击展开；验收标准默认折叠；执行进度节按 flowId join 房间实时
+ *  flow（快照兜底），active 默认展开、含进度条+任务列表+重试/中断；footer 按
+ *  status 语境化（draft=启动 / active=补充·停止 / review=验收主按钮+返工），
+ *  低频操作收 ⋯；closed 整卡塌缩单行，点击展开只读详情。 */
 @Composable
 fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
     val live = vm.missions.firstOrNull { it.id == item.missionId }
@@ -777,19 +341,46 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
         live.acceptanceCriteria.mapIndexed { i, text -> ChatItem.MissionCriterion(i, text) }
     } else item.criteria
     var expanded by rememberSaveable(item.missionId) { mutableStateOf(false) }
+    var detailOpen by rememberSaveable(item.missionId) { mutableStateOf(false) }
+    var flowOpenChoice by rememberSaveable(item.missionId) { mutableStateOf<Boolean?>(null) }
+    var shownTasks by remember(item.missionId) { mutableStateOf(20) }
     var showNote by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var note by rememberSaveable(item.missionId) { mutableStateOf("") }
     var showRework by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var reworkNote by rememberSaveable(item.missionId) { mutableStateOf("") }
+    var showSupp by rememberSaveable(item.missionId) { mutableStateOf(false) }
+    var suppText by rememberSaveable(item.missionId) { mutableStateOf("") }
     var menu by remember { mutableStateOf(false) }
     var confirmStop by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
     var confirmStart by remember { mutableStateOf(false) }
+    var schedOpen by remember { mutableStateOf(false) }
+    var schedTime by rememberSaveable(item.missionId) { mutableStateOf("09:00") }
+    var schedAuto by rememberSaveable(item.missionId) { mutableStateOf(false) }
+    var schedAutoConfirm by remember { mutableStateOf(false) }
     var busy by remember { mutableStateOf(false) }
     var cardError by remember(item.missionId) { mutableStateOf<String?>(null) }
     val canAct = live != null
+    // 执行进度节：flowId 匹配时 join 房间实时 flow（重试/中断可达），快照兜底只读；
+    // prompt 模式无 flow → 本节自然不出现
+    val liveFlow = live?.flowId?.let { fid -> vm.flow?.takeIf { it.flowId == fid } }
+    val execFlow = liveFlow ?: live?.flow?.let { vm.parseMissionFlow(it, live.roomId) }
 
     Card(Modifier.fillMaxWidth(), colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))) {
+        if (status == "closed" && !detailOpen) {
+            Row(
+                Modifier.fillMaxWidth().clickable { detailOpen = true }.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "✓ ${S.missionSection} · ${missionStatusLabel(S, status)} · $goal",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        } else {
         Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(S.missionSection, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -798,8 +389,17 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 live?.reasonCode?.let {
                     Text("· ${missionReasonLabel(S, it)}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.tertiary)
                 }
+                live?.parentMissionId?.let {
+                    Text(" · ${S.missionReworkChild}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
-            Text(goal, style = MaterialTheme.typography.bodySmall, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+            Text(
+                goal,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = if (expanded) Int.MAX_VALUE else 2,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.clickable { expanded = !expanded },
+            )
             live?.let { GoalChip(missionGoalSnap(it, vm.sessionGoals), S) }
             if (criteria.isNotEmpty()) {
                 Text(
@@ -818,42 +418,140 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                     }
                 }
             }
-            androidx.compose.foundation.layout.FlowRow {
-                if (status == "review") {
-                    Button(
-                        enabled = canAct && !busy,
-                        onClick = {
-                            busy = true
-                            vm.acceptMission(item.missionId, note.trim()) { ok ->
-                                busy = false
-                                cardError = if (ok) null else vm.missionError
-                            }
-                        },
-                    ) { Text(S.missionAccept) }
-                    TextButton(onClick = { showRework = !showRework }, enabled = canAct) { Text(S.missionRework) }
+            if (execFlow != null) {
+                val flow = execFlow
+                val flowShown = flowOpenChoice ?: (status == "active")
+                val phaseLabel = when (flow.phase) {
+                    "planning" -> S.phasePlanning
+                    "awaiting-input" -> S.flowAwaitingInput
+                    "working" -> S.phaseWorking
+                    "reviewing" -> S.phaseReviewing
+                    "summarizing" -> S.phaseSummarizing
+                    "awaiting-retry" -> S.phaseAwaitingRetry
+                    "done" -> S.phaseDone
+                    "cancelled" -> S.phaseCancelled
+                    else -> flow.phase
                 }
-                if (status == "draft") {
-                    Button(enabled = canAct && !busy, onClick = { confirmStart = true }) { Text(S.missionStart) }
+                val p = flow.progress
+                Row(
+                    Modifier.fillMaxWidth().clickable { flowOpenChoice = !flowShown }.padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "${if (flowShown) "▾" else "▸"} ${S.flowTitleRoom} · $phaseLabel" +
+                            if (p.total > 0) {
+                                " · " + S.flowProgressFmt.format(p.done, p.total, p.running, p.pending) +
+                                    if (p.failed > 0) S.flowProgressFailed.format(p.failed) else ""
+                            } else "",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (p.total > 0) {
+                    LinearProgressIndicator(
+                        progress = { p.done.toFloat() / p.total },
+                        modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)),
+                    )
+                }
+                flow.failureMessage?.takeIf { it.isNotBlank() }?.let {
+                    Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
+                }
+                if (flowShown) {
+                    val flowKey = flow.flowId.ifEmpty { item.missionId }
+                    val navT = vm.missionExecutionTarget
+                    val navTaskId = if (ChatViewModel.missionFlowNavMatch(navT, vm.currentRoom?.roomId, flow.flowId)) navT?.taskId else null
+                    val canCancel = liveFlow != null && flow.phase !in setOf("done", "summarizing", "reviewing", "cancelled")
+                    val showRetry = liveFlow != null && flow.phase == "awaiting-retry"
+                    Column {
+                        val visibleTasks = visibleFlowTasks(flow.tasks, shownTasks, navTaskId)
+                        visibleTasks.forEach { task ->
+                            androidx.compose.runtime.key(flowKey, task.id) {
+                                FlowTaskRow(task, flowKey, showRetry, vm, flow.roomId) { vm.retryTask(task.id) }
+                            }
+                        }
+                        if (visibleTasks.size < flow.tasks.size) {
+                            TextButton(onClick = { shownTasks += 20 }) { Text(S.showMoreTasks) }
+                        }
+                    }
+                    if (canCancel || showRetry) {
+                        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                            if (canCancel) {
+                                OutlinedButton(
+                                    onClick = { vm.cancelFlow() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text(S.interruptFlow, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.error) }
+                            }
+                            if (showRetry) {
+                                if (canCancel) Spacer(Modifier.width(8.dp))
+                                OutlinedButton(
+                                    onClick = { vm.retryFailedTasks() },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                                ) { Text(S.retryAllFailed, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary) }
+                            }
+                        }
+                    }
+                }
+            }
+            live?.let { m ->
+                if (m.supplements.isNotEmpty()) {
+                    Text(S.supplementCount.format(m.supplements.size), style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    m.supplements.takeLast(3).forEach { s ->
+                        Text("· ${s.text.take(200)}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
+                m.reworkReason?.let { Text("${S.missionReworkReason}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                m.acceptanceNote?.let { Text("${S.missionAcceptedNote}: $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                m.error?.let { Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error) }
+            }
+            androidx.compose.foundation.layout.FlowRow {
+                when (status) {
+                    "review" -> {
+                        Button(
+                            enabled = canAct && !busy,
+                            onClick = {
+                                busy = true
+                                vm.acceptMission(item.missionId, note.trim()) { ok ->
+                                    busy = false
+                                    cardError = if (ok) null else vm.missionError
+                                }
+                            },
+                        ) { Text(S.missionAccept) }
+                        TextButton(onClick = { showRework = !showRework }, enabled = canAct) { Text(S.missionRework) }
+                    }
+                    "draft" -> {
+                        Button(enabled = canAct && !busy, onClick = { confirmStart = true }) { Text(S.missionStart) }
+                    }
+                    "active" -> {
+                        TextButton(onClick = { showSupp = !showSupp; suppText = "" }, enabled = canAct) { Text(S.missionSupplement) }
+                        if (live?.reasonCode == "awaiting-retry") {
+                            TextButton(
+                                onClick = { busy = true; vm.retryMission(item.missionId) { busy = false } },
+                                enabled = canAct && !busy,
+                            ) { Text(S.missionRetry) }
+                        }
+                        TextButton(onClick = { confirmStop = true }, enabled = canAct && !busy) {
+                            Text(S.missionStop, color = MaterialTheme.colorScheme.error)
+                        }
+                    }
                 }
                 Box {
                     TextButton(onClick = { menu = true }) { Text(S.more) }
                     DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                        if (status in listOf("active", "review") || live?.flowId != null) {
-                            DropdownMenuItem(text = { Text(S.missionViewRoom) }, onClick = {
-                                menu = false; vm.openMissionExecution(item.missionId)
+                        if (status == "draft") {
+                            DropdownMenuItem(text = { Text(S.missionSchedule) }, onClick = {
+                                menu = false; schedOpen = true; schedAuto = false; schedAutoConfirm = false
                             }, enabled = canAct)
                         }
-                        DropdownMenuItem(text = { Text(S.missionSchedule) }, onClick = {
-                            menu = false; vm.openMission(item.missionId)
-                        }, enabled = canAct)
-                        if (status in listOf("review", "closed")) {
-                            DropdownMenuItem(text = { Text(S.missionRework) }, onClick = {
-                                menu = false; showRework = true
-                            }, enabled = canAct)
-                        }
-                        if (status in listOf("active", "review")) {
+                        if (status == "review") {
                             DropdownMenuItem(text = { Text(S.missionStop, color = MaterialTheme.colorScheme.error) }, onClick = {
                                 menu = false; confirmStop = true
+                            }, enabled = canAct)
+                        }
+                        if (status == "closed") {
+                            DropdownMenuItem(text = { Text(S.missionRework) }, onClick = {
+                                menu = false; showRework = true
                             }, enabled = canAct)
                         }
                         DropdownMenuItem(text = { Text(S.missionDelete, color = MaterialTheme.colorScheme.error) }, onClick = {
@@ -879,10 +577,24 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                     )
                 }
             }
+            if (status == "active" && showSupp) {
+                OutlinedTextField(value = suppText, onValueChange = { suppText = it }, modifier = Modifier.fillMaxWidth())
+                Text(S.missionSupplementHint, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(
+                    onClick = {
+                        busy = true
+                        vm.supplementMission(item.missionId, suppText) { ok ->
+                            busy = false
+                            if (ok) { showSupp = false; suppText = "" }
+                        }
+                    },
+                    enabled = suppText.isNotBlank() && canAct && !busy,
+                ) { Text(S.missionSupplement) }
+            }
             cardError?.let {
                 Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
             }
-            if (showRework) {
+            if (showRework && status in listOf("review", "closed")) {
                 androidx.compose.foundation.layout.FlowRow {
                     for (chip in listOf(S.missionReworkChipWrong, S.missionReworkChipMissing, S.missionReworkChipOfftrack)) {
                         TextButton(onClick = { reworkNote = chip }) { Text(chip) }
@@ -905,6 +617,7 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                     },
                 ) { Text(S.missionRework) }
             }
+        }
         }
     }
     if (confirmStart) {
@@ -948,6 +661,37 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 }
             },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(S.cancel) } },
+        )
+    }
+    if (schedOpen && live != null) {
+        val m = live
+        val rm = vm.rooms.firstOrNull { it.roomId == m.roomId }
+        AlertDialog(
+            onDismissRequest = { schedOpen = false; schedAutoConfirm = false },
+            title = { Text(S.missionSchedule) },
+            text = {
+                Column {
+                    Text("${S.missionFrozenContract}: ${m.goal}", style = MaterialTheme.typography.bodySmall)
+                    m.acceptanceCriteria.forEach { Text("· $it", style = MaterialTheme.typography.bodySmall) }
+                    if (m.scope.isNotBlank()) Text("${S.missionScope}: ${m.scope}", style = MaterialTheme.typography.bodySmall)
+                    if (m.constraints.isNotEmpty()) Text(m.constraints.joinToString("；"), style = MaterialTheme.typography.bodySmall)
+                    Text(S.missionScheduleDraftOnly, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    OutlinedTextField(value = schedTime, onValueChange = { schedTime = it }, label = { Text(S.missionTimeLabel) }, singleLine = true, modifier = Modifier.fillMaxWidth())
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        androidx.compose.material3.Checkbox(checked = schedAuto, onCheckedChange = { schedAuto = it; schedAutoConfirm = false })
+                        Text(S.missionAutoStart, style = MaterialTheme.typography.bodySmall)
+                    }
+                    if (schedAuto) Text(S.missionAutoStartConfirm, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (schedAuto && !schedAutoConfirm) { schedAutoConfirm = true; return@TextButton }
+                    busy = true
+                    vm.createMissionSchedule(m.goal.take(40), m.roomId, rm?.name ?: m.roomId, "${S.missionSchedule}: ${m.goal.take(80)}", schedTime, m.id, schedAuto) { ok -> busy = false; if (ok) schedOpen = false }
+                }, enabled = !busy) { Text(S.missionScheduleSave) }
+            },
+            dismissButton = { TextButton(onClick = { schedOpen = false; schedAutoConfirm = false }) { Text(S.cancel) } },
         )
     }
 }

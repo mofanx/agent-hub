@@ -468,9 +468,18 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
         val index = messages.indexOfFirst { message ->
             ((message as? ChatListItem.Other)?.item as? ChatItem.Mission)?.missionId == mid
         }
-        // 历史无锚工单：静默容错（已开房，MissionSection 兜底可见）
+        // 历史无锚工单：静默容错（已开房，锚卡深历史未加载时跳过）
         if (index >= 0) listState.scrollToItem(index)
         vm.attentionMissionId = null
+    }
+    // 返回工单条/openMission：滚动定位房史锚卡（融合卡）
+    LaunchedEffect(sessionKey, vm.missionFocusId, messages.size) {
+        val mid = vm.missionFocusId ?: return@LaunchedEffect
+        val index = messages.indexOfFirst { message ->
+            ((message as? ChatListItem.Other)?.item as? ChatItem.Mission)?.missionId == mid
+        }
+        if (index >= 0) listState.scrollToItem(index)
+        vm.missionFocusId = null
     }
     val isAtTop by remember { derivedStateOf { messages.isNotEmpty() && listState.firstVisibleItemIndex >= messages.lastIndex - 2 } }
 
@@ -1003,7 +1012,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 Text(S.missionOwnerLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                TextButton(onClick = { vm.openMission(ownerId) }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                                TextButton(onClick = { vm.missionFocusId = ownerId }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
                                     Text(S.backToMission, style = MaterialTheme.typography.labelSmall)
                                 }
                             }
@@ -1025,7 +1034,9 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                             listBounds = Rect(0f, top, 0f, top + coordinates.size.height)
                         },
                 ) {
-                    if (isRoom && navTarget != null && navTarget.roomId == vm.currentRoom?.roomId) {
+                    val navMissionBound = navTarget?.missionId?.takeIf { it.isNotEmpty() }
+                        ?.let { id -> vm.missions.any { it.id == id } } == true
+                    if (isRoom && navTarget != null && navTarget.roomId == vm.currentRoom?.roomId && !navMissionBound) {
                         item(key = "mission-nav") {
                             when {
                                 navTarget.flowId == null -> Text(
@@ -3201,7 +3212,7 @@ private fun formatElapsed(start: Long, end: Long, S: Strings): String {
     return S.elapsedHourFmt.format(m / 60, m % 60)
 }
 
-private fun visibleFlowTasks(tasks: List<FlowTask>, count: Int, targetTaskId: String? = null): List<FlowTask> {
+fun visibleFlowTasks(tasks: List<FlowTask>, count: Int, targetTaskId: String? = null): List<FlowTask> {
     if (tasks.size <= count) return tasks
     val firstTwoFailed = tasks.filter { it.status == "failed" }.take(2).map { it.id }.toSet()
     return tasks.filterIndexed { i, t ->
@@ -3217,6 +3228,13 @@ private fun FlowCardBlock(
     isCurrentMatch: Boolean = false,
     flash: Boolean = false,
 ) {
+    // 工单×编排融合：flow 绑定存活工单且锚卡已在时间线 → 渲染层抑制（进度并入锚卡）；
+    // 删工单/锚卡未加载（深历史）时自动恢复独立卡
+    val boundMissionId = item.snapshot.missionId
+        ?: vm.missions.firstOrNull { it.flowId != null && it.flowId == item.flowId }?.id
+    if (boundMissionId != null && vm.missions.any { it.id == boundMissionId } &&
+        vm.chatListItems.value.any { ((it as? ChatListItem.Other)?.item as? ChatItem.Mission)?.missionId == boundMissionId }
+    ) return
     val S = LocalStrings.current
     val live = vm.flow
     val isLive = live != null && live.flowId.ifEmpty { "__live" } == item.flowId
@@ -3580,7 +3598,7 @@ private fun FlowCardBlock(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun FlowTaskRow(task: FlowTask, flowId: String, showRetry: Boolean, vm: ChatViewModel, roomId: String, onRetry: () -> Unit) {
+fun FlowTaskRow(task: FlowTask, flowId: String, showRetry: Boolean, vm: ChatViewModel, roomId: String, onRetry: () -> Unit) {
     var expanded by remember(task.id) { mutableStateOf(false) }
     /** null=自动（running 展开详情即看过程，其余默认收起）；显式切换后跟随用户选择 */
     var processOpen by remember(task.id, task.dispatchedAt) { mutableStateOf<Boolean?>(null) }

@@ -2847,7 +2847,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (room == null) { attentionNavError = "gone"; return }
             val navMission = target["navMissionId"]
             openRoom(room, anchorAt = if (target["navDecisionId"] != null || navMission != null) anchor else null, readOnly = true) {
-                // 工单锚卡定位：锚条目缺失（旧工单）时静默开房容错，由 MissionSection 兜底
+                // 工单锚卡定位：锚条目缺失（旧工单/深历史未加载）时静默开房容错
                 attentionMissionId = navMission
                 missionExecutionTarget = if (target["navFlowId"] == null) null else MissionExecutionTarget(
                     missionId = "", roomId = roomId, flowId = target["navFlowId"], taskId = target["navTaskId"],
@@ -5036,15 +5036,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun openMission(id: String) {
         roomOpenSeq++
         missionExecutionTarget = null
-        if (!missions.any { it.id == id }) {
+        val m = missions.find { it.id == id }
+        val room = m?.let { mm -> rooms.find { it.roomId == mm.roomId } }
+        if (m == null || room == null) {
             missionNavMessage = "unavailable"
             return
         }
         missionNavMessage = null
-        missionFocusId = id
-        searchQuery = ""
-        listTab.value = 1
-        screen = Screen.Sessions
+        openRoom(room) { missionFocusId = id }
     }
 
     fun openMissionExecution(missionId: String, task: FlowTask? = null) {
@@ -5057,6 +5056,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val nonce = System.nanoTime()
         missionNavMessage = null
         openRoom(room, anchor, readOnly = true) {
+            missionFocusId = missionId
             missionExecutionTarget = MissionExecutionTarget(
                 missionId = missionId,
                 roomId = m.roomId,

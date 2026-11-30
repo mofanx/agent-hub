@@ -620,6 +620,8 @@ export interface Strings {
   backToMission: string;
   missionNavUnavailable: string;
   missionNavMissingFlow: string;
+  missionFlowSection: string;
+  missionReworkFrom: string;
   missionNavNoFlow: string;
   missionNavRetry: string;
   missionSnapshotTag: string;
@@ -1374,6 +1376,8 @@ const zh: Strings = {
   missionOwnerLabel: "所属工单",
   backToMission: "返回工单",
   missionNavUnavailable: "工单所属房间不可用",
+  missionFlowSection: "执行进度",
+  missionReworkFrom: "↩ 自上一版工单返工",
   missionNavMissingFlow: "找不到该次执行的过程卡（批次可能已变化）",
   missionNavNoFlow: "此执行没有任务编排卡，可查看关联时间段消息",
   missionNavRetry: "重试定位",
@@ -2129,6 +2133,8 @@ const en: Strings = {
   missionOwnerLabel: "Mission",
   backToMission: "Back to mission",
   missionNavUnavailable: "The mission's room is unavailable",
+  missionFlowSection: "Progress",
+  missionReworkFrom: "↩ Reworked from a previous mission",
   missionNavMissingFlow: "Can't find this run's flow card (the batch may have changed)",
   missionNavNoFlow: "This run has no orchestration card; see messages around that time",
   missionNavRetry: "Retry locate",
