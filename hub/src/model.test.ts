@@ -158,7 +158,7 @@ describe("composite model alias decomposition", () => {
     const { manager, prefs, configPrefs } = compositeSetup();
     const agent = compositeAgent();
     const result = await manager.setForSession("swe-2-1-high", "s1", agent as never);
-    assert.equal(result.uid, "swe-2-1-medium");
+    assert.equal(result.uid, "swe-2-1-high", "返回组合形态 uid——响应直接用于显示时与用户输入一致");
     assert.deepEqual(agent.calls, [
       { configId: "model", value: "swe-2-1-medium" },
       { configId: "thought_level", value: "high" },
@@ -171,7 +171,7 @@ describe("composite model alias decomposition", () => {
     const { manager, prefs } = compositeSetup();
     const agent = compositeAgent();
     const result = await manager.setForSession("glm-5-2-high", "s1", agent as never);
-    assert.equal(result.uid, "glm-5-2");
+    assert.equal(result.uid, "glm-5-2-high");
     assert.deepEqual(agent.calls[0], { configId: "model", value: "glm-5-2" });
     assert.equal(prefs.s1, "glm-5-2");
   });
@@ -221,6 +221,24 @@ describe("composite model alias decomposition", () => {
     };
     await assert.rejects(manager.setForSession("swe-2-1-high", "s1", agent as never), /thought_level switch not applied/);
     assert.equal(configPrefs.s1, undefined);
+  });
+
+  it("current() live 路径联合 thought_level 还原组合显示——双写后不回落 base uid", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent();
+    // 初始态 model=swe-2-1-medium + thought_level=medium——组合与原 uid 同形
+    assert.equal(manager.current("devin", "s1", agent.getConfigOptions("s1")).uid, "swe-2-1-medium");
+    // 双写应用 high 后：live 显示必须是 swe-2-1-high 而非 base uid swe-2-1-medium（用户报告的 bug）
+    await manager.setForSession("swe-2-1-high", "s1", agent as never);
+    assert.equal(manager.current("devin", "s1", agent.getConfigOptions("s1")).uid, "swe-2-1-high");
+    // 无 level 后缀的 base 追加档位；swe-2-high 尾部 high 是其名一部分——档位替换语义一致
+    const a2 = compositeAgent();
+    a2.calls.length = 0;
+    await manager.setForSession("glm-5-2-high", "s1", a2 as never);
+    assert.equal(manager.current("devin", "s1", a2.getConfigOptions("s1")).uid, "glm-5-2-high");
+    // 无 thought_level 选项的会话原样返回不组合
+    const noTl = compositeAgent(false);
+    assert.equal(manager.current("devin", "s1", noTl.getConfigOptions("s1")).uid, "swe-2-1-medium");
   });
 
   it("catalog-level decomposition accepts composites and rejects garbage (batch path building block)", async () => {

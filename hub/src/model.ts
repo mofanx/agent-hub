@@ -93,6 +93,20 @@ export function decomposeCompositeModel(
   return null;
 }
 
+/**
+ * 组合显示 uid：base 尾部 level 词替换为实际档位，无 level 词则追加——
+ * 显示口径与用户可输入的组合别名一致（swe-2-1-medium+high → swe-2-1-high），
+ * 且该字符串可被 decomposeCompositeModel 拆解还原，显示-选择-显示闭环一致。
+ */
+export function composeModelUid(baseUid: string, level: string): string {
+  const q = baseUid.toLowerCase();
+  for (const l of THOUGHT_LEVEL_VALUES) {
+    const suffix = `-${l}`;
+    if (q.endsWith(suffix)) return `${baseUid.slice(0, -suffix.length)}-${level}`;
+  }
+  return `${baseUid}-${level}`;
+}
+
 export class ModelManager {
   private all: ModelInfo[] | null = null;
   private backends: BackendConfig[] = [];
@@ -175,7 +189,13 @@ export class ModelManager {
    */
   current(backend: ModelBackend = "devin", sessionId?: string, options?: unknown[] | null): { uid: string; label?: string } {
     const live = modelConfigOption(options)?.currentValue;
-    if (typeof live === "string" && live) return { uid: live };
+    if (typeof live === "string" && live) {
+      // live 路径纯显示用途：联合 thought_level 维度还原用户选择的组合形态——
+      // 否则 swe-2-1-medium+high 双写后显示 base uid「swe-2-1-medium」，与用户所选 swe-2-1-high 不一致
+      const level = thoughtLevelOption(options)?.currentValue;
+      if (typeof level === "string" && level) return { uid: composeModelUid(live, level) };
+      return { uid: live };
+    }
     const prefs = this.loadModelPreferences();
     const sessionPrefs = this.loadSessionPreferences();
     if (sessionId && sessionPrefs[sessionId]) return { uid: sessionPrefs[sessionId] };
@@ -252,7 +272,8 @@ export class ModelManager {
     }
     this.writeSessionPreference(sessionId, composite.base.uid);
     this.setSessionConfigForSession(sessionId, tlConfigId, composite.level);
-    return composite.base;
+    // 返回组合形态 uid（swe-2-1-high）——调用方直接用于显示，与用户输入一致；prefs 仍存 base 保精确匹配
+    return { ...composite.base, uid: composeModelUid(composite.base.uid, composite.level) };
   }
 
   /** 读取某 session 保存的非模型 config 偏好（如 thought_level/mode） */
