@@ -1866,7 +1866,8 @@ describe("conductor", () => {
         "有外发任务不得重复派发（防重复副作用）",
       );
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -1945,7 +1946,8 @@ describe("conductor", () => {
         "t1 不得重复派发（防重复副作用）",
       );
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
     }
   });
 
@@ -3215,7 +3217,7 @@ describe("conductor", () => {
     }
   });
 
-  it("隔离检查器：命令校验、快照哈希、沙箱隔离与 fail-closed", async () => {
+  it("隔离检查器：命令校验、快照哈希、沙箱隔离与 fail-closed", { skip: process.platform !== "linux" && "隔离检查器仅在 linux 生效，非 linux 平台恒 unavailable" }, async () => {
     const sandboxReady =
       process.platform === "linux" &&
       fs.existsSync("/usr/bin/bwrap") &&

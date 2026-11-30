@@ -143,9 +143,11 @@ test("openMission:未知 id 双语错误；已知 id 聚焦并清 target", async
   assert.equal(state.connectError, "S.missionNavUnavailable");
   assert.equal(state.missionFocusId, null);
   state.missions = [missionFixture()];
+  state.rooms = [roomFixture()];
   actions.openMission("ms1");
   assert.equal(state.missionFocusId, "ms1");
-  assert.equal(state.screen, "sessions");
+  assert.equal(state.screen, "room", "锚卡在房间里：已知 id 打开所属房间");
+  assert.equal(state.currentRoom?.roomId, "r1");
   assert.equal(state.missionExecutionTarget, null);
   state.missionExecutionTarget = { missionId: "x", roomId: "r1", nonce: 3 };
   actions.openMission("ms1");

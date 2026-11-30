@@ -583,7 +583,7 @@ it("不同 cwd 互不阻塞，未声明 files 也可并行", async (t) => {
   assert.deepEqual(f.sent.map((p) => p.sid).sort(), ["a", "b"]);
 });
 
-it("Linux 文件键大小写敏感：Foo.ts 与 foo.ts 不算同文件", async (t) => {
+it("Linux 文件键大小写敏感：Foo.ts 与 foo.ts 不算同文件", { skip: process.platform !== "linux" && "文件键在 win32 上按不区分大小写归一（room-modes normalizeFilePath）" }, async (t) => {
   const f = fixture(t);
   Object.assign(f.agent, { cwd: () => "/repo" });
   await f.manager.handle(f.room, "goal", { params: { tasks: [

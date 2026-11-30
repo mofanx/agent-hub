@@ -13,8 +13,13 @@ import * as path from "node:path";
 
 const mkStore = (t: test.TestContext) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "ifc-"));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return new Store(dir);
+  const store = new Store(dir);
+  // Windows 下 SQLite 句柄未释放会导致目录删除 EPERM：先 close 再删除并重试
+  t.after(() => {
+    store.close();
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
+  });
+  return store;
 };
 
 test("parseSensitivity: 默认 shared、private 合法、其他拒绝", () => {

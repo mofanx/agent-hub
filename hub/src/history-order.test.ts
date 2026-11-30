@@ -98,7 +98,8 @@ test("entryAt/entry：广播信封 at 必须与钳制后的存储 at 一致", ()
 
 test("broadcastEntry 抑制规则：error 全域不下发，room 域 system 不下发，session 域 system 放行", () => {
   const { store } = mk();
-  const src = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  // Windows autocrlf 检出为 CRLF：切片前统一换行，避免 "\n}\n" 匹配不到
+  const src = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
   const start = src.indexOf("function broadcastEntry(");
   const end = src.indexOf("\n}\n", start) + 3;
   const fnSrc = ts.transpileModule(
