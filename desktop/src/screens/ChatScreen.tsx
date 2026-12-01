@@ -173,6 +173,7 @@ export function ChatScreen() {
   } | null>(null);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [replyHelp, setReplyHelp] = useState<{ helpId: string; name: string; taskId: string; question: string } | null>(null);
+  const [dropActive, setDropActive] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const stickyBottomRef = useRef(true);
   const pageAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number } | null>(null);
@@ -791,13 +792,17 @@ export function ChatScreen() {
     return t.startsWith("image/") || t.startsWith("text/") || t === "application/pdf" ||
       ATTACH_EXT_OK.has(ext);
   };
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = e.target.files;
-    if (!files) return;
+  // 统一附件入口：file input / 粘贴 / 拖拽共用同一校验+压缩+入列管线
+  const ingestFiles = (files: Iterable<File>) => {
     const rejected: string[] = [];
     let accepted = 0;
     let totalBytes = store.pendingAttachments.reduce((s, a) => s + Math.ceil(a.base64.length * 3 / 4), 0);
-    for (const f of files) {
+    for (let f of files) {
+      // 粘贴截图等来源的 File 可能无 name——归一化避免压缩重命名产出裸 ".webp"
+      if (!f.name) {
+        const ext = f.type.split("/")[1]?.split(";")[0] || "bin";
+        f = new File([f], `pasted-${Date.now()}.${ext}`, { type: f.type });
+      }
       // 图片放宽到 64MB 输入硬顶（压缩后执行正式上限）；非图片仍按 20MB 预拒
       const isImage = f.type.startsWith("image/");
       const preLimit = isImage ? 64 * 1024 * 1024 : ATTACH_MAX_BYTES;
@@ -817,7 +822,7 @@ export function ChatScreen() {
           const reader = new FileReader();
           reader.onload = () => {
             const base64 = String(reader.result ?? "").split(",")[1] ?? "";
-            if (base64) store.addAttachment({ mimeType: f.type, base64, name: f.name });
+            if (base64) store.addAttachment({ mimeType: f.type, base64, name: f.name || `pasted-${Date.now()}` });
           };
           reader.readAsDataURL(f);
         }
@@ -826,7 +831,42 @@ export function ChatScreen() {
     if (rejected.length) {
       (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", rejected.join(", ")).replace("%d", String(ATTACH_MAX_MB)));
     }
+  };
+
+  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) ingestFiles(e.target.files);
     e.target.value = "";
+  };
+
+  // 粘贴附件：clipboardData 含文件项时接管（纯文本粘贴不受影响走默认行为）
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = [];
+    for (const item of Array.from(e.clipboardData.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    e.preventDefault();
+    ingestFiles(files);
+  };
+
+  // 拖拽附件：文件拖入输入区时接管
+  const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    setDropActive(false);
+    ingestFiles(e.dataTransfer.files);
+  };
+  const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    if (!dropActive) setDropActive(true);
+  };
+  const onDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.relatedTarget && (e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
+    setDropActive(false);
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -1490,12 +1530,18 @@ export function ChatScreen() {
                 ) : null;
               })()}
               <div className="compose-row">
-          <div className="input-wrap">
+          <div
+            className={`input-wrap${dropActive ? " drop-active" : ""}`}
+            onDragOver={onDragOver}
+            onDragLeave={onDragLeave}
+            onDrop={onDrop}
+          >
             <textarea
               ref={inputRef}
               value={input}
               onChange={(e) => setInput(e.currentTarget.value)}
               onKeyDown={onKeyDown}
+              onPaste={onPaste}
               placeholder={
                 isRoom ? (flowActive ? S.roomFlowPlaceholder : S.roomPlaceholder) : S.chatPlaceholder
               }

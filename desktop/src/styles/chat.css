@@ -782,6 +782,13 @@
   min-width: 0;
 }
 
+.input-wrap.drop-active {
+  outline: 2px dashed var(--accent, #4f8ef7);
+  outline-offset: -2px;
+  border-radius: 8px;
+  background: var(--accent-soft, rgba(79, 142, 247, 0.08));
+}
+
 .compose-row textarea {
   width: 100%;
   min-height: 2rem;
