@@ -96,7 +96,7 @@ test("entryAt/entry：广播信封 at 必须与钳制后的存储 at 一致", ()
   assert.equal(store.entry(d)!.draft, 1);
 });
 
-test("broadcastEntry 抑制规则：error 全域不下发，room 域 system 不下发，session 域 system 放行", () => {
+test("broadcastEntry 下发规则：全 kind 放行（含 error/room 域 system——dedicated 事件侧去重）", () => {
   const { store } = mk();
   // Windows autocrlf 检出为 CRLF：切片前统一换行，避免 "\n}\n" 匹配不到
   const src = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8").replace(/\r\n/g, "\n");
@@ -131,10 +131,10 @@ test("broadcastEntry 抑制规则：error 全域不下发，room 域 system 不�
   broadcastEntry("session", "s1", sessionUser);
 
   const kinds = sent.map((e) => e.params?.entry?.kind);
-  assert.deepEqual(kinds, ["user", "system", "user"]);
+  assert.deepEqual(kinds, ["error", "system", "user", "error", "system", "user"]);
   // room 域复用 room.process 信封，session 域用 session.entry
   assert.equal(sent[0]?.method, "room.process");
-  assert.equal(sent[1]?.method, "session.entry");
+  assert.equal(sent[3]?.method, "session.entry");
   // 放行行的 at 与钳制后存储 at 一致
-  assert.equal(sent[1]?.params?.entry?.at, store.entryAt(sessionSystem));
+  assert.equal(sent[4]?.params?.entry?.at, store.entryAt(sessionSystem));
 });

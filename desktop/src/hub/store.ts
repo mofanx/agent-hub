@@ -1095,7 +1095,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
           }
         }
         if (!existing || (it.at ?? 0) > (existing.at ?? 0)) {
-          byId.set(it.historyId, it);
+          byId.set(it.historyId,
+            it.kind === "user" && existing?.kind === "user"
+              ? { ...it,
+                  attachments: it.attachments ?? existing.attachments,
+                  attachmentNames: it.attachmentNames ?? existing.attachmentNames,
+                  sendStatus: it.sendStatus ?? existing.sendStatus }
+              : it);
         }
       } else {
         const k = liveKeyOf(it);
@@ -1107,7 +1113,19 @@ export const useHubStore = create<State & Actions>((set, get) => {
     const result = [...hist];
     for (const it of live.values()) {
       if (it.kind === "user" && it.clientMessageId &&
-          hist.some((h) => h.kind === "user" && h.clientMessageId === it.clientMessageId)) continue;
+          hist.some((h) => h.kind === "user" && h.clientMessageId === it.clientMessageId)) {
+        // 落库行接管气泡：attachments 仅存客户端（行内无此列），继承防缩略图发送即消失；
+        // quote 不继承——行 text 已内嵌（引用 x: y）前缀，继承会双显
+        const idx = result.findIndex((h) => h.kind === "user" && h.clientMessageId === it.clientMessageId);
+        const h = idx >= 0 ? result[idx]! : undefined;
+        if (h?.kind === "user") {
+          result[idx] = { ...h,
+            attachments: h.attachments ?? it.attachments,
+            attachmentNames: h.attachmentNames ?? it.attachmentNames,
+            sendStatus: h.sendStatus ?? it.sendStatus };
+        }
+        continue;
+      }
       if (!isCoveredByHistory(it, hist)) result.push(it);
     }
     result.sort(compareTimeline);
@@ -1297,7 +1315,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
       return it;
     });
-    if (changed) set({ chatItems: next });
+    // 流式标记摘除后按归位键重排：streaming 尾键期 append 的项回到真实 at 序位，
+    // 不再滞留尾部等下一次 merge 自愈
+    if (changed) set({ chatItems: next.sort(compareTimeline) });
   };
 
   const handleEvent = (obj: Record<string, unknown>) => {
@@ -1409,8 +1429,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if ((get().inScope(sid) || !sid) && get().shouldShowInRoom(sid)) {
           const msg = String(params.message ?? "error");
           const author = get().sessionName(sid);
-          const next: ChatItem = { kind: "error", at: Date.now(), text: msg, author };
-          set({ chatItems: [...get().chatItems, next] });
+          const items = get().chatItems;
+          // 落库行已先经 room.process/session.entry 按真实 at 归位：同文 error 不再追加 live 项
+          if (!items.some((it) => it.kind === "error" && it.historyId != null && it.text === msg)) {
+            set({ chatItems: [...items, { kind: "error", at: Date.now(), text: msg, author }] });
+          }
         }
         break;
       }
@@ -1433,8 +1456,24 @@ export const useHubStore = create<State & Actions>((set, get) => {
                     ...(typeof metaRaw.member === "string" ? { member: metaRaw.member } : {}),
                   }
                 : undefined;
-          const next: ChatItem = { kind: "system", at: Date.now(), text: msg, author: "", ...(meta ? { meta } : {}) };
-          set({ chatItems: [...get().chatItems, next] });
+          const items = get().chatItems;
+          // 落库行已先经 room.process 按真实 at 归位：不追加 live 项，仅在已归位行上补 meta 徽标
+          let idx = -1;
+          for (let i = items.length - 1; i >= 0; i--) {
+            const it = items[i]!;
+            if (it.kind === "system" && it.historyId != null && it.text === msg) { idx = i; break; }
+          }
+          if (idx >= 0) {
+            const prev = items[idx]!;
+            if (prev.kind === "system" && meta && !prev.meta) {
+              const next = items.slice();
+              next[idx] = { ...prev, meta };
+              set({ chatItems: next });
+            }
+          } else {
+            const next: ChatItem = { kind: "system", at: Date.now(), text: msg, author: "", ...(meta ? { meta } : {}) };
+            set({ chatItems: [...items, next] });
+          }
         }
         break;
       }
@@ -1506,8 +1545,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const room = get().currentRoom;
         if (!room || room.roomId !== roomId) break;
         // Hub 广播 {roomId, entry:{id,at,kind,author,text}}，meta JSON 在 entry.text
-        const item = entryToChatItem((params.entry ?? params) as Record<string, unknown>);
-        if (!item || (item.kind !== "process" && item.kind !== "flow" && item.kind !== "mission")) break;
+        const entryRaw = (params.entry ?? params) as Record<string, unknown>;
+        const item = entryToChatItem(entryRaw);
+        if (!item) break;
+        if (item.kind !== "process" && item.kind !== "flow" && item.kind !== "mission") {
+          // 普通落库条目（user/assistant/system/thought/tool/plan/decision）实时归位：
+          // 走标准 merge——historyId/clientMessageId 去重、live 流式项吸收、按时序排序
+          applyHistoryRows("room", roomId, [entryRaw]);
+          break;
+        }
         const items = [...scopeItems("room", roomId)];
         const idx =
           item.kind === "process" && item.processId
@@ -1531,6 +1577,14 @@ export const useHubStore = create<State & Actions>((set, get) => {
           items.splice(insertAt, 0, item);
         }
         applyHistoryRows("room", roomId, [], { existing: items });
+        break;
+      }
+      case "session.entry": {
+        // 会话域落库条目实时归位：{scope:"session", id, entry}，与 room.process 普通条目同通道
+        const sid = String(params.id ?? "");
+        const entryRaw = params.entry as Record<string, unknown> | undefined;
+        if (!sid || !entryRaw || !get().inScope(sid)) break;
+        applyHistoryRows("session", sid, [entryRaw]);
         break;
       }
       case "room.artifact": {

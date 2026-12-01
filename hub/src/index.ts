@@ -1281,12 +1281,12 @@ function flushTurnProcess(sessionId: string, status: "done" | "failed" | "interr
   const flushAt = Date.now();
   const roomId = roomIdForSessionTurn(sessionId);
   for (const item of buf) {
-    store.append("session", sessionId, {
+    broadcastEntry("session", sessionId, store.append("session", sessionId, {
       at: flushAt,
       kind: item.kind,
       author: item.author,
       text: item.text,
-    });
+    }));
   }
   if (!roomId) return flushAt;
   // 自动决策回合的过程卡与 assistant 草稿同等隐藏：host 内部模式思考落房史即成孤儿卡
@@ -1886,8 +1886,8 @@ function broadcastEntry(scope: "room" | "session", scopeId: string, rowId: numbe
   if (rowId <= 0) return;
   const item = store.entry(rowId);
   if (!item || item.draft) return;
-  // 已有 dedicated live 事件的行不二次下发：error（prompt.error 全域）、room 域 system（room.notice）
-  if (item.kind === "error" || (scope === "room" && item.kind === "system")) return;
+  // error / room 域 system 行虽有 dedicated live 事件（prompt.error / room.notice），
+  // 仍先行下发：客户端按真实 at 归位；dedicated 事件随后到达按同 kind+text 命中去重，不双显
   const entry = {
     id: item.id,
     at: item.at,

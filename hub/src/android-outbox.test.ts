@@ -378,7 +378,8 @@ internal sealed class ChatItem {
         val birthHistoryId: Long = 0) : ChatItem()
     data class User(override val id: Long, override val at: Long = 0, val historyId: Long? = null,
         val historyAt: Long? = null, val clientMessageId: String? = null, val sendStatus: String? = null) : ChatItem()
-    data class System(override val id: Long, override val text: String = "", override val at: Long = 0) : ChatItem()
+    data class System(override val id: Long, override val text: String = "", override val at: Long = 0,
+        val dedupText: String? = null) : ChatItem()
     data class Error(override val id: Long) : ChatItem()
     data class Tool(override val id: Long, override val at: Long = 0, val toolCallId: String = "", val status: String = "completed", val title: String = "", override val author: String = "") : ChatItem()
     data class Plan(override val id: Long, override val at: Long = 0, val entries: List<String> = emptyList()) : ChatItem()

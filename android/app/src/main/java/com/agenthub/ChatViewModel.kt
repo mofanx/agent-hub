@@ -154,6 +154,8 @@ sealed class ChatItem {
         override val text: String,
         override val author: String = "",
         override val at: Long = java.lang.System.currentTimeMillis(),
+        /** 渲染 marker 与落库文本不同形时的去重键（如 slash notice 的 [room.slash:x] vs 落库原文） */
+        val dedupText: String? = null,
     ) : ChatItem()
     data class Assistant(override val id: Long, override val text: String, override val author: String, val usage: TokenUsage? = null, override val at: Long = java.lang.System.currentTimeMillis(), val replyText: String? = null, val birthHistoryId: Long = 0L) : ChatItem()
     data class Thought(override val id: Long, override val text: String, override val author: String, override val at: Long = java.lang.System.currentTimeMillis(), val birthHistoryId: Long = 0L) : ChatItem()
@@ -5417,7 +5419,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         if (ha != null) fp && kotlin.math.abs(it.at - ha) <= 300_000L else fp
                     } }
                 is ChatItem.System ->
-                    hist.none { it is ChatItem.System && sameWindow(it, t) && it.text == t.text }
+                    hist.none { it is ChatItem.System && sameWindow(it, t) && (it.text == t.text || it.text == t.dedupText) }
                 is ChatItem.Assistant ->
                     // 指纹级匹配不限 300s 窗口但带时间门控：同作者 + live 不晚于持久化 +
                     // 全文相等或互为前缀（含持久化截断为前缀）；已定稿 replyText 与落库条目
@@ -7258,9 +7260,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 clearStreamingTailIfIdle(sid)
                 settlePromoteDraft(sid, false)
                 if ((inScope(sid) || sid.isEmpty()) && shouldShowInRoom(sid)) {
-                    chatItems.add(
-                        ChatItem.Error(++itemSeq, p["message"]!!.jsonPrimitive.content, sessionName(sid))
-                    )
+                    val msg = p["message"]!!.jsonPrimitive.content
+                    // 落库行已渲染时同文跳过，防与历史条目双显
+                    if (chatItems.none { it is ChatItem.Error && it.text == msg }) {
+                        chatItems.add(ChatItem.Error(++itemSeq, msg, sessionName(sid)))
+                    }
                 }
                 scheduleTailRecover()
             }
@@ -7279,7 +7283,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     } else {
                         p["message"]!!.jsonPrimitive.content
                     }
-                    chatItems.add(ChatItem.System(++itemSeq, text))
+                    val dedupText = p["message"]!!.jsonPrimitive.content
+                    // 落库行已渲染（tailRecover 先行合并/重连同步）：同文或落库形条目存在则跳过直插
+                    if (chatItems.none { it is ChatItem.System && (it.text == text || it.text == dedupText) }) {
+                        chatItems.add(ChatItem.System(++itemSeq, text, dedupText = dedupText))
+                    }
                 }
             }
             "room.modeSelected" -> {
