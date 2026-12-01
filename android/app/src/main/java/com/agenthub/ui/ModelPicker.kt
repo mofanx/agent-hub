@@ -118,6 +118,11 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
     val availableVendors = remember(all) { all.map { it.vendor }.toSet().sorted() }
 
     val pickerBackend = if (isRoom) memberModels[selectedMember]?.second else vm.currentSession?.agent
+    // 组合 current（swe-2-1-high / -lightning）的行匹配维度：当前 thought_level/speed 档位
+    val currentLevel = vm.sessionConfigOptions.firstOrNull { it.id == "thought_level" }
+        ?.currentValue?.takeIf { it.isNotBlank() }
+    val currentSpeed = vm.sessionConfigOptions.firstOrNull { it.id == "speed" }
+        ?.currentValue?.takeIf { it.isNotBlank() }
     val quota = vm.backendQuota
     // caps 渲染契约：quota 优先读 caps.quota，caps/字段缺失回退旧 type=="devin" 判定
     val pickerCaps = if (isRoom) sessionCapsFor(vm.sessions, selectedMember ?: "", vm.roomMemberConns[selectedMember] ?: vm.currentRoom?.memberConns?.get(selectedMember)) else vm.currentSession?.caps
@@ -307,7 +312,12 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                                                 verticalAlignment = Alignment.CenterVertically,
                                             ) {
                                                 Text(
-                                                    opt.name,
+                                                    when (opt.id) {
+                                                        "mode" -> S.sessionOptionMode
+                                                        "thought_level" -> S.sessionOptionThinking
+                                                        "speed" -> S.sessionOptionSpeed
+                                                        else -> opt.name
+                                                    },
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
@@ -351,7 +361,7 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                             }
                         }
                         items(models, key = { it.uid }) { m ->
-                            ModelItem(S, m, vm.modelCurrent) {
+                            ModelItem(S, m, vm.modelCurrent, currentLevel, currentSpeed) {
                                 vm.switchModel(m)
                             }
                         }
@@ -435,9 +445,35 @@ private fun QuotaRow(S: Strings, label: String, w: QuotaWindow) {
     }
 }
 
+// 与 hub composeModelUid 同语义：尾部 level 词替换为当前档位，speed=ultrafast 时按家族追加后缀
+// （swe→-lightning、claude→-fast），用于把组合 current（如 swe-2-1-high）映射回列表行
+private val MODEL_LEVEL_WORDS = listOf("low", "medium", "high", "xhigh", "max")
+
+private fun composeModelUidForMatch(uid: String, level: String, speed: String?): String {
+    val q = uid.lowercase()
+    var composed = "$uid-$level"
+    for (l in MODEL_LEVEL_WORDS) {
+        val suffix = "-$l"
+        if (q.endsWith(suffix)) {
+            composed = "${uid.dropLast(suffix.length)}-$level"
+            break
+        }
+    }
+    if (speed == "ultrafast") {
+        val sfx = when {
+            q.startsWith("swe-") -> "lightning"
+            q.startsWith("claude-") -> "fast"
+            else -> null
+        }
+        if (sfx != null) composed = "$composed-$sfx"
+    }
+    return composed
+}
+
 @Composable
-private fun ModelItem(S: Strings, m: ModelInfo, current: String, onClick: () -> Unit) {
-    val isCurrent = m.uid == current
+private fun ModelItem(S: Strings, m: ModelInfo, current: String, level: String?, speed: String?, onClick: () -> Unit) {
+    val isCurrent = m.uid == current ||
+        (level != null && composeModelUidForMatch(m.uid, level, speed) == current)
     Card(
         onClick = onClick,
         modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),

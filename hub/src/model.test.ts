@@ -124,8 +124,8 @@ describe("composite model alias decomposition", () => {
     return { manager, prefs, configPrefs, catalog };
   }
 
-  function compositeAgent(withThought = true, tlValues = ["low", "medium", "high", "xhigh", "max"]) {
-    const current: Record<string, string> = { model: "swe-2-1-medium", thought_level: "medium" };
+  function compositeAgent(withThought = true, tlValues = ["low", "medium", "high", "xhigh", "max"], withSpeed = true) {
+    const current: Record<string, string> = { model: "swe-2-1-medium", thought_level: "medium", speed: "standard" };
     const calls: { configId: string; value: string }[] = [];
     const agent = {
       calls,
@@ -142,6 +142,12 @@ describe("composite model alias decomposition", () => {
           opts.push({
             id: "thought_level", currentValue: current.thought_level,
             options: tlValues.map((v) => ({ value: v, name: v })),
+          });
+        }
+        if (withSpeed) {
+          opts.push({
+            id: "speed", currentValue: current.speed,
+            options: [{ value: "standard", name: "Standard" }, { value: "ultrafast", name: "Ultrafast" }],
           });
         }
         return opts;
@@ -239,6 +245,77 @@ describe("composite model alias decomposition", () => {
     // 无 thought_level 选项的会话原样返回不组合
     const noTl = compositeAgent(false);
     assert.equal(manager.current("devin", "s1", noTl.getConfigOptions("s1")).uid, "swe-2-1-medium");
+  });
+
+  it("decomposes speed suffix into three-channel writes (swe-2-1-high-lightning)", async () => {
+    const { manager, prefs, configPrefs } = compositeSetup();
+    const agent = compositeAgent();
+    const result = await manager.setForSession("swe-2-1-high-lightning", "s1", agent as never);
+    assert.equal(result.uid, "swe-2-1-high-lightning");
+    assert.deepEqual(agent.calls, [
+      { configId: "model", value: "swe-2-1-medium" },
+      { configId: "thought_level", value: "high" },
+      { configId: "speed", value: "ultrafast" },
+    ]);
+    assert.equal(prefs.s1, "swe-2-1-medium");
+    assert.equal(configPrefs.s1?.speed, "ultrafast");
+  });
+
+  it("decomposes speed-only input without touching thought_level (swe-2-1-lightning)", async () => {
+    const { manager, configPrefs } = compositeSetup();
+    const agent = compositeAgent();
+    const result = await manager.setForSession("swe-2-1-lightning", "s1", agent as never);
+    // 剥 lightning 后 swe-2-1 非值域 uid，candidates 命中 swe-2-1-medium——level 未指定不写（保持现状）
+    assert.deepEqual(agent.calls, [
+      { configId: "model", value: "swe-2-1-medium" },
+      { configId: "speed", value: "ultrafast" },
+    ]);
+    assert.equal(configPrefs.s1?.thought_level, undefined);
+    assert.equal(result.uid, "swe-2-1-medium-lightning", "speed-only 时显示联合当前档（medium）+ultrafast 后缀");
+  });
+
+  it("speed-only exact uid keeps current level untouched (swe-2-1-medium-lightning)", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent();
+    await manager.setForSession("swe-2-1-medium-lightning", "s1", agent as never);
+    assert.deepEqual(agent.calls, [
+      { configId: "model", value: "swe-2-1-medium" },
+      { configId: "speed", value: "ultrafast" },
+    ]);
+  });
+
+  it("rejects speed composite when the session has no speed option", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent(true, undefined, false);
+    await assert.rejects(manager.setForSession("swe-2-1-high-lightning", "s1", agent as never), /unknown model/);
+    assert.equal(agent.calls.length, 0);
+  });
+
+  it("current() live 联合 speed——ultrafast 时 swe 系显示 -lightning 后缀", async () => {
+    const { manager } = compositeSetup();
+    const agent = compositeAgent();
+    await manager.setForSession("swe-2-1-high-lightning", "s1", agent as never);
+    assert.equal(manager.current("devin", "s1", agent.getConfigOptions("s1")).uid, "swe-2-1-high-lightning");
+    // standard 为默认态不编码——切回 standard 显示回落为纯 level 组合
+    await agent.setConfigOption("s1", "speed", "standard");
+    assert.equal(manager.current("devin", "s1", agent.getConfigOptions("s1")).uid, "swe-2-1-high");
+  });
+
+  it("compose/decompose 闭环：claude 系 ultrafast 用 -fast 后缀", async () => {
+    const { composeModelUid } = await import("./model.js");
+    assert.equal(composeModelUid("claude-opus-5-5-medium", "high", "ultrafast"), "claude-opus-5-5-high-fast");
+    assert.equal(composeModelUid("swe-2-1-medium", "high", "ultrafast"), "swe-2-1-high-lightning");
+    assert.equal(composeModelUid("swe-2-1-medium", "medium", "standard"), "swe-2-1-medium");
+    // 无 speed 变体家族（glm）ultrafast 不编码后缀
+    assert.equal(composeModelUid("glm-5-2", "high", "ultrafast"), "glm-5-2-high");
+    // claude -fast 输入拆解闭环
+    const { catalog } = compositeSetup();
+    const claudeCatalog = parseConfigOptionsModels([{ id: "model", options: [{ value: "claude-opus-5-5-medium", name: "Opus" }] }], "devin");
+    const hit = decomposeCompositeModel("claude-opus-5-5-high-fast", claudeCatalog, null);
+    assert.equal(hit?.base.uid, "claude-opus-5-5-medium");
+    assert.equal(hit?.level, "high");
+    assert.equal(hit?.speed, "ultrafast");
+    assert.equal(catalog.length, 3);
   });
 
   it("catalog-level decomposition accepts composites and rejects garbage (batch path building block)", async () => {

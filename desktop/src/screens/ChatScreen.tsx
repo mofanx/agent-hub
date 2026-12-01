@@ -37,7 +37,7 @@ import {
 import { useHubStore, isLiveRoomControl } from "../hub/store";
 import { OutboxPanel } from "../components/OutboxPanel";
 import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionStatusLabel, missionGoalLabel, missionGoalFor, type Strings } from "../hub/strings";
-import type { ArtifactInfo, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo } from "../hub/types";
+import type { ArtifactInfo, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
 import { MissionDraftCards } from "./MissionPanel";
@@ -4726,11 +4726,20 @@ function ModelPicker() {
           const targetSid = isRoom ? selectedMember : store.currentSession?.sessionId;
           const opts = store.sessionConfigOptions;
           if (!targetSid || opts.length === 0) return null;
+          // 已知配置项双语标签：模式档位/速度按能力呈现（agent 未上报则整行不出现）
+          const optLabel = (opt: SessionConfigOption) =>
+            opt.id === "mode" ? S.sessionOptionMode
+              : opt.id === "thought_level" ? S.sessionOptionThinking
+              : opt.id === "speed" ? S.sessionOptionSpeed
+              : opt.name;
           return (
             <div className="model-picker-filters">
+              <div className="model-picker-chip-row">
+                <span style={{ opacity: 0.6, fontSize: "0.8rem" }}>{S.modelSessionConfig}</span>
+              </div>
               {opts.map((opt) => (
                 <div className="model-picker-chip-row" key={opt.id} style={{ alignItems: "center" }}>
-                  <span style={{ opacity: 0.6, fontSize: "0.8rem", marginRight: "0.25rem" }}>{opt.name}</span>
+                  <span style={{ opacity: 0.6, fontSize: "0.8rem", marginRight: "0.25rem" }}>{optLabel(opt)}</span>
                   {(opt.options ?? []).map((o) => (
                     <button
                       key={o.value}

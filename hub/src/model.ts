@@ -51,6 +51,21 @@ export function thoughtLevelOption(options: unknown[] | null | undefined): Recor
     !!o && typeof o === "object" && "id" in o && o.id === "thought_level");
 }
 
+export function speedOption(options: unknown[] | null | undefined): Record<string, unknown> | undefined {
+  return options?.find((o): o is Record<string, unknown> =>
+    !!o && typeof o === "object" && "id" in o && o.id === "speed");
+}
+
+/** ultrafast 后缀家族映射（devin 目录实证）：swe 系 -lightning、claude 系 -fast，其余家族无 speed 变体不编码 */
+export function speedSuffixFor(baseUid: string): string | null {
+  const q = baseUid.toLowerCase();
+  if (q.startsWith("swe-")) return "lightning";
+  if (q.startsWith("claude-")) return "fast";
+  return null;
+}
+
+const SPEED_SUFFIXES = ["lightning", "fast"] as const;
+
 function configOptionValues(opt: Record<string, unknown> | undefined): string[] {
   const list = (opt?.options ?? opt?.values) as unknown;
   if (!Array.isArray(list)) return [];
@@ -72,8 +87,32 @@ export function decomposeCompositeModel(
   name: string,
   models: ModelInfo[],
   options?: unknown[] | null,
-): { base: ModelInfo; level: string } | null {
-  const q = name.trim().toLowerCase();
+): { base: ModelInfo; level?: string; speed?: string } | null {
+  let q = name.trim().toLowerCase();
+  // 先剥 speed 后缀（-lightning/-fast 均视为 ultrafast 输入，家族差异只是显示词）
+  let speed: string | undefined;
+  for (const sfx of SPEED_SUFFIXES) {
+    if (q.endsWith(`-${sfx}`)) {
+      speed = "ultrafast";
+      q = q.slice(0, -(sfx.length + 1));
+      break;
+    }
+  }
+  if (speed) {
+    // speed 维度兑现校验：会话无 speed 选项或值域不含 ultrafast 时组合无法兑现
+    if (options && options.length) {
+      const spOpt = speedOption(options);
+      if (!spOpt) return null;
+      const values = configOptionValues(spOpt).map((v) => v.toLowerCase());
+      if (values.length && !values.includes("ultrafast")) return null;
+    }
+    // 剥完 speed 剩余整体是合法 uid → 纯 speed 变更（档位保持现状不重置）
+    const exactBase = matchModelByName(models, q);
+    if (exactBase) return { base: exactBase, speed };
+    // 裸家族名+speed（如 swe-2-1-lightning）：stem 命中家族 base，level 未指定保持现状
+    const stemHit = THOUGHT_LEVEL_VALUES.map((t) => matchModelByName(models, `${q}-${t}`)).find(Boolean);
+    if (stemHit) return { base: stemHit, speed };
+  }
   for (const level of THOUGHT_LEVEL_VALUES) {
     const suffix = `-${level}`;
     if (!q.endsWith(suffix)) continue;
@@ -88,7 +127,7 @@ export function decomposeCompositeModel(
       const values = configOptionValues(tlOpt).map((v) => v.toLowerCase());
       if (values.length && !values.includes(level)) return null;
     }
-    return { base, level };
+    return speed ? { base, level, speed } : { base, level };
   }
   return null;
 }
@@ -98,13 +137,19 @@ export function decomposeCompositeModel(
  * 显示口径与用户可输入的组合别名一致（swe-2-1-medium+high → swe-2-1-high），
  * 且该字符串可被 decomposeCompositeModel 拆解还原，显示-选择-显示闭环一致。
  */
-export function composeModelUid(baseUid: string, level: string): string {
+export function composeModelUid(baseUid: string, level: string, speed?: string): string {
   const q = baseUid.toLowerCase();
+  let composed = `${baseUid}-${level}`;
   for (const l of THOUGHT_LEVEL_VALUES) {
     const suffix = `-${l}`;
-    if (q.endsWith(suffix)) return `${baseUid.slice(0, -suffix.length)}-${level}`;
+    if (q.endsWith(suffix)) { composed = `${baseUid.slice(0, -suffix.length)}-${level}`; break; }
   }
-  return `${baseUid}-${level}`;
+  // speed=ultrafast 且家族有后缀词时追加（standard 为默认态不编码保持干净）
+  if (speed === "ultrafast") {
+    const sfx = speedSuffixFor(baseUid);
+    if (sfx) composed = `${composed}-${sfx}`;
+  }
+  return composed;
 }
 
 export class ModelManager {
@@ -193,7 +238,9 @@ export class ModelManager {
       // live 路径纯显示用途：联合 thought_level 维度还原用户选择的组合形态——
       // 否则 swe-2-1-medium+high 双写后显示 base uid「swe-2-1-medium」，与用户所选 swe-2-1-high 不一致
       const level = thoughtLevelOption(options)?.currentValue;
-      if (typeof level === "string" && level) return { uid: composeModelUid(live, level) };
+      const speed = speedOption(options)?.currentValue;
+      const speedStr = typeof speed === "string" && speed ? speed : undefined;
+      if (typeof level === "string" && level) return { uid: composeModelUid(live, level, speedStr) };
       return { uid: live };
     }
     const prefs = this.loadModelPreferences();
@@ -264,16 +311,28 @@ export class ModelManager {
     if (typeof actualBase === "string" && actualBase !== composite.base.uid) {
       throw new Error(`model switch not applied: requested ${composite.base.uid}, current ${actualBase}`);
     }
-    const tlConfigId = String(thoughtLevelOption(options)?.id ?? "thought_level");
-    await agent.setConfigOption(sessionId, tlConfigId, composite.level);
-    const actualLevel = thoughtLevelOption(agent.getConfigOptions(sessionId))?.currentValue;
-    if (typeof actualLevel === "string" && actualLevel !== composite.level) {
-      throw new Error(`thought_level switch not applied: requested ${composite.level}, current ${actualLevel}`);
+    if (composite.level) {
+      const tlConfigId = String(thoughtLevelOption(options)?.id ?? "thought_level");
+      await agent.setConfigOption(sessionId, tlConfigId, composite.level);
+      const actualLevel = thoughtLevelOption(agent.getConfigOptions(sessionId))?.currentValue;
+      if (typeof actualLevel === "string" && actualLevel !== composite.level) {
+        throw new Error(`thought_level switch not applied: requested ${composite.level}, current ${actualLevel}`);
+      }
+      this.setSessionConfigForSession(sessionId, tlConfigId, composite.level);
+    }
+    if (composite.speed) {
+      const spConfigId = String(speedOption(options)?.id ?? "speed");
+      await agent.setConfigOption(sessionId, spConfigId, composite.speed);
+      const actualSpeed = speedOption(agent.getConfigOptions(sessionId))?.currentValue;
+      if (typeof actualSpeed === "string" && actualSpeed !== composite.speed) {
+        throw new Error(`speed switch not applied: requested ${composite.speed}, current ${actualSpeed}`);
+      }
+      this.setSessionConfigForSession(sessionId, spConfigId, composite.speed);
     }
     this.writeSessionPreference(sessionId, composite.base.uid);
-    this.setSessionConfigForSession(sessionId, tlConfigId, composite.level);
-    // 返回组合形态 uid（swe-2-1-high）——调用方直接用于显示，与用户输入一致；prefs 仍存 base 保精确匹配
-    return { ...composite.base, uid: composeModelUid(composite.base.uid, composite.level) };
+    // 返回组合形态 uid（swe-2-1-high / swe-2-1-high-lightning）——调用方直接用于显示；prefs 仍存 base 保精确匹配
+    const displayLevel = composite.level ?? String(thoughtLevelOption(agent.getConfigOptions(sessionId))?.currentValue ?? "medium");
+    return { ...composite.base, uid: composeModelUid(composite.base.uid, displayLevel, composite.speed) };
   }
 
   /** 读取某 session 保存的非模型 config 偏好（如 thought_level/mode） */

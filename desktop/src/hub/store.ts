@@ -2474,7 +2474,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     backend: (o.backend as ModelBackend | undefined) ?? "devin",
   });
 
-  // 过滤出非模型的 select 型会话配置项（mode/thought_level 等）
+  // 过滤出非模型的 select 型会话配置项（mode/thought_level/speed 等）
   const parseSessionConfigOptions = (raw: unknown): SessionConfigOption[] =>
     ((raw as unknown[] | undefined) ?? [])
       .map((it) => it as SessionConfigOption)
@@ -2486,6 +2486,50 @@ export const useHubStore = create<State & Actions>((set, get) => {
           Array.isArray(o.options) &&
           o.options.length > 0,
       );
+
+  // 组合 uid（swe-2-1-high / swe-2-1-medium-lightning）还原 base——对照 hub model.ts 解码同构：
+  // 先剥 speed 后缀（-lightning/-fast）→ 精确命中或 stem+level 命中家族 base；再剥尾部 level 词重复同判。
+  // 优先精确命中列表 uid 避免误剥 swe-2-flash-medium 类原生 level 词尾
+  const LEVEL_WORDS = ["low", "medium", "high", "xhigh", "max"];
+  const SPEED_WORDS = ["lightning", "fast"];
+  const currentBaseUid = (current: string, list: ModelInfo[]): string => {
+    const hit = (uid: string) => (list.some((m) => m.uid === uid) ? uid : null);
+    const directOrStem = (q: string) => hit(q) ?? LEVEL_WORDS.map((l) => hit(`${q}-${l}`)).find(Boolean) ?? null;
+    let q = current;
+    for (const s of SPEED_WORDS) {
+      if (q.endsWith(`-${s}`)) { q = q.slice(0, -(s.length + 1)); break; }
+    }
+    const first = directOrStem(q);
+    if (first) return first;
+    for (const l of LEVEL_WORDS) {
+      if (q.endsWith(`-${l}`)) {
+        const stem = q.slice(0, -(l.length + 1));
+        return directOrStem(stem) ?? stem;
+      }
+    }
+    return q;
+  };
+  // 当前模型标记：组合态 current 与列表 base uid 对齐
+  const markCurrent = (list: ModelInfo[], current: string): ModelInfo[] => {
+    const base = currentBaseUid(current, list);
+    return list.map((m) => ({ ...m, isCurrent: m.uid === current || m.uid === base }));
+  };
+  // 档位/速度经通用 configOptions 通道变更后，回读联合 current 同步显示（单聊 modelCurrent + 群聊成员模型）
+  const refreshModelCurrent = async (sessionId: string) => {
+    try {
+      const cur = await getOrCall<Record<string, unknown>>("model.current", { sessionId });
+      const uid = String(cur.uid ?? "");
+      if (!uid) return;
+      const memberInfo = get().roomMemberModels[sessionId];
+      set({
+        modelCurrent: uid,
+        modelList: markCurrent(get().modelList, uid),
+        ...(memberInfo
+          ? { roomMemberModels: { ...get().roomMemberModels, [sessionId]: { ...memberInfo, model: uid } } }
+          : {}),
+      });
+    } catch { /* 显示刷新失败不阻塞 */ }
+  };
 
   const store: State & Actions = {
     client: null,
@@ -4750,9 +4794,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const result = await getOrCall<Record<string, unknown>>("model.list", { backend, ...(sessionId ? { sessionId } : {}) });
         const current = String(result.current ?? "");
         const list = ((result.models as unknown[] | undefined) ?? []).map((it) =>
-          parseModelInfo({ ...(it as Record<string, unknown>), isCurrent: (it as Record<string, unknown>).uid === current }),
+          parseModelInfo(it as Record<string, unknown>),
         );
-        set({ modelList: list, modelCurrent: current, modelFilter: "" });
+        set({ modelList: markCurrent(list, current), modelCurrent: current, modelFilter: "" });
         await get().listBackends();
         if (sessionId) void get().refreshSessionConfigOptions(sessionId);
         else set({ sessionConfigOptions: [] });
@@ -4774,6 +4818,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       try {
         const result = await getOrCall<Record<string, unknown>>("session.setConfigOption", { sessionId, configId, value });
         set({ sessionConfigOptions: parseSessionConfigOptions(result.configOptions) });
+        // thought_level/speed 改变组合模型 uid（swe-2-1-medium→-high/-lightning）：回读联合 current（对齐 android 门控）
+        if (configId === "thought_level" || configId === "speed") await refreshModelCurrent(sessionId);
       } catch (e) {
         set({ connectError: String(e) });
       }
@@ -4818,9 +4864,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const result = await getOrCall<Record<string, unknown>>("model.list", { backend: info.backend, sessionId });
         const current = String(result.current ?? "");
         const list = ((result.models as unknown[] | undefined) ?? []).map((it) =>
-          parseModelInfo({ ...(it as Record<string, unknown>), isCurrent: (it as Record<string, unknown>).uid === current }),
+          parseModelInfo(it as Record<string, unknown>),
         );
-        set({ modelList: list, modelCurrent: current, modelFilter: "" });
+        set({ modelList: markCurrent(list, current), modelCurrent: current, modelFilter: "" });
         void get().refreshSessionConfigOptions(sessionId);
       } catch (e) {
         set({ connectError: String(e) });
@@ -4840,7 +4886,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         set({
           showModelPicker: false,
           modelCurrent: uid,
-          modelList: get().modelList.map((m) => ({ ...m, isCurrent: m.uid === uid })),
+          modelList: markCurrent(get().modelList, uid),
         });
         const S = stringsFor(get().lang);
         set({ chatItems: [...get().chatItems, { kind: "system", text: S.modelSwitched.replace("%s", model.label).replace("%s", model.uid), author: "" }] });
@@ -4860,7 +4906,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         set({
           roomMemberModels: { ...get().roomMemberModels, [sessionId]: { ...info!, model: uid } },
           modelCurrent: uid,
-          modelList: get().modelList.map((m) => ({ ...m, isCurrent: m.uid === uid })),
+          modelList: markCurrent(get().modelList, uid),
         });
         set({ chatItems: [...get().chatItems, { kind: "system", text: stringsFor(get().lang).modelSwitchedForFmt.replace("%s", memberName).replace("%s", model.label || model.uid), author: "" }] });
         await get().refreshSessionConfigOptions(sessionId);

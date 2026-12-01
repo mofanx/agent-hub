@@ -66,6 +66,10 @@ export interface Strings {
   modelNoResults: string;
   modelClearFilters: string;
   modelFilterHint: string;
+  modelSessionConfig: string;
+  sessionOptionMode: string;
+  sessionOptionThinking: string;
+  sessionOptionSpeed: string;
   tokenInput: string;
   tokenOutput: string;
   tokenCached: string;
@@ -825,6 +829,10 @@ const zh: Strings = {
   modelNoResults: "没有匹配的模型",
   modelClearFilters: "清除筛选",
   modelFilterHint: "搜索模型名称、UID 或别名",
+  modelSessionConfig: "用量与会话配置",
+  sessionOptionMode: "模式",
+  sessionOptionThinking: "思考档位",
+  sessionOptionSpeed: "速度",
   tokenInput: "输入",
   tokenOutput: "输出",
   tokenCached: "缓存",
@@ -1582,6 +1590,10 @@ const en: Strings = {
   modelNoResults: "No matching models",
   modelClearFilters: "Clear filters",
   modelFilterHint: "Search by name, UID or alias",
+  modelSessionConfig: "Usage & session config",
+  sessionOptionMode: "Mode",
+  sessionOptionThinking: "Thinking",
+  sessionOptionSpeed: "Speed",
   tokenInput: "Input",
   tokenOutput: "Output",
   tokenCached: "Cache",

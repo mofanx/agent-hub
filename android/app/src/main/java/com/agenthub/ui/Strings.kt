@@ -244,6 +244,9 @@ interface Strings {
     val modelClearFilters: String
     val modelCurrentLabel: String
     val modelSessionConfig: String
+    val sessionOptionMode: String
+    val sessionOptionThinking: String
+    val sessionOptionSpeed: String
     val unknownCommandHint: String
     val exit: String
     val exitConfirmTitle: String
@@ -952,6 +955,9 @@ object ZhStrings : Strings {
     override val modelClearFilters = "清除筛选"
     override val modelCurrentLabel = "当前"
     override val modelSessionConfig = "用量与会话配置"
+    override val sessionOptionMode = "模式"
+    override val sessionOptionThinking = "思考档位"
+    override val sessionOptionSpeed = "速度"
     override val unknownCommandHint = "未知命令，输入 /help 查看说明"
     override val exit = "退出"
     override val exitConfirmTitle = "退出当前连接？"
@@ -1668,6 +1674,9 @@ object EnStrings : Strings {
     override val modelClearFilters = "Clear filters"
     override val modelCurrentLabel = "Current"
     override val modelSessionConfig = "Usage & session config"
+    override val sessionOptionMode = "Mode"
+    override val sessionOptionThinking = "Thinking"
+    override val sessionOptionSpeed = "Speed"
     override val unknownCommandHint = "Unknown command, type /help for usage"
     override val exit = "Exit"
     override val exitConfirmTitle = "Exit current connection?"

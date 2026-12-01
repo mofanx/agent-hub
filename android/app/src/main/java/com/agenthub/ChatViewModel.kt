@@ -1739,6 +1739,20 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 })
                 sessionConfigOptions.clear()
                 sessionConfigOptions.addAll(parseSessionConfigOptions(result["configOptions"]?.jsonArray))
+                // thought_level/speed 变化会改变组合模型 uid（swe-2-1-medium→-high/-lightning）：刷新显示与选中态
+                if (configId == "thought_level" || configId == "speed") {
+                    try {
+                        val cur = hubCall("model.current", buildJsonObject { put("sessionId", sessionId) })
+                        val uid = cur["uid"]?.jsonPrimitive?.content
+                        if (!uid.isNullOrBlank()) {
+                            modelCurrent = uid
+                            roomMemberModels[sessionId]?.let {
+                                roomMemberModels[sessionId] = Triple(it.first, it.second, uid)
+                            }
+                            modelList.forEachIndexed { i, item -> modelList[i] = item.copy(isCurrent = false) }
+                        }
+                    } catch (_: Exception) {}
+                }
             } catch (e: Exception) {
                 chatItems.add(ChatItem.Error(++itemSeq, e.message ?: "set config failed"))
             }

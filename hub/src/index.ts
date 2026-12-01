@@ -3721,12 +3721,12 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       // 未指定 sessionId：保持原有批量行为（后端级全局切换）
       await modelManager.list();
       let model = modelManager.find(name);
-      let compositeLevel: string | null = null;
+      let compositeHit: { level?: string; speed?: string } | null = null;
       if (!model) {
         const composite = decomposeCompositeModel(name, await modelManager.list(), null);
         if (composite) {
           model = composite.base;
-          compositeLevel = composite.level;
+          compositeHit = composite;
         }
       }
       if (!model) throw new Error(`unknown model: ${name}`);
@@ -3738,7 +3738,7 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
         const agent = agents.get(connectionId);
         if (!agent) continue;
         syncTasks.push(
-          modelManager.setForSession(compositeLevel ? name : model.uid, sessionId, agent, model.backend).then(() => {}).catch((err) => {
+          modelManager.setForSession(compositeHit ? name : model.uid, sessionId, agent, model.backend).then(() => {}).catch((err) => {
             const msg = String(err);
             logWarn("model.set", `sync to ${sessionId} failed: ${msg}`);
             syncErrors.push({ sessionId, error: msg });
@@ -3748,7 +3748,8 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       await Promise.all(syncTasks);
       if (!syncErrors.length) {
         await modelManager.set(model.uid);
-        if (compositeLevel) modelManager.setBackendConfig(model.backend, "thought_level", compositeLevel);
+        if (compositeHit?.level) modelManager.setBackendConfig(model.backend, "thought_level", compositeHit.level);
+        if (compositeHit?.speed) modelManager.setBackendConfig(model.backend, "speed", compositeHit.speed);
       }
       return { set: syncErrors.length === 0, model, syncErrors };
     }
