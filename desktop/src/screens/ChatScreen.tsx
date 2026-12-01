@@ -173,6 +173,7 @@ export function ChatScreen() {
   } | null>(null);
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [replyHelp, setReplyHelp] = useState<{ helpId: string; name: string; taskId: string; question: string } | null>(null);
+  const [helpOpen, setHelpOpen] = useState<Set<string>>(new Set());
   const [dropActive, setDropActive] = useState(false);
   const bottomRef = useRef<HTMLDivElement>(null);
   const stickyBottomRef = useRef(true);
@@ -1407,7 +1408,17 @@ export function ChatScreen() {
             {pendingUserHelps.map((t) => (
               <div key={t.id} className="help-banner">
                 <LifeBuoy size={13} />
-                <span className="help-banner-text">
+                <span
+                  className={`help-banner-text${helpOpen.has(t.id) ? " expanded" : ""}`}
+                  title={t.waitingQuestion ?? undefined}
+                  onClick={() =>
+                    setHelpOpen((s) => {
+                      const n = new Set(s);
+                      if (n.has(t.id)) n.delete(t.id); else n.add(t.id);
+                      return n;
+                    })
+                  }
+                >
                   {S.helpAskFmt.replace("%s", t.name).replace("%s", t.id)}
                   {t.waitingQuestion ?? S.helpNeededFallback}
                 </span>
@@ -1459,11 +1470,11 @@ export function ChatScreen() {
               )}
             {replyHelp && (
               <div className="quote-bar">
-                <span className="subtitle">
+                <span className="subtitle help-reply-text">
                   {replyHelp.taskId
                     ? S.replyHelpFmt.replace("%s", replyHelp.name).replace("%s", replyHelp.taskId)
                     : `${S.clarificationReplying}：`}
-                  {replyHelp.question.slice(0, 80)}
+                  {replyHelp.question}
                 </span>
                 <button
                   className="icon-btn"

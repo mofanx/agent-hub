@@ -2177,6 +2177,18 @@
   color: var(--fg);
 }
 
+.help-banner-text.expanded {
+  white-space: normal;
+  overflow-y: auto;
+  max-height: 120px;
+}
+
+.quote-bar .help-reply-text {
+  white-space: normal;
+  overflow-y: auto;
+  max-height: 120px;
+}
+
 .clarification-banner-text {
   flex: 1;
   min-width: 0;
