@@ -4309,14 +4309,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val items = scopeItems(key).toMutableList()
         val flowId = f.flowId.ifEmpty { "__live" }
         fun insert(item: ChatItem.Flow) {
-            // 时序屏障只认 server 域落库条目（historyIdOf!=null）与在途尾项——
+            // 时序屏障只认 server 域落库条目（historyIdOf!=null）与**尾部连续**在途段——
             // 本地占位（未回显用户气泡/Permission/Elicitation）at 是 client 时钟，
-            // 作屏障会把卡插到刚发送的用户消息之前
-            val index = items.indexOfFirst {
-                (it.at > 0 && it.at > item.at && historyIdOf(it) != null) || (historyIdOf(it) == null &&
-                    (it is ChatItem.Assistant || it is ChatItem.Thought || it is ChatItem.Tool || it is ChatItem.Plan))
+            // 作屏障会把卡插到刚发送的用户消息之前；中段陈旧 live 项不构成屏障，
+            // 否则流式残留会把卡顶到半腰（与落库序不符）
+            var index = items.indexOfFirst { it.at > 0 && it.at > item.at && historyIdOf(it) != null }
+            if (index < 0) {
+                index = items.size
+                while (index > 0 && items[index - 1].let {
+                        historyIdOf(it) == null &&
+                            (it is ChatItem.Assistant || it is ChatItem.Thought || it is ChatItem.Tool || it is ChatItem.Plan)
+                    }) index--
             }
-            items.add(index.takeIf { it >= 0 } ?: items.size, item)
+            items.add(index, item)
         }
         val existing = items.indexOfLast { it is ChatItem.Flow && it.flowId == flowId }
         if (existing >= 0) {
@@ -5312,40 +5317,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             author,
             at,
         )
-    }
-
-    /** 决策卡 upsert：同 decisionId/条目 id 原位替换；permission 卡替代旧 Permission 条目 */
-    private fun upsertDecision(item: ChatItem.Decision) {
-        if (item.decisionType == "elicitation") {
-            val idx = chatItems.indexOfLast { it is ChatItem.Elicitation && it.requestId == item.requestId && it.answered == null }
-            if (idx >= 0) {
-                if (item.status != "pending") {
-                    val e = chatItems[idx] as ChatItem.Elicitation
-                    chatItems[idx] = e.copy(answered = item.answerLabel ?: item.status)
-                }
-                return
-            }
-        }
-        chatItems.removeAll { it is ChatItem.Permission && it.requestId == item.requestId }
-        val idx = chatItems.indexOfLast {
-            (it is ChatItem.Decision && it.decisionId == item.decisionId) || it.id == item.id
-        }
-        if (idx >= 0) chatItems[idx] = item else chatItems.add(item)
-    }
-
-    private fun upsertDecisionEntry(entry: JsonObject) {
-        val eid = entry["id"]?.jsonPrimitive?.contentOrNull?.toLongOrNull()
-        eid?.let { if (it > maxHistIdSeen) maxHistIdSeen = it }
-        val author = entry["author"]?.jsonPrimitive?.contentOrNull ?: ""
-        val at = entry["at"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L
-        noteServerAt(at)
-        val meta = try {
-            Json.parseToJsonElement(entry["text"]?.jsonPrimitive?.content ?: "").jsonObject
-        } catch (_: Exception) {
-            null
-        } ?: return
-        val item = parseDecisionMeta(if (eid != null) -eid else ++itemSeq, meta, author, at) ?: return
-        upsertDecision(item)
     }
 
     private fun parseProcessMeta(itemId: Long, data: JsonObject, author: String, at: Long): ChatItem.Process =

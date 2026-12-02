@@ -35,6 +35,7 @@ const cases = [
   "viewmodel_context", "viewmodel_payload", "session_cards",
   "attention_identity", "attention_recovery", "attention_limits",
   "viewmodel_anchor", "stream_scope", "timeline",
+  "timeline_flowcard_barrier", "entry_live_absorb",
   "recovery_mutable_entries", "recovery_dedupe_draft150", "recovery_cursor_isolation",
   "recovery_loadmore_viewseq", "recovery_concurrent_afterreset", "recovery_compact_completed_local", "recovery_race_tail_process_done", "recovery_race_targeted_entryids", "recovery_race_initial_anchor",
 ];
@@ -304,6 +305,8 @@ internal class TimelineBridge {
         ${timelineOrder}
         return combined
     }
+    /** handleEventNow 通用 entry 路径等价调用：params.entry 单行→applyRecoveredRows */
+    fun applyEntry(entry: JsonObject) = applyRecoveredRows(liveScope, listOf(entry), false, true)
     fun render(item: ChatItem): Long =
         chatListCache.getOrPut(${cacheKey}) { listOf(ChatListItem(item.at)) }.single().at
 }
@@ -327,7 +330,7 @@ internal class TimelineBridge {
     throw error;
   }
   assert.deepEqual(result.split(/\r?\n/).filter((line) => line.startsWith("PASS ")).map((line) => line.slice(5)), cases);
-  assert.match(result, /^RESULT cases=36$/m);
+  assert.match(result, /^RESULT cases=38$/m);
   t.diagnostic(result.trim());
 });
 
@@ -1231,6 +1234,43 @@ fun main() = runBlocking {
         check((b.chatItems[0] as ChatItem.Assistant).replyText == "firstsecond")
         check((b.chatItems[2] as ChatItem.Assistant).replyText == "next")
     }
+    scenario("timeline_flowcard_barrier") {
+        // B4 回归：中段陈旧在途项不构成屏障——卡落在尾部连续在途段之前、最后落库行之后
+        val b = TimelineBridge()
+        try {
+            b.chatItems.addAll(listOf(
+                ChatItem.Assistant(-100, "old", "worker", 1000),
+                ChatItem.Thought(1, "stale-live", "worker", 1100),
+                ChatItem.Assistant(-200, "later", "worker", 2000),
+                ChatItem.Thought(2, "in-flight", "worker", 2100),
+            ))
+            b.ensure(FlowInfo("f1", null, "conductor", "working", null, emptyList(), 0))
+            val ids = b.chatItems.map { it.id }
+            check(ids == listOf(-100L, 1L, -200L, b.chatItems[3].id, 2L) &&
+                b.chatItems[3] is ChatItem.Flow) { "flow card after persisted rows, before tail in-flight: $ids" }
+        } finally { b.close() }
+    }
+    scenario("entry_live_absorb") {
+        // 通用 entry 事件路径：单行落库条目实时归位+吸收 live 项+按 (at,id) 插入而非尾追加
+        val b = TimelineBridge()
+        try {
+            b.chatItems.add(ChatItem.User(-100, at = 1000, historyId = 100))
+            b.chatItems.add(ChatItem.Assistant(1, "partial", "worker", 1050))
+            b.applyEntry(buildJsonObject {
+                put("id", 150); put("at", 1100); put("kind", "assistant"); put("author", "worker"); put("text", "partial more")
+            })
+            val ids1 = b.chatItems.map { it.id }
+            check(ids1 == listOf(-100L, -150L)) { "live assistant absorbed by persisted entry: $ids1" }
+            b.applyEntry(drow(160, "req-1", "pending", at = 1150))
+            b.applyEntry(buildJsonObject {
+                put("id", 90); put("at", 900); put("kind", "assistant"); put("author", "worker"); put("text", "earlier")
+            })
+            val ids2 = b.chatItems.map { it.id }
+            check(ids2 == listOf(-90L, -100L, -150L, -160L)) {
+                "decision card lands at (at,id) position, earlier row mid-inserts: $ids2"
+            }
+        } finally { b.close() }
+    }
     scenario("recovery_mutable_entries") {
         val entryIdCalls = mutableListOf<Set<Long>>()
         val recovery = DeliveryRecovery(
@@ -1718,7 +1758,7 @@ fun main() = runBlocking {
             check(b.chatCache["room:r1"]?.none { it is ChatItem.Flow && it.flowId == "f-51" } == true) { "anchor 页 f-51 不污染 normal cache" }
         } finally { b.close() }
     }
-    check(count == 36)
+    check(count == 38)
     println("RESULT cases=$count")
 }
 `;
