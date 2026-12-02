@@ -111,6 +111,18 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 ## 发版流程（版本提升/推送前必须完成）
 
+**版本号必须同步 5 处**（缺一即出现"安装包版本与显示版本不一致"）：
+
+| 文件 | 字段 | 影响面 |
+|---|---|---|
+| `android/app/build.gradle.kts` | `versionName` + `versionCode`（+1） | Android 包 |
+| `desktop/src-tauri/tauri.conf.json` | `version` | 安装器/ bundler 元数据 |
+| `desktop/package.json` | `version` | **应用内设置页显示**（SettingsScreen 直接 import） |
+| `desktop/src-tauri/Cargo.toml` | `version` | exe VERSIONINFO 资源（右键属性） |
+| `desktop/src-tauri/Cargo.lock` | `agent-hub-desktop` 条目的 `version` | 与 Cargo.toml 一致，防 CI lockfile 不匹配 |
+
+历史教训：v0.14.12/v0.14.13 两次 bump 只改了前 2 处，Windows 客户端安装后设置页显示 0.14.11、exe 属性显示 0.9.1。
+
 `adb install` 返回 Success 只代表安装成功，不代表应用可用。**版本号提升与 tag/push 之前必须实测 App 能正常启动**，避免把"构建通过但打开即崩"的版本推给用户。
 
 ```bash
