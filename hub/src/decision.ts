@@ -24,6 +24,8 @@ export type DecisionMeta = {
   scope: DecisionScope;
   answer?: { optionId?: string | undefined; label?: string | undefined; action?: string | undefined } | undefined;
   grantKey?: string | undefined;
+  /** 授权粒度锁定：toolCall 缺判别字段（如 dsh-acp 只发 toolCallId）时合成的 scope 选择无意义——task/always 会泛化为整个会话的全类放行。锁定时客户端只发后端原生选项、不下发 scope */
+  scopeLocked?: boolean | undefined;
   auto?: boolean | undefined;
   at: number;
 };
@@ -39,6 +41,7 @@ export type DecisionRequestParams = {
   fields?: unknown;
   message?: string;
   grantKey?: string;
+  scopeLocked?: boolean;
   grantScope?: DecisionScope;
   auto?: boolean;
   autoOptionId?: string;
@@ -154,15 +157,43 @@ export function elicitationContext(req: {
   return ctx;
 }
 
-/** 从所选选项推断授权粒度：kind/name 含 always → always，否则 once（task 只能由调用方显式指定） */
-export function inferOptionScope(
-  option?: { label?: string | undefined; kind?: string | undefined },
-): DecisionScope {
-  return /always/i.test(`${option?.kind ?? ""} ${option?.label ?? ""}`) ? "always" : "once";
+/** always 语义匹配：英文 always + 中文「始终/总是/一直」（deepseek 等中文后端标签） */
+export const ALWAYS_OPTION_RE = /always|始终|总是|一直/i;
+
+/** allow 类选项匹配：英文 allow + 中文「允许/准许/批准」 */
+export const ALLOW_OPTION_RE = /allow|允许|准许|批准/i;
+
+/** task 级语义匹配：英文 "this session"/optionId 的 *_session 段 + 中文「本会话/本任务」 */
+export const TASK_OPTION_RE = /this session|for this session|_session|本任务|本次?会话|this task/i;
+
+/**
+ * hub 合成粒度选项（统一跨后端『始终允许/本任务』语义）：
+ * 后端原生选项缺失某粒度时由 hub 补发，应答时 hub 拦截翻译为最佳原生 allow 选项并登记授权，
+ * 合成 id 绝不回传后端。客户端按 id 前缀识别并本地化渲染。
+ */
+export const HUB_OPT_ALWAYS_TOOL = "__hub_always_tool__";
+export const HUB_OPT_ALWAYS_SESSION = "__hub_always_session__";
+export const HUB_OPT_TASK = "__hub_task__";
+export const HUB_SYNTHETIC_PREFIX = "__hub_";
+
+export function isHubSyntheticOption(id: string | undefined): boolean {
+  return typeof id === "string" && id.startsWith(HUB_SYNTHETIC_PREFIX);
 }
 
-/** 拒绝类选项：词边界匹配 reject/deny/decline/block/cancel（含 ed/d/led/ing/s 与 _once 类 kind 后缀），un- 前缀不误伤 */
-export const REJECT_OPTION_RE = /(?<![\w-])(?:reject|deny|denied|decline|block|cancel)(?:ed|d|led|ing|s|[_-]\w+)?(?![\w-])/i;
+/** 从所选选项推断授权粒度：always 语义 → always，session/task 语义（devin "this session"、*_session optionId）→ task，否则 once */
+export function inferOptionScope(
+  option?: { id?: string | undefined; label?: string | undefined; kind?: string | undefined },
+): DecisionScope {
+  if (option?.id === HUB_OPT_ALWAYS_TOOL || option?.id === HUB_OPT_ALWAYS_SESSION) return "always";
+  if (option?.id === HUB_OPT_TASK) return "task";
+  const text = `${option?.kind ?? ""} ${option?.label ?? ""} ${option?.id ?? ""}`;
+  if (ALWAYS_OPTION_RE.test(text)) return "always";
+  if (TASK_OPTION_RE.test(text)) return "task";
+  return "once";
+}
+
+/** 拒绝类选项：词边界匹配 reject/deny/decline/block/cancel（含 ed/d/led/ing/s 与 _once 类 kind 后缀），un- 前缀不误伤；兼容中文标签（含「不允许」等否定式） */
+export const REJECT_OPTION_RE = /(?<![\w-])(?:reject|deny|denied|decline|block|cancel)(?:ed|d|led|ing|s|[_-]\w+)?(?![\w-])|不允许|不准许|不批准|禁止|拒绝|否决|取消/i;
 
 export function isRejectOption(option?: { label?: string | undefined; kind?: string | undefined }): boolean {
   return REJECT_OPTION_RE.test(`${option?.kind ?? ""} ${option?.label ?? ""}`);
@@ -243,6 +274,7 @@ export class DecisionCenter {
         : elicitationContext(req);
     if (Object.keys(ctx).length) meta.context = ctx;
     if (req.grantKey) meta.grantKey = req.grantKey;
+    if (req.scopeLocked === true) meta.scopeLocked = true;
     if (req.auto) {
       meta.auto = true;
       const opt = meta.options.find((o) => o.id === req.autoOptionId);

@@ -2947,6 +2947,15 @@ function MemberPresence() {
   );
 }
 
+/** 后端选项本身是否已编码授权粒度（含 always/始终 类选项）：是则 hub 合成 scope 选择器冗余且语义冲突，应隐藏 */
+const ALWAYS_LABEL_RE = /always|始终|总是|一直/i;
+function optionsEncodeScope(options: { label: string; kind?: string }[]): boolean {
+  return options.some((o) => ALWAYS_LABEL_RE.test(`${o.kind ?? ""} ${o.label}`));
+}
+
+/** hub 合成粒度选项 id 前缀（与 hub decision.ts 一致）：客户端按稳定 key 本地化渲染 */
+const HUB_SYNTHETIC_PREFIX = "__hub_";
+
 /** 决策卡：permission/elicitation 统一审批，once/task/always 粒度 + 可撤销 */
 function DecisionCard({ meta }: { meta: DecisionMeta }) {
   const store = useHubStore();
@@ -2955,6 +2964,23 @@ function DecisionCard({ meta }: { meta: DecisionMeta }) {
   const pending = meta.status === "pending";
   const scopeLabel = (s: string) =>
     s === "task" ? S.scopeTask : s === "always" ? S.scopeAlways : S.scopeOnce;
+  // hub 合成粒度选项本地化：id 为稳定 key，label 仅是英文兜底
+  const optionLabel = (id: string, label: string) =>
+    id === "__hub_always_tool__" ? S.decisionAlwaysTool
+      : id === "__hub_always_session__" ? S.decisionAlwaysSession
+        : id === "__hub_task__" ? S.decisionAllowTask
+          : label;
+  // 后端特性适配：选项自粒度语义（如 Allow once/Allow always 并列）时由选项自身决定生效范围，
+  // 不下发 scope 参数，hub 按所选选项推断；仅当后端选项粒度中性（devin 风格）才显示合成选择器。
+  // scopeLocked（hub 判定授权无法按工具区分，如 dsh 只发 toolCallId）同样隐藏——
+  // 此时 task/always 会泛化为整会话全类放行，与后端实际不符。
+  // hub 已归一化粒度（合成选项在场）时选择器完全冗余：原生选项点击恒为 once 语义，
+  // 粒度升级一律走合成按钮，一处表达一处生效。
+  const hasSynthetic = meta.options.some((o) => o.id.startsWith(HUB_SYNTHETIC_PREFIX));
+  const scopeEncoded =
+    meta.type === "permission" &&
+    (meta.scopeLocked === true || hasSynthetic || optionsEncodeScope(meta.options));
+  const showScopePicker = meta.type === "permission" && !scopeEncoded;
   return (
     <div className={`decision-card ${pending ? "" : "resolved"}`} data-decision-id={meta.requestId}>
       <div className="decision-head">
@@ -2972,30 +2998,37 @@ function DecisionCard({ meta }: { meta: DecisionMeta }) {
                   void store.client?.call(
                     meta.type === "permission" ? "permission.respond" : "elicitation.respond",
                     meta.type === "permission"
-                      ? { requestId: meta.requestId, optionId: o.id, scope }
-                      : { requestId: meta.requestId, action: o.id, scope },
+                      ? {
+                          requestId: meta.requestId,
+                          optionId: o.id,
+                          // scope 编码型后端：省略 scope，避免默认 once 覆盖 hub 对 always 选项的推断
+                          ...(scopeEncoded ? {} : { scope }),
+                        }
+                      : { requestId: meta.requestId, action: o.id },
                   )
                 }
               >
-                {o.label}
+                {optionLabel(o.id, o.label)}
               </button>
             ))}
           </div>
-          <div className="decision-scope">
-            {(["once", "task", "always"] as const).map((s) => (
-              <button
-                key={s}
-                className={`tiny ${scope === s ? "primary" : "secondary"}`}
-                onClick={() => setScope(s)}
-              >
-                {scopeLabel(s)}
-              </button>
-            ))}
-          </div>
+          {showScopePicker && (
+            <div className="decision-scope">
+              {(["once", "task", "always"] as const).map((s) => (
+                <button
+                  key={s}
+                  className={`tiny ${scope === s ? "primary" : "secondary"}`}
+                  onClick={() => setScope(s)}
+                >
+                  {scopeLabel(s)}
+                </button>
+              ))}
+            </div>
+          )}
         </>
       ) : (
         <div className="decision-result">
-          <span>{meta.answer?.label ?? meta.status}</span>
+          <span>{meta.answer?.optionId ? optionLabel(meta.answer.optionId, meta.answer.label ?? meta.status) : (meta.answer?.label ?? meta.status)}</span>
           {meta.scope !== "once" && (
             <span className="decision-scope-tag">{scopeLabel(meta.scope)}</span>
           )}

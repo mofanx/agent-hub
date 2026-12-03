@@ -271,6 +271,9 @@ interface Actions {
   backToList(): void;
 
   toggleBypass(arg?: string): void;
+  /** 当前 hub 端 bypass 状态（null=未查询/查询失败），设置页据此渲染开关态 */
+  bypassState: boolean | null;
+  refreshBypass(): void;
   setQuote(quote: [string, string] | null): void;
 
   selectSession(id: string): void;
@@ -4080,6 +4083,21 @@ export const useHubStore = create<State & Actions>((set, get) => {
       get().refreshAll();
     },
 
+    bypassState: null,
+
+    refreshBypass: () => {
+      const client = get().client;
+      if (!client || !client.isConnected) return;
+      client
+        .call("permission.bypass.get", {})
+        .then((result) => {
+          if (get().client === client) set({ bypassState: result.bypass === true });
+        })
+        .catch(() => {
+          // 旧版 hub 无此方法时保持 null，开关退化为无状态按钮
+        });
+    },
+
     toggleBypass: (arg) => {
       const client = get().client;
       if (!client || !client.isConnected) return;
@@ -4097,6 +4115,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
           const bypass = result.bypass === true;
           const S = stringsFor(get().lang);
           set({
+            bypassState: bypass,
             chatItems: [...get().chatItems, { kind: "system", text: bypass ? S.bypassEnabled : S.bypassDisabled, author: "" }],
           });
         })
@@ -5388,7 +5407,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const client = get().client;
       if (!client || !client.isConnected) return;
       try {
-        await client.call("permission.respond", { requestId: d.requestId, optionId, scope: "once" });
+        // 不传 scope：hub 按所选选项推断（粒度中性选项 infer 为 once，与原先硬编码一致；
+        // always 类选项正确登记授权，避免显式 once 覆盖推断）
+        await client.call("permission.respond", { requestId: d.requestId, optionId });
         set({ pendingDecisions: get().pendingDecisions.filter((x) => x.decisionId !== d.decisionId) });
       } catch (e) {
         if (get().client === client) set({ missionError: String(e) });

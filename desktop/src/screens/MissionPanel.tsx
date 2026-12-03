@@ -61,7 +61,11 @@ function DecisionSection() {
                     disabled={busyId !== null}
                     onClick={() => void respond(d, o.id)}
                   >
-                    {o.label}
+                    {/* hub 合成粒度选项按稳定 id 本地化（label 仅为英文兜底） */}
+                    {o.id === "__hub_always_tool__" ? S.decisionAlwaysTool
+                      : o.id === "__hub_always_session__" ? S.decisionAlwaysSession
+                        : o.id === "__hub_task__" ? S.decisionAllowTask
+                          : o.label}
                   </button>
                 ))}</div>
               ) : (

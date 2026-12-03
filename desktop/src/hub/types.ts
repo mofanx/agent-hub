@@ -533,6 +533,8 @@ export type DecisionMeta = {
   scope: "once" | "task" | "always";
   answer?: { optionId?: string; label?: string; action?: string };
   grantKey?: string;
+  /** hub 判定授权无法按工具区分（toolCall 无判别字段）→ 隐藏合成粒度选择器 */
+  scopeLocked?: boolean;
   auto?: boolean;
   at: number;
 };

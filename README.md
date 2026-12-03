@@ -38,6 +38,14 @@ Hub 内置多 agent 注册表，群聊可混编不同类型的 agent 会话。
 
 > deepseek-harness 的 ACP 面是自动化契约：只回传最终文本（`agent_message_chunk`），不上报 configOptions（模型/模式选择）、tool_call、fs 事件，session 不可 resume/fork。因此 deepseek 会话在 App 中无工具过程与产物面板，模型需在 harness 侧（cordis profile / `DSH_ACP_ARGS`）固定。
 
+### 权限审批的三层统一模型
+
+各后端原生审批粒度不一致（devin 选项自带粒度、claude 有 always 变体、deepseek 只发一次性 allow/reject），hub 将「始终允许」语义统一为三层，按需选用：
+
+1. **逐卡粒度（运行时，单次决策）**：审批卡选项跨后端统一补齐——原生选项缺失 task/always 粒度时 hub 自动合成（`__hub_` 前缀 id，客户端本地化渲染）。toolCall 可判别的后端（devin/claude 等）合成「始终允许此类」「本任务允许」；toolCall 不透明的后端（deepseek，dsh-acp 只发 `toolCallId`）诚实降级为「本会话始终允许」（会话级通配，不谎称 per-tool）。合成选项由 hub 拦截翻译为最佳原生 allow 应答并登记授权，**绝不回传后端**。
+2. **全局自动放行（运行时，总开关）**：设置页「始终允许」开关对所有后端生效——自动选最佳 allow 选项应答；用户选择持久化（`~/.config/agent-hub/permission-bypass.json`），优先于 `HUB_PERMISSION_BYPASS` 环境初值。危险命令仍被 safety-floor 拦截走人工卡。
+3. **后端原生完全权限（部署时，spawn 级）**：deepseek-harness 设 `DSH_PERMISSION_MODE=danger-full-access`（dsh 官方部署开关：sandbox `danger-full-access` + approval `never`）后 **harness 不再发出任何审批请求**，内部全权运行；env 经 hub spawn 自然透传，无需额外配置。注意此模式审批不上达 hub、safety-floor 不生效，仅限可信隔离环境。devin/claude 亦有各自原生 bypass 模式（spawn 参数级），同属部署选择。
+
 ## 快速开始
 
 ### 1. 启动 Hub（PC 上）
@@ -143,7 +151,7 @@ HUB_URL=ws://<hub-ip>:8787/worker \
 - worker 和 agent 运行在同一台机器上；可以在多台机器分别启动多个 worker，每台对应 App 里的一个连接。
 - **不要**在项目根目录执行 `npx tsx worker.js` 或 `npx tsx hub/src/worker.ts`；根目录没有 `tsx` 等依赖，`npx` 会重新下载一个孤立的 tsx，找不到 `worker.ts` 也会找不到 `ws` 等包。
 
-worker 环境变量：`HUB_URL`、`CONNECTION_TOKEN`、`AGENT`、`DEVIN_BIN`、`CLAUDE_ACP_BIN/CLAUDE_ACP_ARGS`、`CODEX_ACP_BIN/CODEX_ACP_ARGS`、`OPENCODE_BIN/OPENCODE_ARGS`、`OPENCLAW_BIN/OPENCLAW_ARGS`、`DSH_ACP_BIN/DSH_ACP_ARGS`（deepseek 自定义 ACP 入口，`*_ARGS` 支持 JSON 数组或带引号的 shell 风格拆分）、`DSH_ROOT`（设为 deepseek-harness 仓库根目录时走源码开发模式，`node --import tsx/esm apps/cli/src/bin.ts --profile acp`）。
+worker 环境变量：`HUB_URL`、`CONNECTION_TOKEN`、`AGENT`、`DEVIN_BIN`、`CLAUDE_ACP_BIN/CLAUDE_ACP_ARGS`、`CODEX_ACP_BIN/CODEX_ACP_ARGS`、`OPENCODE_BIN/OPENCODE_ARGS`、`OPENCLAW_BIN/OPENCLAW_ARGS`、`DSH_ACP_BIN/DSH_ACP_ARGS`（deepseek 自定义 ACP 入口，`*_ARGS` 支持 JSON 数组或带引号的 shell 风格拆分）、`DSH_ROOT`（设为 deepseek-harness 仓库根目录时走源码开发模式，`node --import tsx/esm apps/cli/src/bin.ts --profile acp`）、`DSH_PERMISSION_MODE`（dsh 官方权限预设，`danger-full-access`=完全权限不发审批，仅可信环境）。
 
 ### 5b. 启动 Multiplex Worker（单连接复用多 agent，可选）
 

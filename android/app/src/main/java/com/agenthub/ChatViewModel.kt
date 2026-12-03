@@ -216,7 +216,11 @@ sealed class ChatItem {
         val status: String,
         val scope: String,
         val answerLabel: String? = null,
+        /** 已答选项 id（稳定 key）：hub 合成粒度选项（__hub_ 前缀）据此本地化渲染 */
+        val answerOptionId: String? = null,
         val auto: Boolean = false,
+        /** hub 判定授权无法按工具区分（toolCall 无判别字段，如 dsh 只发 toolCallId）→ 隐藏合成粒度选择器 */
+        val scopeLocked: Boolean = false,
         val contextSummary: String? = null,
         override val author: String,
         override val at: Long = 0L,
@@ -3188,7 +3192,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 hubCall("permission.respond", buildJsonObject {
                     put("requestId", d.requestId)
                     put("optionId", optionId)
-                    put("scope", "once")
+                    // 不硬编码 scope：粒度中性选项 hub infer 为 once（与原行为一致），
+                    // always 类选项正确登记授权
                 })
                 if (gen == missionConnectionGeneration) onDone(true)
             } catch (e: Exception) {
@@ -5312,7 +5317,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             data["scope"]?.jsonPrimitive?.contentOrNull ?: "once",
             data["answer"]?.jsonObject?.get("label")?.jsonPrimitive?.contentOrNull
                 ?: data["answer"]?.jsonObject?.get("action")?.jsonPrimitive?.contentOrNull,
+            data["answer"]?.jsonObject?.get("optionId")?.jsonPrimitive?.contentOrNull,
             data["auto"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
+            data["scopeLocked"]?.jsonPrimitive?.contentOrNull?.toBoolean() ?: false,
             contextSummary,
             author,
             at,
@@ -7007,7 +7014,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 决策卡应答：permission → permission.respond（带粒度）；elicitation → action 直发 */
-    fun answerDecision(item: ChatItem.Decision, optionId: String, scope: String) {
+    fun answerDecision(item: ChatItem.Decision, optionId: String, scope: String?) {
         if (item.decisionType == "elicitation") {
             answerElicitation(item.requestId, optionId)
             return
@@ -7017,13 +7024,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 hubCall("permission.respond", buildJsonObject {
                     put("requestId", item.requestId)
                     put("optionId", optionId)
-                    put("scope", scope)
+                    // scope 为 null（后端选项自带粒度语义）时不下发，hub 按所选选项推断，
+                    // 避免默认 once 覆盖 always 类选项的授权登记
+                    if (scope != null) put("scope", scope)
                 })
                 val idx = chatItems.indexOfLast { it is ChatItem.Decision && it.decisionId == item.decisionId }
                 if (idx >= 0) {
                     val d = chatItems[idx] as ChatItem.Decision
                     val label = d.options.find { it.first == optionId }?.second ?: optionId
-                    chatItems[idx] = d.copy(status = "answered", answerLabel = label, scope = scope)
+                    // 乐观显示粒度与 hub inferOptionScope 口径一致：scope 缺省时按 optionId+标签推断
+                    // （always 类→always，"this session"/*_session 类→task，其余→once）
+                    val inferText = "$optionId $label"
+                    val displayScope = scope
+                        ?: if (Regex("always|始终|总是|一直", RegexOption.IGNORE_CASE).containsMatchIn(inferText)) "always"
+                        else if (Regex("this session|_session|本会话|本次会话|本任务", RegexOption.IGNORE_CASE).containsMatchIn(inferText)) "task"
+                        else "once"
+                    chatItems[idx] = d.copy(status = "answered", answerLabel = label, answerOptionId = optionId, scope = displayScope)
                 }
             } catch (e: Exception) {
                 chatItems.add(ChatItem.Error(++itemSeq, e.message ?: "permission respond failed"))

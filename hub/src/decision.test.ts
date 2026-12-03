@@ -14,6 +14,7 @@ import {
 import {
   DecisionCenter,
   inferOptionScope,
+  isHubSyntheticOption,
   isRejectOption,
   permissionContext,
   sweepPendingDecisions,
@@ -126,10 +127,62 @@ describe("decision scope 推断", () => {
     assert.equal(inferOptionScope({ kind: "allow_once", label: "Allow" }), "once");
     assert.equal(inferOptionScope(undefined), "once");
   });
+  it("中文标签适配（deepseek 等中文后端）：始终→always，允许/拒绝语义识别", () => {
+    assert.equal(inferOptionScope({ label: "始终允许" }), "always");
+    assert.equal(inferOptionScope({ label: "总是允许" }), "always");
+    assert.equal(inferOptionScope({ label: "允许一次" }), "once");
+    assert.equal(inferOptionScope({ label: "Allow", kind: "" }), "once");
+    assert.equal(isRejectOption({ label: "拒绝" }), true);
+    assert.equal(isRejectOption({ label: "取消" }), true);
+    assert.equal(isRejectOption({ label: "不允许" }), true);
+    assert.equal(isRejectOption({ label: "禁止" }), true);
+    assert.equal(isRejectOption({ label: "始终拒绝" }), true);
+    assert.equal(isRejectOption({ label: "允许" }), false);
+    assert.equal(isRejectOption({ label: "始终允许" }), false);
+  });
+  it("session 级选项推断为 task（devin \"this session\"、*_session optionId）", () => {
+    assert.equal(inferOptionScope({ label: "Yes, allow `npm test` (this session)" }), "task");
+    assert.equal(inferOptionScope({ id: "allow_session", label: "Allow" }), "task");
+    assert.equal(inferOptionScope({ id: "net_allow_session", label: "Yes, allow" }), "task");
+    assert.equal(inferOptionScope({ id: "allow_server_always", label: "Allow" }), "always");
+    assert.equal(inferOptionScope({ id: "net_allow_once", label: "Allow" }), "once");
+  });
   it("reject/deny 选项识别", () => {
     assert.equal(isRejectOption({ kind: "reject_once" }), true);
     assert.equal(isRejectOption({ label: "Deny" }), true);
     assert.equal(isRejectOption({ kind: "allow_always" }), false);
+  });
+  it("hub 合成粒度选项推断：always_tool/always_session → always，task → task", () => {
+    assert.equal(inferOptionScope({ id: "__hub_always_tool__", label: "Always allow this kind" }), "always");
+    assert.equal(inferOptionScope({ id: "__hub_always_session__", label: "x" }), "always");
+    assert.equal(inferOptionScope({ id: "__hub_task__", label: "x" }), "task");
+    assert.equal(isHubSyntheticOption("__hub_always_tool__"), true);
+    assert.equal(isHubSyntheticOption("allow-once"), false);
+    // 合成选项绝不被误判为拒绝类
+    assert.equal(isRejectOption({ label: "Allow for this task" }), false);
+  });
+  it("scopeLocked 标记随决策卡登记并持久化", () => {
+    const store = tmpStore();
+    const dc = new DecisionCenter({ store, broadcast: () => {} });
+    const meta = dc.open(
+      {
+        requestId: "req-locked",
+        sessionId: "s1",
+        type: "permission",
+        title: "permission",
+        options: [
+          { id: "allow-once", label: "Allow once", kind: "allow_once" },
+          { id: "reject-once", label: "Reject", kind: "reject_once" },
+        ],
+        toolCall: { toolCallId: "tc-x" },
+        scopeLocked: true,
+      },
+      { scope: "session", scopeId: "s1", requestedBy: "dsh" },
+    )!;
+    assert.equal(meta.scopeLocked, true);
+    assert.equal(meta.grantKey, undefined, "锁定卡不落 grantKey，杜绝泛化授权登记");
+    const stored = JSON.parse(store.read("session", "s1")[0]!.text) as DecisionMeta;
+    assert.equal(stored.scopeLocked, true);
   });
 });
 
@@ -245,7 +298,10 @@ describe("AcpAgent 决策卡事件", () => {
     assert.equal(ev.params.type, "permission");
     assert.equal(ev.params.title, "Run command");
     assert.equal(ev.params.grantKey, permissionKeyOf(TOOL_CALL));
-    assert.equal(ev.params.options.length, 3);
+    // 原生 3 选项 + hub 合成 task 粒度（native always 已存在故不再合成 always）
+    assert.equal(ev.params.options.length, 4);
+    assert.equal(ev.params.options.some((o) => o.id === "__hub_task__"), true);
+    assert.equal(ev.params.options.some((o) => o.id === "__hub_always_tool__"), false);
     assert.ok(events.some((e) => e.method === "permission.request"), "旧 permission.request 路径保留");
 
     assert.equal(hub.respondPermission(ev.params.requestId, "allow"), true);

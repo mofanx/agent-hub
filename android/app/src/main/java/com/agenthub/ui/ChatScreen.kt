@@ -4912,27 +4912,48 @@ private fun DecisionCardBlock(
                 when (item.status) {
                     "pending" -> {
                         if (item.decisionType == "permission") {
-                            var scope by remember(item.id) { mutableStateOf("once") }
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                listOf(
-                                    "once" to S.decisionScopeOnce,
-                                    "task" to S.decisionScopeTask,
-                                    "always" to S.decisionScopeAlways,
-                                ).forEach { (key, label) ->
-                                    FilterChip(
-                                        selected = scope == key,
-                                        onClick = { scope = key },
-                                        label = { Text(label, style = MaterialTheme.typography.labelSmall) },
-                                    )
+                            // 后端特性适配：选项自带粒度语义（Allow once/Allow always 并列或中文「始终」）时
+                            // 隐藏合成 scope 选择器，由选项自身决定生效范围（scope 传 null，hub 按选项推断）；
+                            // 仅粒度中性选项集（devin 风格）显示 once/task/always 选择器。
+                            // scopeLocked（hub 判定授权无法按工具区分，如 dsh 只发 toolCallId）同样隐藏——
+                            // 此时 task/always 会泛化为整会话全类放行，与后端实际不符。
+                            // hub 合成粒度选项（__hub_ 前缀）在场时选择器完全冗余：
+                            // 原生选项点击恒为 once 语义，粒度升级一律走合成按钮
+                            val alwaysRe = remember { Regex("always|始终|总是|一直", RegexOption.IGNORE_CASE) }
+                            val hasSynthetic = item.options.any { (id, _) -> id.startsWith("__hub_") }
+                            val scopeEncoded = item.scopeLocked || hasSynthetic ||
+                                item.options.any { (_, name) -> alwaysRe.containsMatchIn(name) }
+                            val synthLabel: (String, String) -> String = { id, name ->
+                                when (id) {
+                                    "__hub_always_tool__" -> S.decisionAlwaysTool
+                                    "__hub_always_session__" -> S.decisionAlwaysSession
+                                    "__hub_task__" -> S.decisionAllowTask
+                                    else -> name
                                 }
                             }
-                            Spacer(Modifier.height(6.dp))
+                            var scope by remember(item.id) { mutableStateOf("once") }
+                            if (!scopeEncoded) {
+                                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    listOf(
+                                        "once" to S.decisionScopeOnce,
+                                        "task" to S.decisionScopeTask,
+                                        "always" to S.decisionScopeAlways,
+                                    ).forEach { (key, label) ->
+                                        FilterChip(
+                                            selected = scope == key,
+                                            onClick = { scope = key },
+                                            label = { Text(label, style = MaterialTheme.typography.labelSmall) },
+                                        )
+                                    }
+                                }
+                                Spacer(Modifier.height(6.dp))
+                            }
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 item.options.forEach { (id, name) ->
                                     OutlinedButton(
-                                        onClick = { vm.answerDecision(item, id, scope) },
+                                        onClick = { vm.answerDecision(item, id, if (scopeEncoded) null else scope) },
                                         shape = RoundedCornerShape(12.dp),
-                                    ) { Text(name, maxLines = 2, overflow = TextOverflow.Ellipsis) }
+                                    ) { Text(synthLabel(id, name), maxLines = 2, overflow = TextOverflow.Ellipsis) }
                                 }
                             }
                         } else {
@@ -4963,8 +4984,15 @@ private fun DecisionCardBlock(
                             "always" -> S.decisionScopeAlways
                             else -> S.decisionScopeOnce
                         }
+                        // hub 合成粒度选项的已答标签本地化（hub 侧 label 仅为英文兜底）
+                        val answerText = when (item.answerOptionId) {
+                            "__hub_always_tool__" -> S.decisionAlwaysTool
+                            "__hub_always_session__" -> S.decisionAlwaysSession
+                            "__hub_task__" -> S.decisionAllowTask
+                            else -> item.answerLabel ?: ""
+                        }
                         Text(
-                            S.chose.format(item.answerLabel ?: "") +
+                            S.chose.format(answerText) +
                                 (if (item.scope != "once") " · $scopeLabel" else "") +
                                 (if (item.auto) " · ${S.decisionAuto}" else ""),
                             style = MaterialTheme.typography.bodySmall,

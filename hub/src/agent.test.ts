@@ -1229,6 +1229,280 @@ describe("AcpAgent integration (in-memory stream)", () => {
     }
   });
 
+  it("toolCall 无判别字段（dsh-acp 只发 toolCallId）→ scopeLocked 且无 grantKey；可判别时正常登记", async () => {
+    const prevBypass = getPermissionBypass();
+    setPermissionBypass(false);
+    const { agentConn, hub, events } = setup();
+    try {
+      await hub.createSession("/tmp", "s");
+      // dsh-acp 真实形态：toolCall 仅 {toolCallId}，选项为一次性 allow_once/reject_once
+      const respPromise = agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "call-1" },
+          options: [
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      );
+      const ev = await waitFor(() =>
+        events.find((e) => e.method === "decision.request"),
+      );
+      const p = ev!.params as { scopeLocked?: boolean; grantKey?: string; requestId: string };
+      assert.equal(p.scopeLocked, true, "无判别字段时应标记 scopeLocked");
+      assert.equal(p.grantKey, undefined, "无判别字段不落 grantKey，防泛化授权");
+      assert.equal(hub.respondPermission(p.requestId, "allow-once"), true);
+      await respPromise;
+
+      // 可判别 toolCall（kind+title → "execute:bash"）→ grantKey 正常登记，不锁 scope
+      events.length = 0;
+      const respPromise2 = agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-2", kind: "execute", title: "bash" },
+          options: [
+            { optionId: "a", name: "Allow", kind: "allow_once" },
+            { optionId: "r", name: "Deny", kind: "reject_once" },
+          ],
+        },
+      );
+      const ev2 = await waitFor(() =>
+        events.find((e) => e.method === "decision.request"),
+      );
+      const p2 = ev2!.params as { scopeLocked?: boolean; grantKey?: string; requestId: string };
+      assert.equal(p2.scopeLocked, undefined);
+      assert.equal(p2.grantKey, "execute:bash");
+      assert.equal(hub.respondPermission(p2.requestId, "a"), true);
+      await respPromise2;
+    } finally {
+      setPermissionBypass(prevBypass);
+      hub.close();
+      agentConn.close();
+    }
+  });
+
+  it("hub 合成粒度选项注入矩阵：中性补 always+task，原生 always 只补 task，opaque 降级会话级", async () => {
+    const prevBypass = getPermissionBypass();
+    setPermissionBypass(false);
+    const { agentConn, hub, events } = setup();
+    try {
+      await hub.createSession("/tmp", "s");
+      const requestOnce = (toolCall: unknown, options: unknown) =>
+        agentConn.client.request(acp.methods.client.session.requestPermission, {
+          sessionId: "s1",
+          toolCall,
+          options,
+        } as never);
+      const nextCard = async () => {
+        const ev = await waitFor(() => events.find((e) => e.method === "decision.request"));
+        events.length = 0;
+        return ev!.params as { requestId: string; options: { id: string }[] };
+      };
+      const answer = (p: { requestId: string }, id: string) => hub.respondPermission(p.requestId, id);
+
+      // 1. 粒度中性选项 + 可判别 toolCall → 补 __hub_always_tool__ + __hub_task__
+      const r1 = requestOnce(
+        { toolCallId: "t1", kind: "execute", title: "bash" },
+        [
+          { optionId: "yes", name: "Yes", kind: "" },
+          { optionId: "no", name: "No", kind: "" },
+        ],
+      );
+      const c1 = await nextCard();
+      const ids1 = c1.options.map((o) => o.id);
+      assert.ok(ids1.includes("__hub_always_tool__"), "中性选项集应补 per-tool always");
+      assert.ok(ids1.includes("__hub_task__"), "中性选项集应补 task");
+      assert.ok(!ids1.includes("__hub_always_session__"), "可判别时不应降级会话级");
+      answer(c1, "yes");
+      await r1;
+
+      // 2. 原生 always 在场 → 不合成 always，但仍补缺失的 task
+      const r2 = requestOnce(
+        { toolCallId: "t2", kind: "execute", title: "bash" },
+        [
+          { optionId: "a1", name: "Allow once", kind: "allow_once" },
+          { optionId: "a2", name: "Allow always", kind: "allow_always" },
+          { optionId: "rj", name: "Reject", kind: "reject_once" },
+        ],
+      );
+      const c2 = await nextCard();
+      const ids2 = c2.options.map((o) => o.id);
+      assert.ok(!ids2.includes("__hub_always_tool__"), "原生 always 在场时不重复合成");
+      assert.ok(ids2.includes("__hub_task__"), "task 粒度缺失仍补");
+      answer(c2, "a1");
+      await r2;
+
+      // 3. 原生 session 级选项（devin "this session"）→ task 亦不重复合成
+      const r3 = requestOnce(
+        { toolCallId: "t3", kind: "execute", title: "bash" },
+        [
+          { optionId: "y", name: "Yes, allow `npm test` (this session)", kind: "" },
+          { optionId: "n", name: "No", kind: "" },
+        ],
+      );
+      const c3 = await nextCard();
+      const ids3 = c3.options.map((o) => o.id);
+      assert.ok(!ids3.includes("__hub_task__"), "原生 session 级选项在场时 task 不重复合成");
+      assert.ok(ids3.includes("__hub_always_tool__"), "always 仍缺失应补");
+      answer(c3, "y");
+      await r3;
+
+      // 4. opaque toolCall（dsh 只发 toolCallId）→ 降级 __hub_always_session__，无 per-tool 合成
+      const r4 = requestOnce(
+        { toolCallId: "t4" },
+        [
+          { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+          { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+        ],
+      );
+      const c4 = await nextCard();
+      const ids4 = c4.options.map((o) => o.id);
+      assert.ok(ids4.includes("__hub_always_session__"), "opaque 应补会话级 always");
+      assert.ok(!ids4.includes("__hub_always_tool__"), "opaque 无 per-tool always");
+      assert.ok(!ids4.includes("__hub_task__"), "opaque 无 per-tool task");
+      answer(c4, "allow-once");
+      await r4;
+    } finally {
+      setPermissionBypass(prevBypass);
+      hub.close();
+      agentConn.close();
+    }
+  });
+
+  it("会话级通配授权（*）命中：登记后任意请求自动放行", async () => {
+    const prevBypass = getPermissionBypass();
+    setPermissionBypass(false);
+    const { agentConn, hub, events } = setup();
+    try {
+      await hub.createSession("/tmp", "s");
+      hub.grantPermission("s1", "*", "always");
+      const resp = (await agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-wild" },
+          options: [
+            { optionId: "allow-once", name: "Allow once", kind: "allow_once" },
+            { optionId: "reject-once", name: "Reject", kind: "reject_once" },
+          ],
+        },
+      )) as { outcome: { optionId: string } };
+      assert.equal(
+        (resp.outcome as { optionId: string }).optionId,
+        "allow-once",
+        "通配授权命中应自动选 allow",
+      );
+      const ev = await waitFor(() => events.find((e) => e.method === "decision.request"));
+      const p = ev!.params as { auto?: boolean; options: { id: string }[] };
+      assert.equal(p.auto, true, "留痕卡应标 auto");
+      assert.ok(
+        !p.options.some((o) => o.id.startsWith("__hub_")),
+        "auto 留痕卡不含合成选项",
+      );
+    } finally {
+      setPermissionBypass(prevBypass);
+      hub.close();
+      agentConn.close();
+    }
+  });
+
+  it("bypass 自动放行适配中文选项：优先「始终允许」，其次「允许」，绝不选拒绝类", async () => {
+    const prevBypass = getPermissionBypass();
+    setPermissionBypass(true);
+    const { agentConn, hub } = setup();
+    try {
+      await hub.createSession("/tmp", "s");
+      // deepseek 风格中文选项：无 kind 或 kind 为空，label 中文
+      const resp = (await agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-zh", title: "read file" },
+          options: [
+            { optionId: "once", name: "允许一次", kind: "" },
+            { optionId: "always", name: "始终允许", kind: "" },
+            { optionId: "no", name: "拒绝", kind: "" },
+          ],
+        },
+      )) as { outcome: { optionId: string } };
+      assert.equal(
+        (resp.outcome as { optionId: string }).optionId,
+        "always",
+        "bypass 优先选中文「始终允许」",
+      );
+
+      const resp2 = (await agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-zh2", title: "read file 2" },
+          options: [
+            { optionId: "yes", name: "允许", kind: "" },
+            { optionId: "no", name: "拒绝", kind: "" },
+          ],
+        },
+      )) as { outcome: { optionId: string } };
+      assert.equal(
+        (resp2.outcome as { optionId: string }).optionId,
+        "yes",
+        "无 always 选项时退选中文「允许」",
+      );
+
+      // 否定式选项「不允许」含「允许」子串，不得被 allow 匹配误选
+      const resp3 = (await agentConn.client.request(
+        acp.methods.client.session.requestPermission,
+        {
+          sessionId: "s1",
+          toolCall: { toolCallId: "tc-zh3", title: "read file 3" },
+          options: [
+            { optionId: "no", name: "不允许", kind: "" },
+            { optionId: "yes", name: "允许", kind: "" },
+          ],
+        },
+      )) as { outcome: { optionId: string } };
+      assert.equal(
+        (resp3.outcome as { optionId: string }).optionId,
+        "yes",
+        "否定式「不允许」不得被自动放行选中",
+      );
+    } finally {
+      setPermissionBypass(prevBypass);
+      hub.close();
+      agentConn.close();
+    }
+  });
+
+  it("bypass 持久化：persistPermissionBypass 落盘用户选择，裸 setPermissionBypass 不写文件", async () => {
+    const fs = await import("node:fs");
+    const os = await import("node:os");
+    const path = await import("node:path");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "hub-bypass-"));
+    const prevEnv = process.env.HUB_CONFIG_DIR;
+    const prevBypass = getPermissionBypass();
+    process.env.HUB_CONFIG_DIR = tmp;
+    try {
+      const prefPath = path.join(tmp, "permission-bypass.json");
+      setPermissionBypass(true);
+      assert.equal(fs.existsSync(prefPath), false, "内部 setter 不落盘（避免测试/脚本污染用户配置）");
+      const { persistPermissionBypass } = await import("./agent.js");
+      persistPermissionBypass();
+      assert.equal(fs.existsSync(prefPath), true, "RPC 路径持久化落盘");
+      const raw = JSON.parse(fs.readFileSync(prefPath, "utf8"));
+      assert.equal(raw.bypass, true);
+      setPermissionBypass(false);
+      persistPermissionBypass();
+      assert.equal(JSON.parse(fs.readFileSync(prefPath, "utf8")).bypass, false);
+    } finally {
+      setPermissionBypass(prevBypass);
+      if (prevEnv === undefined) delete process.env.HUB_CONFIG_DIR;
+      else process.env.HUB_CONFIG_DIR = prevEnv;
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+
   it("advertised agent auth 不触发预登录：已认证 agent 两次 session/new 零 authenticate", async () => {
     const { hub, agentConn, authCalls, order } = setup({
       authMethods: [

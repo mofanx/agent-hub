@@ -512,6 +512,9 @@ export interface Strings {
   scopeTask: string;
   scopeAlways: string;
   decisionRevoke: string;
+  decisionAlwaysTool: string;
+  decisionAlwaysSession: string;
+  decisionAllowTask: string;
   presenceOnline: string;
   presenceGenerating: string;
   presenceOffline: string;
@@ -1273,6 +1276,9 @@ const zh: Strings = {
   scopeTask: "本次任务",
   scopeAlways: "始终",
   decisionRevoke: "撤销授权",
+  decisionAlwaysTool: "始终允许此类操作",
+  decisionAlwaysSession: "本会话始终允许",
+  decisionAllowTask: "本任务内允许",
   presenceOnline: "在线",
   presenceGenerating: "生成中",
   presenceOffline: "离线",
@@ -2034,6 +2040,9 @@ const en: Strings = {
   scopeTask: "This task",
   scopeAlways: "Always",
   decisionRevoke: "Revoke",
+  decisionAlwaysTool: "Always allow this kind",
+  decisionAlwaysSession: "Always allow in this session",
+  decisionAllowTask: "Allow for this task",
   presenceOnline: "Online",
   presenceGenerating: "Generating",
   presenceOffline: "Offline",

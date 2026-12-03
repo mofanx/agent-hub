@@ -49,8 +49,13 @@ export function SettingsScreen() {
 }
 
 function GeneralSettings() {
-  const { themeMode, lang, sendKey, toggleBypass } = useHubStore();
+  const { themeMode, lang, sendKey, toggleBypass, bypassState, refreshBypass } = useHubStore();
   const S = stringsFor(lang);
+  // 进入设置页查询 hub 端 bypass 当前状态：开关不再是盲操作
+  useEffect(() => {
+    refreshBypass();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
   return (
     <>
       <OutboxPanel />
@@ -112,8 +117,8 @@ function GeneralSettings() {
         <h3>{S.bypassSection}</h3>
         <p className="card-desc">{S.bypassDesc}</p>
         <div className="seg-control">
-          <button onClick={() => toggleBypass("on")}>{S.onLabel}</button>
-          <button onClick={() => toggleBypass("off")}>{S.offLabel}</button>
+          <button className={bypassState === true ? "active" : ""} onClick={() => toggleBypass("on")}>{S.onLabel}</button>
+          <button className={bypassState === false ? "active" : ""} onClick={() => toggleBypass("off")}>{S.offLabel}</button>
         </div>
       </div>
 

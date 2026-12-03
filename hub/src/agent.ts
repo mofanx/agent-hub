@@ -3,9 +3,19 @@ import * as acp from "@agentclientprotocol/sdk";
 import type { Stream } from "@agentclientprotocol/sdk";
 import type { ChildProcess } from "node:child_process";
 import fs from "node:fs";
+import { homedir } from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { logWarn } from "./logger.js";
+import {
+  ALLOW_OPTION_RE,
+  ALWAYS_OPTION_RE,
+  HUB_OPT_ALWAYS_SESSION,
+  HUB_OPT_ALWAYS_TOOL,
+  HUB_OPT_TASK,
+  REJECT_OPTION_RE,
+  TASK_OPTION_RE,
+} from "./decision.js";
 import { safetyFloorVerdict } from "./safety-floor.js";
 import { goalUpdate, type GoalSnapshot } from "./native-goal.js";
 import type { AgentCaps } from "./agent-defs.js";
@@ -215,8 +225,7 @@ export function normalizePermissionParams(raw: unknown): PermissionRequestParams
   };
 }
 
-/** 拒绝类选项：词边界匹配 reject/deny/decline/block/cancel（含 ed/d/led/ing/s 与 _once 类 kind 后缀），un- 前缀（unblock）不误选 */
-const REJECT_OPTION_RE = /(?<![\w-])(?:reject|deny|denied|decline|block|cancel)(?:ed|d|led|ing|s|[_-]\w+)?(?![\w-])/i;
+// 拒绝/允许/始终语义匹配统一走 decision.ts 的共享正则（中英文兼容）
 
 /** 优先选明确的拒绝类选项（kind/name 正则），无则由调用方决定兜底 */
 function rejectOptionOf(options: PermissionOption[]): PermissionOption | undefined {
@@ -318,7 +327,40 @@ const TURN_UPDATE_KINDS = new Set([
 const OUTPUT_CAPTURE_LEN = 800;
 const AUTH_REQUIRED_CODE = acp.RequestError.authRequired().code;
 const METHOD_NOT_FOUND_CODE = -32601;
-let permissionBypass = process.env.HUB_PERMISSION_BYPASS === "1";
+
+/**
+ * permission bypass 持久化：用户在客户端的显式选择优先于 env 初值——
+ * env（HUB_PERMISSION_BYPASS）只在无持久化记录时作首次默认值，
+ * 否则重启后用户已关闭的 bypass 会被 env 静默拉回开，表现为"开关不生效"。
+ * HUB_CONFIG_DIR 可覆盖配置目录（测试用）。
+ */
+function bypassPrefPath(): string {
+  const dir = process.env.HUB_CONFIG_DIR ?? path.join(homedir(), ".config/agent-hub");
+  return path.join(dir, "permission-bypass.json");
+}
+
+function loadPersistedBypass(): boolean | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(bypassPrefPath(), "utf8"));
+    if (typeof raw?.bypass === "boolean") return raw.bypass;
+  } catch {
+    // 文件不存在或损坏时按无记录处理
+  }
+  return null;
+}
+
+let permissionBypass =
+  loadPersistedBypass() ?? process.env.HUB_PERMISSION_BYPASS === "1";
+
+function persistBypass(v: boolean): void {
+  try {
+    const p = bypassPrefPath();
+    fs.mkdirSync(path.dirname(p), { recursive: true });
+    fs.writeFileSync(p, JSON.stringify({ bypass: v, updatedAt: Date.now() }, null, 2));
+  } catch (err) {
+    logWarn("config", `persist permission bypass failed: ${String(err)}`);
+  }
+}
 
 export function sliceTextFile(
   content: string,
@@ -476,6 +518,11 @@ export function setPermissionBypass(v: boolean): void {
   permissionBypass = v;
 }
 
+/** 用户显式切换（RPC 路径）时持久化；测试/内部 setPermissionBypass 不落盘 */
+export function persistPermissionBypass(): void {
+  persistBypass(permissionBypass);
+}
+
 /**
  * permission 授权键：toolCall 的 kind + name/title 首行。
  * 同类请求（同 kind 同工具名）命中 always/task 授权时自动放行。
@@ -508,15 +555,19 @@ export function permissionTitleOf(toolCall: unknown): string {
 
 export type PermissionGrantScope = "task" | "always";
 
-function findAutoAllowOption(options: PermissionOption[]): PermissionOption | undefined {
+export function findAutoAllowOption(options: PermissionOption[]): PermissionOption | undefined {
   // 优先“始终允许”，让 agent 自己下次不再询问
   const always = options.find(
-    (o) => /always/i.test(o.name) || /always/i.test(o.kind),
+    (o) =>
+      (ALWAYS_OPTION_RE.test(o.name) || ALWAYS_OPTION_RE.test(o.kind)) &&
+      !REJECT_OPTION_RE.test(o.name) && !REJECT_OPTION_RE.test(o.kind),
   );
   if (always) return always;
-  // 退而求其次选择任意“允许”选项
+  // 退而求其次选择任意“允许”选项（排除「不允许」等否定式误匹配）
   const allow = options.find(
-    (o) => /allow/i.test(o.name) || /allow/i.test(o.kind),
+    (o) =>
+      (ALLOW_OPTION_RE.test(o.name) || ALLOW_OPTION_RE.test(o.kind)) &&
+      !REJECT_OPTION_RE.test(o.name) && !REJECT_OPTION_RE.test(o.kind),
   );
   if (allow) return allow;
   // 最后兜底：选择第一个非 reject/deny/block 的选项
@@ -554,7 +605,7 @@ export class AcpAgent {
   }
   private pendingPermissions = new Map<
     string,
-    { sessionId: string; optionIds: Set<string>; respond: (optionId: string, outcome?: "answered" | "expired" | "revoked") => void }
+    { sessionId: string; optionIds: Set<string>; respond: (optionId: string, outcome?: "answered" | "expired" | "revoked", displayOptionId?: string) => void }
   >();
   private pendingElicitations = new Map<
     string,
@@ -1027,6 +1078,10 @@ export class AcpAgent {
     this.markTurnAlive(params.sessionId);
     const grantKey = permissionKeyOf(params.toolCall);
     const title = permissionTitleOf(params.toolCall);
+    // grantKey 无工具判别段（形如裸 "other"/"execute"——toolCall 缺 name/title，dsh-acp
+    // 只发 {toolCallId}）时 task/always 授权退化为整会话全类放行：锁定 scope，
+    // 决策卡只展示后端原生选项，不落 grantKey 杜绝误登记。
+    const scopeLocked = !grantKey.includes(":");
 
     // 无可答选项：卡片永远无解，不发卡，立即 fail-closed 收尾（cancelled
     // 是 ACP 标准 outcome，dsh 映射为 'cancelled'，其余 agent 按拒绝处理）
@@ -1043,6 +1098,29 @@ export class AcpAgent {
       label: o.name,
       kind: o.kind,
     }));
+    // 跨后端粒度语义归一：原生选项缺失的粒度由 hub 合成补齐，任何后端的卡片都具备
+    // 完整的 task/always 表达能力——合成 id 在 permission.respond 拦截翻译，绝不回传后端
+    const isRejectish = (o: { name: string; kind: string }) =>
+      REJECT_OPTION_RE.test(o.name) || REJECT_OPTION_RE.test(o.kind);
+    const hasNativeAlways = params.options.some(
+      (o) => (ALWAYS_OPTION_RE.test(o.name) || ALWAYS_OPTION_RE.test(o.kind)) && !isRejectish(o),
+    );
+    const hasNativeTask = params.options.some(
+      (o) =>
+        (TASK_OPTION_RE.test(`${o.kind} ${o.name} ${o.optionId}`)) && !isRejectish(o),
+    );
+    const syntheticOptions: { id: string; label: string; kind: string }[] = [];
+    if (!hasNativeAlways) {
+      // 工具可判别 → 合成 per-tool 始终允许；不可判别（dsh 等）→ 诚实降级为会话级通配
+      syntheticOptions.push(
+        scopeLocked
+          ? { id: HUB_OPT_ALWAYS_SESSION, label: "Always allow in this session", kind: "hub_always_session" }
+          : { id: HUB_OPT_ALWAYS_TOOL, label: "Always allow this kind", kind: "hub_always_tool" },
+      );
+    }
+    if (!hasNativeTask && !scopeLocked) {
+      syntheticOptions.push({ id: HUB_OPT_TASK, label: "Allow for this task", kind: "hub_task" });
+    }
     const emitDecisionRequest = (extra?: {
       grantScope?: PermissionGrantScope;
       auto?: boolean;
@@ -1055,9 +1133,10 @@ export class AcpAgent {
           sessionId: params.sessionId,
           type: "permission",
           title,
-          options: decisionOptions,
+          // auto 留痕卡只记录原生应答；交互卡补齐合成粒度选项
+          options: extra?.auto ? decisionOptions : [...decisionOptions, ...syntheticOptions],
           toolCall: params.toolCall,
-          grantKey,
+          ...(scopeLocked ? { scopeLocked: true } : { grantKey }),
           ...extra,
         },
       });
@@ -1090,7 +1169,9 @@ export class AcpAgent {
     // 决策卡 scope=always/task 授权命中：存在可自动放行的 allow 类选项才
     // 自动应答（落一张已答卡留痕）；找不到时降级为人工决策卡，不得为
     // "always" 授权盲选一个 reject/任意选项
-    const grantScope = this.permissionGrants.get(params.sessionId)?.get(grantKey);
+    // 精确 key 优先，会话级通配 "*"（"本会话始终允许"合成选项登记）兜底
+    const sessionGrants = this.permissionGrants.get(params.sessionId);
+    const grantScope = sessionGrants?.get(grantKey) ?? sessionGrants?.get("*");
     if (grantScope) {
       const chosen = findAutoAllowOption(params.options);
       if (chosen) {
@@ -1153,12 +1234,15 @@ export class AcpAgent {
       this.pendingPermissions.set(requestId, {
         sessionId: params.sessionId,
         optionIds: new Set(params.options.map((o) => o.optionId)),
-        respond: (optionId, outcome = "answered") => {
+        respond: (optionId, outcome = "answered", displayOptionId) => {
           clearTimeout(timer);
           this.pendingPermissions.delete(requestId);
+          // displayOptionId：hub 合成粒度选项应答时卡片展示用户真实点击项，
+          // 而回传后端的是翻译后的原生选项 id
+          const shownId = displayOptionId ?? optionId;
           this.emit({
             method: "decision.resolve",
-            params: { requestId, outcome, ...(optionId ? { optionId } : {}) },
+            params: { requestId, outcome, ...(shownId ? { optionId: shownId } : {}) },
           });
           // 空 optionId（revoke/断连收尾）按 ACP 标准 cancelled 语义回报，
           // 而非伪造一个 selected 空选
@@ -1178,10 +1262,10 @@ export class AcpAgent {
     });
   }
 
-  respondPermission(requestId: string, optionId: string): boolean {
+  respondPermission(requestId: string, optionId: string, displayOptionId?: string): boolean {
     const pending = this.pendingPermissions.get(requestId);
     if (!pending || !optionId.trim() || !pending.optionIds.has(optionId)) return false;
-    pending.respond(optionId);
+    pending.respond(optionId, "answered", displayOptionId);
     return true;
   }
 

@@ -125,6 +125,9 @@ interface Strings {
     val decisionScopeOnce: String
     val decisionScopeTask: String
     val decisionScopeAlways: String
+    val decisionAlwaysTool: String
+    val decisionAlwaysSession: String
+    val decisionAllowTask: String
     val decisionRevoke: String
     val decisionRevokeGrant: String
     val decisionRevoked: String
@@ -814,6 +817,9 @@ object ZhStrings : Strings {
     override val decisionScopeOnce = "仅一次"
     override val decisionScopeTask = "本任务"
     override val decisionScopeAlways = "始终"
+    override val decisionAlwaysTool = "始终允许此类操作"
+    override val decisionAlwaysSession = "本会话始终允许"
+    override val decisionAllowTask = "本任务内允许"
     override val decisionRevoke = "撤销"
     override val decisionRevokeGrant = "撤销授权"
     override val decisionRevoked = "已撤销"
@@ -1533,6 +1539,9 @@ object EnStrings : Strings {
     override val decisionScopeOnce = "Once"
     override val decisionScopeTask = "This task"
     override val decisionScopeAlways = "Always"
+    override val decisionAlwaysTool = "Always allow this kind"
+    override val decisionAlwaysSession = "Always allow in this session"
+    override val decisionAllowTask = "Allow for this task"
     override val decisionRevoke = "Revoke"
     override val decisionRevokeGrant = "Revoke grant"
     override val decisionRevoked = "Revoked"

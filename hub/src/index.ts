@@ -9,6 +9,7 @@ import * as acp from "@agentclientprotocol/sdk";
 import {
   AcpAgent,
   getPermissionBypass,
+  persistPermissionBypass,
   promptDoneInternalOutput,
   setPermissionBypass,
   toPublicHubEvent,
@@ -53,7 +54,8 @@ import { buildProcessMeta, newProcessId, TurnProcessRecorder, type ProcessCardMe
 import { OperationLedger, dedupInflight } from "./op-ledger.js";
 import { createEnsureSessionLive, prewarmTargets } from "./session-live.js";
 import { runClientMessage, clientMessageStatus, clientMessageFlowState } from "./client-messages.js";
-import { DecisionCenter, sweepPendingDecisions, inferOptionScope, isRejectOption, type DecisionScope, type DecisionRequestParams } from "./decision.js";
+import { DecisionCenter, sweepPendingDecisions, inferOptionScope, isRejectOption, isHubSyntheticOption, HUB_OPT_ALWAYS_SESSION, type DecisionScope, type DecisionRequestParams } from "./decision.js";
+import { planSyntheticPermissionRespond } from "./permission-synth.js";
 import { RelevanceFilter } from "./filter.js";
 import { presenceEvents, type PresenceStatus } from "./presence.js";
 import { makeFlowCardSync, sweepOrphanFlowCards as sweepOrphanFlowCardsImpl } from "./flow-card.js";
@@ -1621,7 +1623,11 @@ function onAgentEvent(event: HubEvent): void {
     const option = tracked?.meta.options.find((o) => o.id === p.optionId);
     let scope: DecisionScope | undefined;
     if (p.outcome === "answered" && tracked?.meta.type === "permission") {
-      scope = requestedScope ?? inferOptionScope(option);
+      // scopeLocked 卡（grantKey 无工具判别力）与 hub 合成粒度选项均忽略客户端显式 scope，
+      // 恒按选项自身语义推断（防旧客户端硬编码 once 覆盖合成粒度）
+      scope = tracked.meta.scopeLocked || isHubSyntheticOption(p.optionId)
+        ? inferOptionScope(option)
+        : requestedScope ?? inferOptionScope(option);
       // 授权粒度生效：allow 类选项 + scope≠once → 登记会话级授权（task 随回合清除）
       if (scope !== "once" && !isRejectOption(option) && tracked.meta.grantKey) {
         agentForSession(tracked.meta.sessionId)?.grantPermission(
@@ -3609,6 +3615,40 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       if (rawScope === "once" || rawScope === "task" || rawScope === "always") {
         trackPendingDecisionScope(requestId, rawScope);
       }
+      // hub 合成粒度选项拦截：绝不回传后端——翻译为最佳原生 allow 选项应答，
+      // 并按合成语义登记授权（per-tool grantKey / 会话通配 "*"），展示层保留用户真实点击项
+      if (isHubSyntheticOption(optionId)) {
+        const tracked = decisionCenter.getByRequest(requestId);
+        // 纯函数校验+翻译+授权计划（permission-synth.ts，含 membership 校验——
+        // 伪造 `__hub_always_session__` 对任意卡骗取会话级通配授权会被拒绝）
+        let plan;
+        try {
+          plan = planSyntheticPermissionRespond(tracked?.meta, optionId);
+        } catch (err) {
+          clearPendingDecisionScope(requestId);
+          throw err;
+        }
+        const meta = tracked!.meta;
+        const agent = agentForSession(meta.sessionId);
+        if (!agent) {
+          clearPendingDecisionScope(requestId);
+          throw new Error("agent 未连接");
+        }
+        const ok = agent.respondPermission(requestId, plan.nativeOptionId, optionId);
+        if (!ok) {
+          clearPendingDecisionScope(requestId);
+          throw new Error("unknown, expired, or invalid option for permission request");
+        }
+        // 应答成功后登记授权（per-tool/task 在 decision.resolve 推断路径亦幂等登记；通配 "*" 仅在此）
+        if (plan.grantKey && plan.grantScope) {
+          agent.grantPermission(meta.sessionId, plan.grantKey, plan.grantScope);
+        }
+        logWarn(
+          "permission",
+          `synthetic ${optionId} for ${meta.grantKey ?? "opaque-tool"} in session ${meta.sessionId} -> native "${plan.nativeOptionName}"`,
+        );
+        return { responded: true };
+      }
       const ok = [...agents.values()].some((a) =>
         a.respondPermission(requestId, optionId),
       );
@@ -3632,6 +3672,10 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       // always/task 授权撤销 → 恢复逐次询问
       if (meta.scope !== "once" && meta.grantKey) {
         agent?.revokePermissionGrant(meta.sessionId, meta.grantKey);
+      }
+      // 会话级通配授权（"本会话始终允许"合成选项）随卡撤销
+      if (meta.answer?.optionId === HUB_OPT_ALWAYS_SESSION) {
+        agent?.revokePermissionGrant(meta.sessionId, "*");
       }
       decisionCenter.revoke(decisionId);
       persistState();
@@ -3686,8 +3730,12 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
           raw === 1;
       }
       setPermissionBypass(enabled);
+      persistPermissionBypass();
       logWarn("config", `permission bypass set to ${enabled}`);
       return { bypass: enabled };
+    }
+    case "permission.bypass.get": {
+      return { bypass: getPermissionBypass() };
     }
     case "model.list":
     case "model.refresh": {

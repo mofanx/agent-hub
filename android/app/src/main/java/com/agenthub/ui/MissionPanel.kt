@@ -139,7 +139,17 @@ private fun DecisionBlock(vm: ChatViewModel, S: Strings) {
                                     }
                                 },
                                 enabled = busyId == null,
-                            ) { Text(label) }
+                            ) {
+                                // hub 合成粒度选项按稳定 id 本地化（label 仅为英文兜底）
+                                Text(
+                                    when (oid) {
+                                        "__hub_always_tool__" -> S.decisionAlwaysTool
+                                        "__hub_always_session__" -> S.decisionAlwaysSession
+                                        "__hub_task__" -> S.decisionAllowTask
+                                        else -> label
+                                    }
+                                )
+                            }
                         }
                     }
                 } else {
