@@ -47,6 +47,11 @@ export interface Strings {
   attentionEntryFmt: string;
   notConnected: string;
   connected: string;
+  manualReconnect: string;
+  errorBoundaryTitle: string;
+  errorBoundaryDescription: string;
+  reloadApp: string;
+  globalErrorNoticeFmt: string;
   trayShow: string;
   trayHide: string;
   trayQuit: string;
@@ -235,6 +240,8 @@ export interface Strings {
   themeDark: string;
   clickToConfigHub: string;
   noSavedHubs: string;
+  noAgentSources: string;
+  noRolesYet: string;
   manageHubsTitle: string;
   disconnectCurrent: string;
   busyTag: string;
@@ -361,6 +368,8 @@ export interface Strings {
   loadFailedFmt: string;
   readFailedFmt: string;
   confirmDeleteFileFmt: string;
+  confirmDeleteNamedFmt: string;
+  confirmClearLogs: string;
   renameToPrompt: string;
   projectFiles: string;
   goUpLabel: string;
@@ -415,7 +424,10 @@ export interface Strings {
   startFailed: string;
   localLaunch: string;
   startFailedFmt: string;
+  tokenLabel: string;
+  tokenValueFmt: string;
   copyToken: string;
+  qrCodeAlt: string;
   addRole: string;
   personaLabel: string;
   builtinBadge: string;
@@ -642,7 +654,7 @@ export interface Strings {
   missionGoal: string;
   missionGoalTurnFmt: string;
   missionExecutionModes: Record<string, string>;
-  missionNativeStatuses: Record<string, string>;
+  missionNativeStatuses: Record<string, string> & { active: string; complete: string; cleared: string; unknown: string };
   missionNativeReasons: Record<string, string>;
   missionCriteria: string;
   missionScope: string;
@@ -813,6 +825,11 @@ const zh: Strings = {
   attentionEntryFmt: "待你处理 %d",
   notConnected: "未连接",
   connected: "已连接",
+  manualReconnect: "手动重连",
+  errorBoundaryTitle: "界面出现异常",
+  errorBoundaryDescription: "界面渲染时发生未预期错误。你可以重试当前界面，或重新加载应用。",
+  reloadApp: "重新加载",
+  globalErrorNoticeFmt: "发生未处理错误：%s",
   trayShow: "显示窗口",
   trayHide: "隐藏窗口",
   trayQuit: "退出",
@@ -999,6 +1016,8 @@ const zh: Strings = {
   themeDark: "深色",
   clickToConfigHub: "点击配置 Hub",
   noSavedHubs: "暂无保存的 Hub",
+  noAgentSources: "暂无 Agent 来源，请先添加本地或远程连接。",
+  noRolesYet: "暂无角色，可添加一个带默认工作目录和人设的角色。",
   manageHubsTitle: "添加 / 管理 Hub",
   disconnectCurrent: "断开当前连接",
   busyTag: "执行中",
@@ -1125,6 +1144,8 @@ const zh: Strings = {
   loadFailedFmt: "加载失败：%s",
   readFailedFmt: "读取失败：%s",
   confirmDeleteFileFmt: "确认删除文件？\n%s",
+  confirmDeleteNamedFmt: "确认删除 %s？此操作不可撤销。",
+  confirmClearLogs: "确认清空全部任务日志？",
   renameToPrompt: "重命名为",
   projectFiles: "项目文件",
   goUpLabel: "返回上级",
@@ -1179,7 +1200,10 @@ const zh: Strings = {
   startFailed: "启动失败",
   localLaunch: "本地直接启动",
   startFailedFmt: "启动失败: %s",
+  tokenLabel: "令牌",
+  tokenValueFmt: "令牌：%s",
   copyToken: "复制 Token",
+  qrCodeAlt: "接入二维码",
   addRole: "＋ 添加角色",
   personaLabel: "人设",
   builtinBadge: "内置",
@@ -1580,6 +1604,11 @@ const en: Strings = {
   trayHide: "Hide window",
   trayQuit: "Quit",
   connected: "Connected",
+  manualReconnect: "Reconnect now",
+  errorBoundaryTitle: "Something went wrong",
+  errorBoundaryDescription: "The interface hit an unexpected rendering error. Retry the current view or reload the app.",
+  reloadApp: "Reload",
+  globalErrorNoticeFmt: "Unhandled error: %s",
   permissionRequest: "Tool call",
   modelSwitched: "Switched to %s (%s)",
   modelUnknown: "Unknown model: %s",
@@ -1763,6 +1792,8 @@ const en: Strings = {
   themeDark: "Dark",
   clickToConfigHub: "Click to configure Hub",
   noSavedHubs: "No saved Hubs",
+  noAgentSources: "No agent sources yet. Add a local or remote connection first.",
+  noRolesYet: "No roles yet. Add one with a default directory and persona.",
   manageHubsTitle: "Add / Manage Hubs",
   disconnectCurrent: "Disconnect",
   busyTag: "Running",
@@ -1889,6 +1920,8 @@ const en: Strings = {
   loadFailedFmt: "Load failed: %s",
   readFailedFmt: "Read failed: %s",
   confirmDeleteFileFmt: "Delete this file?\n%s",
+  confirmDeleteNamedFmt: "Delete %s? This cannot be undone.",
+  confirmClearLogs: "Clear all task logs?",
   renameToPrompt: "Rename to",
   projectFiles: "Project files",
   goUpLabel: "Go up",
@@ -1943,7 +1976,10 @@ const en: Strings = {
   startFailed: "Launch failed",
   localLaunch: "Launched locally",
   startFailedFmt: "Launch failed: %s",
+  tokenLabel: "Token",
+  tokenValueFmt: "Token: %s",
   copyToken: "Copy token",
+  qrCodeAlt: "Connection QR code",
   addRole: "＋ Add role",
   personaLabel: "Persona",
   builtinBadge: "builtin",
@@ -2408,4 +2444,8 @@ export function flowMessageHint(phase: string, mode: string, S: Strings): string
           ? ["working"]
           : [];
   return phases.includes(phase) ? S.composeSupplementHint : null;
+}
+
+export function joinDisplayList(lang: string, values: string[]): string {
+  return values.join(lang === "zh" ? "、" : ", ");
 }

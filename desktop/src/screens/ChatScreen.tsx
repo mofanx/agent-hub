@@ -1,4 +1,5 @@
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useShallow } from "zustand/react/shallow";
 import {
   Activity,
   ArrowDown,
@@ -37,9 +38,10 @@ import {
 import { useHubStore, isLiveRoomControl } from "../hub/store";
 import { OutboxPanel } from "../components/OutboxPanel";
 import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionStatusLabel, missionGoalLabel, missionGoalFor, type Strings } from "../hub/strings";
-import type { ArtifactInfo, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
+import type { ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
+import { DRAFT_TEXT_LIMIT, drafts, type Draft } from "../hub/drafts";
 import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
@@ -142,11 +144,21 @@ function sameAuthor(a: string, b: string): boolean {
     a.startsWith(`${b} (`) || b.startsWith(`${a} (`);
 }
 
+type ChatScopeState = Pick<ReturnType<typeof useHubStore.getState>, "currentRoom" | "currentSession" | "currentProfile">;
+function draftScopeFor({ currentRoom, currentSession, currentProfile }: ChatScopeState) {
+  const scope = currentRoom ? `room:${currentRoom.roomId}` : currentSession ? `session:${currentSession.sessionId}` : "";
+  return scope ? JSON.stringify([currentProfile?.address ?? "", scope]) : "";
+}
+
+interface ComposerActions {
+  focus(): void;
+  dismissPopup(): boolean;
+  insertFile(path: string): void;
+}
+
 export function ChatScreen() {
   const store = useHubStore();
   const S = stringsFor(store.lang);
-  const [input, setInput] = useState("");
-  const [cmdOpen, setCmdOpen] = useState(false);
   const [showThought, setShowThought] = useState<Record<string, boolean>>({});
   const toggleThought = useCallback((k: string) => {
     setShowThought((p) => ({ ...p, [k]: !p[k] }));
@@ -160,31 +172,19 @@ export function ChatScreen() {
   const [editingTitle, setEditingTitle] = useState(false);
   const [titleDraft, setTitleDraft] = useState("");
   const [isAtBottom, setIsAtBottom] = useState(true);
-  const [suggestOpen, setSuggestOpen] = useState(true);
-  const [suggestIndex, setSuggestIndex] = useState(0);
   const [lightbox, setLightbox] = useState<{ src: string; name?: string } | null>(null);
   const [sidePanel, setSidePanel] = useState<SidePanelKind>(null);
   const [fileTreeInitialPath, setFileTreeInitialPath] = useState<string | null>(null);
   const [filePreview, setFilePreview] = useState<{ name: string; text?: string; data?: string; mime?: string } | null>(null);
-  const [fileRef, setFileRef] = useState<{
-    query: { at: number; q: string; dir: string; filter: string };
-    candidates: (FileTreeRoot | FileTreeNode)[];
-    loading: boolean;
-  } | null>(null);
-  const [filePickerOpen, setFilePickerOpen] = useState(false);
-  const [replyHelp, setReplyHelp] = useState<{ helpId: string; name: string; taskId: string; question: string } | null>(null);
-  const [helpOpen, setHelpOpen] = useState<Set<string>>(new Set());
-  const [dropActive, setDropActive] = useState(false);
-  const bottomRef = useRef<HTMLDivElement>(null);
   const stickyBottomRef = useRef(true);
   const pageAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number } | null>(null);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scopeIdRef = useRef("");
   const messagesRef = useRef<HTMLDivElement>(null);
-  const inputRef = useRef<HTMLTextAreaElement>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const columnRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<ComposerActions>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const initialScrolledRef = useRef(false);
+  const draftScope = draftScopeFor(store);
 
   const isRoom = !!store.currentRoom;
   const title = (store.currentRoom?.sensitivity === "private" ? "🔒 " : "") +
@@ -194,10 +194,6 @@ export function ChatScreen() {
   const hostName = store.currentRoom?.conductorId
     ? store.sessionName(store.currentRoom.conductorId)
     : null;
-  const isHostAuthor = (author?: string) =>
-    !!hostName && !!author &&
-    (author === hostName || author.startsWith(`${hostName} (`) || author.startsWith(`${hostName}·`));
-
   const renamingRef = useRef(false);
   const submitRename = async () => {
     setEditingTitle(false);
@@ -262,7 +258,7 @@ export function ChatScreen() {
     return store.chatItems
       .map((item, i) => (getItemText(item, S).toLowerCase().includes(q) ? i : -1))
       .filter((i) => i >= 0);
-  }, [searchQuery, store.chatItems]);
+  }, [searchQuery, store.chatItems, S]);
   const chatSearchMatchCount = matchPositions.length;
   const currentMatchIndex = chatSearchMatchIndex >= 0 ? matchPositions[chatSearchMatchIndex] : -1;
 
@@ -289,22 +285,13 @@ export function ChatScreen() {
     if (scrollTimerRef.current) { clearTimeout(scrollTimerRef.current); scrollTimerRef.current = null; }
     setIsAtBottom(true);
     store.refreshBusy();
-    initialScrolledRef.current = false;
-  }, [store.currentRoom?.roomId, store.currentSession?.sessionId]);
+  }, [draftScope, store.refreshBusy]);
 
   useEffect(() => () => {
     if (scrollTimerRef.current) clearTimeout(scrollTimerRef.current);
   }, []);
 
-  scopeIdRef.current = store.currentRoom?.roomId ?? store.currentSession?.sessionId ?? "";
-
-  useEffect(() => {
-    if (store.chatItems.length === 0) return;
-    if (initialScrolledRef.current) return;
-    if (store.historyLoading) return;
-    bottomRef.current?.scrollIntoView({ behavior: "auto" });
-    initialScrolledRef.current = true;
-  }, [store.chatItems.length, store.historyLoading]);
+  scopeIdRef.current = draftScope;
 
   useLayoutEffect(() => {
     const anchor = pageAnchorRef.current;
@@ -317,14 +304,20 @@ export function ChatScreen() {
     if (!store.historyLoading) pageAnchorRef.current = null;
   }, [store.chatItems, store.historyLoading]);
 
-  const lastChatText = (() => {
-    const last = store.chatItems[store.chatItems.length - 1];
-    return last && "text" in last ? last.text : "";
-  })();
-  useEffect(() => {
+  const followBottom = useCallback(() => {
     if (!stickyBottomRef.current || pageAnchorRef.current) return;
-    bottomRef.current?.scrollIntoView({ behavior: "auto" });
-  }, [store.chatItems.length, lastChatText]);
+    const el = messagesRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, []);
+
+  useLayoutEffect(followBottom, [store.chatItems, store.historyLoading, draftScope, followBottom]);
+  useLayoutEffect(() => {
+    if (typeof ResizeObserver === "undefined" || !messagesRef.current || !columnRef.current) return;
+    const observer = new ResizeObserver(followBottom);
+    observer.observe(messagesRef.current);
+    observer.observe(columnRef.current);
+    return () => observer.disconnect();
+  }, [followBottom]);
 
   useEffect(() => {
     if (chatSearchMatchIndex < 0) return;
@@ -388,18 +381,12 @@ export function ChatScreen() {
   }, [store.jumpToAt, store.chatItems.length, store.historyLoading]);
 
   useEffect(() => {
-    if (!store.fileRefToInsert) return;
-    setInput((prev) => `${prev}${store.fileRefToInsert}`);
-    store.clearFileRef();
-    inputRef.current?.focus();
-  }, [store.fileRefToInsert, store, inputRef]);
-
-  useEffect(() => {
     if (searchOpen) searchInputRef.current?.focus();
   }, [searchOpen]);
 
   useEffect(() => {
     const onDocKeyDown = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing) return;
       if ((e.ctrlKey || e.metaKey) && e.shiftKey && e.key.toLowerCase() === "f") {
         e.preventDefault();
         setSidePanel((p) => (p === "files" ? null : "files"));
@@ -410,7 +397,7 @@ export function ChatScreen() {
       }
       if ((e.ctrlKey || e.metaKey) && e.key === "/") {
         e.preventDefault();
-        inputRef.current?.focus();
+        composerRef.current?.focus();
       }
       if (e.key === "Escape") {
         if (lightbox) {
@@ -424,12 +411,8 @@ export function ChatScreen() {
           setSearchOpen(false);
           setInChatSearchQuery("");
           setChatSearchMatchIndex(-1);
-        } else if (suggestOpen) {
+        } else if (composerRef.current?.dismissPopup()) {
           e.preventDefault();
-          setSuggestOpen(false);
-        } else if (cmdOpen) {
-          e.preventDefault();
-          setCmdOpen(false);
         } else {
           e.preventDefault();
           store.backToList();
@@ -438,20 +421,13 @@ export function ChatScreen() {
     };
     document.addEventListener("keydown", onDocKeyDown);
     return () => document.removeEventListener("keydown", onDocKeyDown);
-  }, [searchOpen, suggestOpen, cmdOpen, lightbox, sidePanel, store]);
-
-  useLayoutEffect(() => {
-    const el = inputRef.current;
-    if (!el) return;
-    el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
-  }, [input]);
+  }, [searchOpen, lightbox, sidePanel, store.backToList]);
 
   const scrollToBottom = () => {
     stickyBottomRef.current = true;
     pageAnchorRef.current = null;
     setIsAtBottom(true);
-    bottomRef.current?.scrollIntoView({ behavior: "auto" });
+    followBottom();
   };
 
   const capturePageAnchor = () => {
@@ -498,141 +474,7 @@ export function ChatScreen() {
         if (elNow.scrollTop <= 40) loadEarlier();
       }, 200);
     };
-  }, [store.historyHasMore, store.historyLoading, store.currentRoom, store.currentSession]);
-
-  const mention = useMemo(() => {
-    const at = input.lastIndexOf("@");
-    if (at < 0 || !store.currentRoom) return null;
-    const q = input.slice(at + 1).split(/\s/)[0];
-    if (!q) return null;
-    const members = store.currentRoom.members.filter((m) =>
-      m[1].toLowerCase().startsWith(q.toLowerCase()),
-    );
-    // 集合别名候选：内置 @all/@全员 + 房间自定义别名（hub 侧单层展开）
-    const aliasList = [
-      "all",
-      "全员",
-      ...Object.keys(store.currentRoom.aliases ?? {}),
-    ]
-      .filter((n) => n.toLowerCase().startsWith(q.toLowerCase()))
-      .map((name) => ({
-        name,
-        count: name === "all" || name === "全员"
-          ? store.currentRoom!.members.length
-          : (store.currentRoom!.aliases?.[name]?.length ?? 0),
-      }));
-    if (members.length || aliasList.length) return { at, kind: "member" as const, members, aliases: aliasList };
-    const artifacts = (store.currentArtifacts ?? []).filter((a) =>
-      a.id.toLowerCase().startsWith(q.toLowerCase()) ||
-      (a.alias && a.alias.toLowerCase().startsWith(q.toLowerCase())) ||
-      (a.path && a.path.toLowerCase().includes(q.toLowerCase())) ||
-      a.summary.toLowerCase().includes(q.toLowerCase()),
-    );
-    return artifacts.length ? { at, kind: "artifact" as const, artifacts } : null;
-  }, [input, store.currentRoom, store.currentArtifacts]);
-
-  const slash = useMemo(() => {
-    if (!input.startsWith("/") || /\s/.test(input)) return null;
-    const q = input.slice(1).toLowerCase();
-    return store.slashCommands.filter((c) => c.name.toLowerCase().startsWith(q));
-  }, [input, store.slashCommands]);
-
-  const fileRefQuery = useMemo(() => {
-    const hash = input.lastIndexOf("#");
-    if (hash < 0) return null;
-    const after = input.slice(hash + 1);
-    const stopRe = /[\s，,;；。!！?？\)\]\n]/;
-    const stop = after.search(stopRe);
-    const q = stop >= 0 ? after.slice(0, stop) : after;
-    if (!q) return { at: hash, q: "", dir: "", filter: "" };
-    const slash = q.lastIndexOf("/");
-    if (slash < 0) return { at: hash, q, dir: "", filter: q };
-    if (q.endsWith("/")) return { at: hash, q, dir: q, filter: "" };
-    return { at: hash, q, dir: q.slice(0, slash + 1), filter: q.slice(slash + 1) };
-  }, [input]);
-
-  useEffect(() => {
-    if (!fileRefQuery) {
-      setFileRef(null);
-      return;
-    }
-    let cancelled = false;
-    const t = setTimeout(async () => {
-      const client = store.client;
-      const room = store.currentRoom;
-      const session = store.currentSession;
-      const contextId = room?.roomId ?? session?.sessionId;
-      if (!client || !contextId) {
-        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: false });
-        return;
-      }
-      const isSession = !room;
-      const { dir, filter } = fileRefQuery;
-      const listDir = dir.replace(/\/$/, "");
-      if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: true });
-      try {
-        let candidates: (FileTreeRoot | FileTreeNode)[] = [];
-        if (listDir) {
-          const method = isSession ? "session.file.list" : "room.file.list";
-          const params = isSession ? { sessionId: contextId, path: listDir } : { roomId: contextId, path: listDir };
-          const result = (await client.call(method, params)) as { nodes?: FileTreeNode[] };
-          candidates = result.nodes ?? [];
-        } else {
-          const method = isSession ? "session.file.roots" : "room.file.roots";
-          const params = isSession ? { sessionId: contextId } : { roomId: contextId };
-          const result = (await client.call(method, params)) as { roots?: FileTreeRoot[] };
-          candidates = result.roots ?? [];
-        }
-        const f = filter.toLowerCase();
-        const filtered = f
-          ? candidates.filter((n) => n.name.toLowerCase().startsWith(f) || n.name.toLowerCase().includes(f))
-          : candidates;
-        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: filtered, loading: false });
-      } catch {
-        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: false });
-      }
-    }, 150);
-    return () => {
-      cancelled = true;
-      clearTimeout(t);
-    };
-  }, [fileRefQuery, store.client, store.currentRoom, store.currentSession]);
-
-  const insertMention = (name: string) => {
-    if (!mention) return;
-    const before = input.slice(0, mention.at);
-    setInput(`${before}@${name} `);
-    inputRef.current?.focus();
-  };
-
-  const insertArtifactMention = (artifact: ArtifactInfo) => {
-    if (!mention || mention.kind !== "artifact") return;
-    const before = input.slice(0, mention.at);
-    setInput(`${before}@${artifact.alias ?? artifact.id} `);
-    inputRef.current?.focus();
-  };
-
-  const insertSlash = (name: string) => {
-    setInput(`/${name} `);
-    inputRef.current?.focus();
-  };
-
-  const insertFileRef = (candidate: FileTreeRoot | FileTreeNode) => {
-    if (!fileRef?.query) return;
-    const { at, q } = fileRef.query;
-    const before = input.slice(0, at);
-    const after = input.slice(at + 1 + q.length);
-    const isDir = (candidate as FileTreeNode).kind === "dir";
-    const path = candidate.path + (isDir ? "/" : "");
-    if (isDir) {
-      setInput(`${before}#${path}${after}`);
-      setSuggestOpen(true);
-    } else {
-      setInput(`${before}#${path} ${after}`);
-      setSuggestOpen(false);
-    }
-    inputRef.current?.focus();
-  };
+  }, [store.historyLoading, draftScope]);
 
   const saveBlob = (name: string, blob: Blob) => {
     const url = URL.createObjectURL(blob);
@@ -649,15 +491,16 @@ export function ChatScreen() {
   };
 
   const handleFilePillClick = useCallback(async (ref: string) => {
-    const client = store.client;
-    const room = store.currentRoom;
-    const session = store.currentSession;
+    const current = useHubStore.getState();
+    const { client, currentRoom: room, currentSession: session } = current;
     const contextId = room?.roomId ?? session?.sessionId;
     if (!client || !contextId) return;
+    const scope = draftScopeFor(current);
     const isSession = !room;
     try {
       const params = isSession ? { sessionId: contextId, path: ref } : { roomId: contextId, path: ref };
       const result = (await client.call("file.get", params)) as { text?: string; data?: string; name?: string; mime?: string };
+      if (draftScopeFor(useHubStore.getState()) !== scope) return;
       const name = result.name ?? ref.split("/").pop() ?? "download";
       if (typeof result.text === "string") {
         setFilePreview({ name, text: result.text, mime: result.mime ?? "text/plain" });
@@ -678,54 +521,12 @@ export function ChatScreen() {
         const method = isSession ? "session.file.list" : "room.file.list";
         const params = isSession ? { sessionId: contextId, path: ref } : { roomId: contextId, path: ref };
         await client.call(method, params);
+        if (draftScopeFor(useHubStore.getState()) !== scope) return;
         setFileTreeInitialPath(ref);
         setSidePanel("files");
       } catch {}
     }
-  }, [store.client, store.currentRoom, store.currentSession]);
-
-  useEffect(() => {
-    if (mention || (slash && slash.length > 0) || (fileRef && fileRef.candidates.length > 0)) {
-      setSuggestOpen(true);
-      setSuggestIndex(0);
-    }
-  }, [mention, slash, fileRef]);
-
-  // 点击弹窗外任意位置收起建议菜单（输入变化时由上面的 effect 重新打开）
-  useEffect(() => {
-    if (!suggestOpen) return;
-    const onDown = (e: MouseEvent) => {
-      if ((e.target as HTMLElement).closest(".suggest-popup")) return;
-      setSuggestOpen(false);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [suggestOpen]);
-
-  const insertCommand = (text: string) => {
-    setInput(text);
-    setCmdOpen(false);
-    inputRef.current?.focus();
-  };
-
-  const send = () => {
-    const text = input.trim();
-    if (!text && !store.pendingAttachments.length) return;
-    // 生成中（且无活跃编排可并入）→ 进 follow-up 队列，回合结束后按序发送
-    if (store.deliveryReady && store.isGenerating() && !flowActive &&
-        !(isRoom && isLiveRoomControl(text, replyHelp?.helpId))) {
-      store.queueFollowUp(text, replyHelp?.helpId);
-      setReplyHelp(null);
-      setInput("");
-      return;
-    }
-    if (isRoom) {
-      const accepted = store.sendRoomMessage(text, replyHelp ? { replyTo: replyHelp.helpId } : undefined);
-      if (!accepted) return;
-      setReplyHelp(null);
-    } else { const accepted = store.sendPrompt(text); if (!accepted) return; }
-    setInput("");
-  };
+  }, []);
 
   // 忙→闲转换时冲刷一条队首 follow-up（逐条发送保证顺序）
   const wasBusyRef = useRef(false);
@@ -735,246 +536,12 @@ export function ChatScreen() {
     wasBusyRef.current = busy;
   }, [store.busyIds, store.flow?.phase]);
 
-  const onPickImage = () => fileInputRef.current?.click();
-
-  const handleFileSelect = (path: string) => {
-    setInput(prev => `${prev}#${path} `);
-    inputRef.current?.focus();
-  };
-
-  const ATTACH_MAX_MB = 20;
-  const ATTACH_MAX_BYTES = ATTACH_MAX_MB * 1024 * 1024;
-  const ATTACH_TOTAL_BYTES = 32 * 1024 * 1024;
-  // 图片压缩（与 Android 对称）：长边 ≤2048 + webp q85；gif/svg 跳过；失败/无收益回退原图不阻塞发送
-  const compressImageIfUseful = (f: File): Promise<{ base64: string; mimeType: string; name: string } | null> => {
-    if (!f.type.startsWith("image/") || f.type === "image/gif" || f.type === "image/svg+xml") return Promise.resolve(null);
-    if (f.size <= 2 * 1024 * 1024) return Promise.resolve(null);
-    return new Promise((resolve) => {
-      const url = URL.createObjectURL(f);
-      const img = new Image();
-      img.onload = () => {
-        try {
-          const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
-          if (!longEdge) { URL.revokeObjectURL(url); resolve(null); return; }
-          const scale = longEdge > 2048 ? 2048 / longEdge : 1;
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-          const ctx = canvas.getContext("2d");
-          if (!ctx) { resolve(null); return; }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          URL.revokeObjectURL(url);
-          canvas.toBlob((blob) => {
-            if (!blob || blob.size >= f.size) { resolve(null); return; }
-            const reader = new FileReader();
-            reader.onload = () => {
-              const base64 = String(reader.result ?? "").split(",")[1] ?? "";
-              resolve(base64 ? {
-                base64,
-                mimeType: "image/webp",
-                name: f.name.replace(/\.[^.]+$/, "") + ".webp",
-              } : null);
-            };
-            reader.onerror = () => resolve(null);
-            reader.readAsDataURL(blob);
-          }, "image/webp", 0.85);
-        } catch { resolve(null); }
-      };
-      img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
-      img.src = url;
-    });
-  };
-
-  // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤20MB/个，≤32MB 总，≤5 个
-  const ATTACH_EXT_OK = new Set([...ATTACH_TEXT_EXT,
-    "pdf","png","jpg","jpeg","gif","webp","svg","bmp","mjs","cjs","cs","scala","ps1","bat","r","m","pl"]);
-  const ATTACH_OK = (t: string, name = "") => {
-    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
-    return t.startsWith("image/") || t.startsWith("text/") || t === "application/pdf" ||
-      ATTACH_EXT_OK.has(ext);
-  };
-  // 统一附件入口：file input / 粘贴 / 拖拽共用同一校验+压缩+入列管线
-  const ingestFiles = (files: Iterable<File>) => {
-    const rejected: string[] = [];
-    let accepted = 0;
-    let totalBytes = store.pendingAttachments.reduce((s, a) => s + Math.ceil(a.base64.length * 3 / 4), 0);
-    for (let f of files) {
-      // 粘贴截图等来源的 File 可能无 name——归一化避免压缩重命名产出裸 ".webp"
-      if (!f.name) {
-        const ext = f.type.split("/")[1]?.split(";")[0] || "bin";
-        f = new File([f], `pasted-${Date.now()}.${ext}`, { type: f.type });
-      }
-      // 图片放宽到 64MB 输入硬顶（压缩后执行正式上限）；非图片仍按 20MB 预拒
-      const isImage = f.type.startsWith("image/");
-      const preLimit = isImage ? 64 * 1024 * 1024 : ATTACH_MAX_BYTES;
-      if (!ATTACH_OK(f.type, f.name) || f.size > preLimit ||
-          store.pendingAttachments.length + accepted >= 5) { rejected.push(f.name); continue; }
-      accepted++;
-      void compressImageIfUseful(f).then((compressed) => {
-        const finalSize = compressed ? Math.ceil(compressed.base64.length * 3 / 4) : f.size;
-        if (finalSize > ATTACH_MAX_BYTES || totalBytes + finalSize > ATTACH_TOTAL_BYTES) {
-          (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", f.name).replace("%d", String(ATTACH_MAX_MB)));
-          return;
-        }
-        totalBytes += finalSize;
-        if (compressed) {
-          store.addAttachment({ mimeType: compressed.mimeType, base64: compressed.base64, name: compressed.name });
-        } else {
-          const reader = new FileReader();
-          reader.onload = () => {
-            const base64 = String(reader.result ?? "").split(",")[1] ?? "";
-            if (base64) store.addAttachment({ mimeType: f.type, base64, name: f.name || `pasted-${Date.now()}` });
-          };
-          reader.readAsDataURL(f);
-        }
-      });
-    }
-    if (rejected.length) {
-      (store as unknown as { notify?: (m: string) => void }).notify?.(S.attachRejectedFmt.replace("%s", rejected.join(", ")).replace("%d", String(ATTACH_MAX_MB)));
-    }
-  };
-
-  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files) ingestFiles(e.target.files);
-    e.target.value = "";
-  };
-
-  // 粘贴附件：clipboardData 含文件项时接管（纯文本粘贴不受影响走默认行为）
-  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files: File[] = [];
-    for (const item of Array.from(e.clipboardData.items)) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    }
-    if (!files.length) return;
-    e.preventDefault();
-    ingestFiles(files);
-  };
-
-  // 拖拽附件：文件拖入输入区时接管
-  const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.files.length) return;
-    e.preventDefault();
-    setDropActive(false);
-    ingestFiles(e.dataTransfer.files);
-  };
-  const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
-    if (!e.dataTransfer.types.includes("Files")) return;
-    e.preventDefault();
-    if (!dropActive) setDropActive(true);
-  };
-  const onDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
-    if (e.relatedTarget && (e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
-    setDropActive(false);
-  };
-
-  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    const active = mention || (slash && slash.length > 0) || (fileRef && fileRef.candidates.length > 0);
-    if (active && suggestOpen) {
-      const items = mention
-        ? (mention.kind === "member" ? [...mention.members.map((m) => m[1]), ...mention.aliases.map((a) => a.name)] : mention.artifacts)
-        : slash && slash.length > 0
-          ? slash
-          : fileRef?.candidates ?? [];
-      if (e.key === "ArrowDown") {
-        e.preventDefault();
-        setSuggestIndex((i) => (i + 1) % items.length);
-        return;
-      }
-      if (e.key === "ArrowUp") {
-        e.preventDefault();
-        setSuggestIndex((i) => (i - 1 + items.length) % items.length);
-        return;
-      }
-      if (e.key === "Enter" || e.key === "Tab") {
-        e.preventDefault();
-        if (mention) {
-          if (mention.kind === "member") {
-            const names = [...mention.members.map((m) => m[1]), ...mention.aliases.map((a) => a.name)];
-            insertMention(names[suggestIndex] ?? names[0]);
-          } else {
-            insertArtifactMention(mention.artifacts[suggestIndex] ?? mention.artifacts[0]);
-          }
-        } else if (slash && slash.length > 0) {
-          insertSlash(slash[suggestIndex]?.name ?? slash[0].name);
-        } else if (fileRef && fileRef.candidates.length > 0) {
-          insertFileRef(fileRef.candidates[suggestIndex] ?? fileRef.candidates[0]);
-        }
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setSuggestOpen(false);
-        return;
-      }
-      // 文件引用：→ 进入子目录，← 退出子目录
-      if (fileRef && fileRef.candidates.length > 0) {
-        const el = e.currentTarget;
-        const atEnd = el.selectionStart === el.selectionEnd && el.selectionStart === fileRef.query.at + 1 + fileRef.query.q.length;
-        if (atEnd) {
-          if (e.key === "ArrowRight") {
-            const selected = fileRef.candidates[suggestIndex] ?? fileRef.candidates[0];
-            if ((selected as FileTreeNode).kind === "dir") {
-              e.preventDefault();
-              insertFileRef(selected);
-              return;
-            }
-          }
-          if (e.key === "ArrowLeft" && fileRef.query.dir) {
-            e.preventDefault();
-            const dir = fileRef.query.dir.replace(/\/+$/, "");
-            const parent = dir.slice(0, dir.lastIndexOf("/") + 1);
-            const before = input.slice(0, fileRef.query.at);
-            setInput(`${before}#${parent}`);
-            setSuggestOpen(true);
-            return;
-          }
-        }
-      }
-    }
-    const { sendKey } = useHubStore.getState();
-    if (sendKey === "ctrl-enter") {
-      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
-        e.preventDefault();
-        send();
-      }
-    } else {
-      if (e.key === "Enter" && !e.shiftKey) {
-        e.preventDefault();
-        send();
-      }
-    }
-    if (e.key === "Escape") {
-      setCmdOpen(false);
-    }
-  };
-
   const artifactCount = store.currentArtifacts?.length ?? 0;
   const eventCount = store.currentEvents?.length ?? 0;
   const flowActive = isRoom && !!store.flow &&
     store.flow.phase !== "done" && store.flow.phase !== "awaiting-retry";
   const flowTaskCount = store.flow?.tasks?.length ?? 0;
   const flowCount = flowTaskCount > 0 ? flowTaskCount : (flowActive ? 1 : 0);
-  const pendingUserHelps = flowActive
-    ? (store.flow?.tasks.filter((t) => t.waitingFor === "user") ?? [])
-    : [];
-
-  useEffect(() => {
-    if (
-      replyHelp &&
-      !store.flow?.tasks.some(
-        (t) => t.waitingFor === "user" && t.waitingHelpId === replyHelp.helpId,
-      ) &&
-      !(
-        store.flow?.phase === "awaiting-input" &&
-        store.flow.clarificationId === replyHelp.helpId
-      )
-    ) {
-      setReplyHelp(null);
-    }
-  }, [store.flow, replyHelp]);
   const blackboardCount = store.blackboard?.length ?? 0;
   const newTotal = store.newCounts.artifact + store.newCounts.event + store.newCounts.blackboard;
   const isContextPanel =
@@ -1260,7 +827,7 @@ export function ChatScreen() {
           )}
           <OutboxPanel />
           <div ref={messagesRef} className="chat-messages" onScroll={onMessagesScroll}>
-            <div className="chat-column">
+            <div ref={columnRef} className="chat-column">
               {isRoom && navTarget && navTarget.roomId === store.currentRoom?.roomId && (
                 navTarget.flowId == null ? (
                   <div className="mission-nav-hint">{S.missionNavNoFlow}</div>
@@ -1299,87 +866,20 @@ export function ChatScreen() {
               {store.historyLoading && (
                 <div className="history-loading">{S.loadMoreHistory}</div>
               )}
-              {store.chatItems.map((item, i) => {
-                const isQuoted = store.quote
-                  ? (store.quote[0] === (item.author || S.meLabel) || store.quote[0] === "我") &&
-                    "text" in item &&
-                    item.text.startsWith(store.quote[1])
-                  : false;
-                const prev = i > 0 ? store.chatItems[i - 1] : undefined;
-                const sameDay =
-                  !!prev &&
-                  new Date(item.at ?? 0).toDateString() ===
-                    new Date(prev.at ?? 0).toDateString();
-                const gap = (item.at ?? 0) - (prev?.at ?? 0);
-                const grouped =
-                  sameDay &&
-                  gap >= 0 &&
-                  gap < 120_000 &&
-                  item.kind === prev!.kind &&
-                  sameAuthor(item.author ?? "", prev!.author ?? "") &&
-                  (item.kind === "assistant" || item.kind === "thought");
-                const inTurn = TURN_KINDS.has(item.kind);
-                const prevInTurn = !!prev && TURN_KINDS.has(prev.kind);
-                const nextInTurn =
-                  i < store.chatItems.length - 1 &&
-                  TURN_KINDS.has(store.chatItems[i + 1].kind);
-                const turnPos = !inTurn
-                  ? undefined
-                  : !prevInTurn
-                    ? nextInTurn
-                      ? "head"
-                      : "solo"
-                    : nextInTurn
-                      ? "mid"
-                      : "tail";
-                const dateSep = !prev || !sameDay;
-                return (
-                  <Fragment key={itemKey(item, i)}>
-                    {dateSep && (
-                      <div className="date-sep">
-                        <span>{dateLabel(S, item.at)}</span>
-                      </div>
-                    )}
-                  <ChatMessage
-                    item={item}
-                    index={itemKey(item, i)}
-                    showAuthor={isRoom}
-                    fullWidth={isHostAuthor(item.author)}
-                    grouped={grouped}
-                    turnPos={turnPos}
-                    expanded={showThought[itemKey(item, i)] ?? false}
-                    isQuoted={isQuoted}
-                    onToggleThought={toggleThought}
-                    highlight={inChatSearchQuery}
-                    isCurrentMatch={currentMatchIndex === i}
-                    onImageClick={handleImageClick}
-                    onFilePillClick={handleFilePillClick}
-                  />
-                    {item.kind === "user" && item.sendStatus && (
-                      <div className={`send-status send-status-${item.sendStatus}`}>
-                        {item.sendStatus === "pending" && S.sendStatusPending}
-                        {item.sendStatus === "sending" && S.sendStatusSending}
-                        {item.sendStatus === "sent" && S.sendStatusSent}
-                        {item.sendStatus === "uncertain" && S.sendStatusUncertain}
-                        {item.sendStatus === "failed" && (item.sendError === "context" ? S.sendErrorContext : item.sendError === "expired" ? S.sendErrorExpired : S.sendStatusFailed)}
-                        {item.sendStatus === "dismissed" && S.sendStatusDismissed}
-                        {item.sendStatus === "uncertain" && <span className="send-status-hint">{item.attachmentNames?.length ? S.outboxAttachmentNamesFmt.replace("%s", item.attachmentNames.join(", ")) : (item.attachments?.length ? S.sendAttachmentUncertainHint : S.sendUncertainHint)}</span>}
-                        {(item.sendStatus === "pending" || item.sendStatus === "uncertain") && item.clientMessageId && item.deliveryTracked !== false && (
-                          <button className="link" onClick={() => store.checkOutgoing(item.clientMessageId!)}>{S.checkOutgoing}</button>
-                        )}
-                        {(item.sendStatus === "pending" || item.sendStatus === "failed" || item.sendStatus === "uncertain") && item.clientMessageId && (
-                          <button className="link" onClick={() => {
-                            if (item.sendStatus === "uncertain" && !window.confirm(S.dismissUncertainConfirm)) return;
-                            store.dismissOutgoing(item.clientMessageId!);
-                          }}>{S.dismissOutgoing}</button>
-                        )}
-                      </div>
-                    )}
-
-                  </Fragment>
-                );
-              })}
-              <div ref={bottomRef} />
+              <ChatRows
+                key={draftScope}
+                items={store.chatItems}
+                strings={S}
+                showAuthor={isRoom}
+                hostName={hostName}
+                quote={store.quote}
+                thoughtOpen={showThought}
+                highlight={inChatSearchQuery}
+                currentMatchIndex={currentMatchIndex}
+                onToggleThought={toggleThought}
+                onImageClick={handleImageClick}
+                onFilePillClick={handleFilePillClick}
+              />
             </div>
             {!isAtBottom && (
               <button
@@ -1393,6 +893,722 @@ export function ChatScreen() {
             )}
           </div>
 
+          {draftScope && <Composer key={draftScope} scope={draftScope} actionsRef={composerRef} onImageClick={handleImageClick} />}
+        </div>
+
+        {sidePanel && (
+          <aside className="chat-side">
+            <div className="chat-side-tabs">
+              <button
+                className={`icon-btn ${sidePanel === "files" ? "active" : ""}`}
+                title={S.projectFiles}
+                onClick={() => setSidePanel("files")}
+              >
+                <FolderTree size={14} />
+              </button>
+              {isRoom && (
+                <>
+                  <button
+                    className={`icon-btn ${sidePanel === "flow" ? "active" : ""}`}
+                    title={S.flowCountFmt.replace("%s", String(flowCount))}
+                    disabled={flowCount === 0 && sidePanel !== "flow"}
+                    onClick={() => {
+                      scrollToFlowCard();
+                    }}
+                  >
+                    <ListTodo size={14} />
+                  </button>
+                  <button
+                    className={`icon-btn ${sidePanel === "blackboard" ? "active" : ""}`}
+                    title={S.blackboardCountFmt.replace("%s", String(blackboardCount))}
+                    disabled={blackboardCount === 0 && sidePanel !== "blackboard"}
+                    onClick={() => {
+                      store.clearNewCounts("blackboard");
+                      setSidePanel("blackboard");
+                    }}
+                  >
+                    <NotebookText size={14} />
+                    {store.newCounts.blackboard > 0 && sidePanel !== "blackboard" && (
+                      <span className="new-badge">{store.newCounts.blackboard > 99 ? "99+" : store.newCounts.blackboard}</span>
+                    )}
+                  </button>
+                </>
+              )}
+              <button
+                className={`icon-btn ${sidePanel === "artifact" ? "active" : ""}`}
+                title={S.artifactCountFmt.replace("%s", String(artifactCount))}
+                disabled={artifactCount === 0 && sidePanel !== "artifact"}
+                onClick={() => {
+                  store.clearNewCounts("artifact");
+                  setSidePanel("artifact");
+                }}
+              >
+                <Package size={14} />
+                {store.newCounts.artifact > 0 && sidePanel !== "artifact" && (
+                  <span className="new-badge">{store.newCounts.artifact > 99 ? "99+" : store.newCounts.artifact}</span>
+                )}
+              </button>
+              <button
+                className={`icon-btn ${sidePanel === "event" ? "active" : ""}`}
+                title={S.eventCountFmt.replace("%s", String(eventCount))}
+                disabled={eventCount === 0 && sidePanel !== "event"}
+                onClick={() => {
+                  store.clearNewCounts("event");
+                  setSidePanel("event");
+                }}
+              >
+                <Zap size={14} />
+                {store.newCounts.event > 0 && sidePanel !== "event" && (
+                  <span className="new-badge">{store.newCounts.event > 99 ? "99+" : store.newCounts.event}</span>
+                )}
+              </button>
+              <span className="spacer" />
+              <button className="icon-btn" onClick={() => setSidePanel(null)} title={S.closePanelTitle}>
+                <X size={14} />
+              </button>
+            </div>
+            <div className="chat-side-body">
+              {sidePanel === "files" && store.currentRoom && (
+                <FileTreePanel
+                  contextId={store.currentRoom.roomId}
+                  isSession={false}
+                  onClose={() => setSidePanel(null)}
+                  initialPath={fileTreeInitialPath}
+                  onQuote={(filePath) => {
+                    setSidePanel(null);
+                    composerRef.current?.insertFile(filePath.replace(/\/$/, ""));
+                  }}
+                  onPreview={(file) => setFilePreview(file)}
+                />
+              )}
+              {sidePanel === "files" && !store.currentRoom && store.currentSession && (
+                <FileTreePanel
+                  contextId={store.currentSession.sessionId}
+                  isSession
+                  onClose={() => setSidePanel(null)}
+                  initialPath={fileTreeInitialPath}
+                  onQuote={(filePath) => {
+                    setSidePanel(null);
+                    composerRef.current?.insertFile(filePath.replace(/\/$/, ""));
+                  }}
+                  onPreview={(file) => setFilePreview(file)}
+                />
+              )}
+              {sidePanel === "blackboard" && <BlackboardPanel blackboard={store.blackboard} />}
+              {sidePanel === "artifact" && <ArtifactPanel artifacts={store.currentArtifacts ?? []} minimal />}
+              {sidePanel === "event" && <EventPanel events={store.currentEvents ?? []} minimal />}
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {filePreview && (
+        <div className="dialog-backdrop" onClick={() => setFilePreview(null)}>
+          <div className="dialog file-preview" onClick={(e) => e.stopPropagation()}>
+            <h4>{filePreview.name}</h4>
+            {filePreview.text != null ? (
+              <pre>{filePreview.text}</pre>
+            ) : filePreview.data && filePreview.mime?.startsWith("image/") ? (
+              <img
+                src={`data:${filePreview.mime};base64,${filePreview.data}`}
+                alt={filePreview.name}
+                style={{ maxWidth: "100%", maxHeight: "60vh", objectFit: "contain" }}
+              />
+            ) : (
+              <div className="subtitle">{S.binaryFileLabel}</div>
+            )}
+            <div className="form-row" style={{ justifyContent: "flex-end" }}>
+              <button onClick={() => setFilePreview(null)}>{S.close}</button>
+              {filePreview.text != null && (
+                <button onClick={() => navigator.clipboard.writeText(filePreview.text ?? "").catch(() => {})}>{S.copy}</button>
+              )}
+              <button
+                onClick={() => {
+                  if (filePreview.data) {
+                    const bytes = new Uint8Array(
+                      atob(filePreview.data)
+                        .split("")
+                        .map((c) => c.charCodeAt(0)),
+                    );
+                    const blob = new Blob([bytes], { type: filePreview.mime ?? "application/octet-stream" });
+                    saveBlob(filePreview.name, blob);
+                  } else if (filePreview.text != null) {
+                    saveText(filePreview.name, filePreview.text);
+                  }
+                }}
+              >
+                {S.saveLabel}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {store.showModelPicker && <ModelPicker />}
+
+      {lightbox && (
+        <div className="image-lightbox" onClick={() => setLightbox(null)}>
+          <img src={lightbox.src} alt={lightbox.name} onClick={(e) => e.stopPropagation()} />
+          <button className="lightbox-close" onClick={() => setLightbox(null)}>
+            <X size={16} />
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+const EMPTY_DRAFT: Draft = { text: "", start: 0, end: 0, attachments: [] };
+
+const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
+  scope: string;
+  actionsRef: RefObject<ComposerActions | null>;
+  onImageClick: (src: string, name?: string) => void;
+}) {
+  const store = useHubStore(useShallow((s) => ({
+    lang: s.lang, currentRoom: s.currentRoom, currentSession: s.currentSession, flow: s.flow,
+    currentArtifacts: s.currentArtifacts, client: s.client, fileRefToInsert: s.fileRefToInsert,
+    clearFileRef: s.clearFileRef, slashCommands: s.slashCommands, sessionName: s.sessionName,
+    quote: s.quote, setQuote: s.setQuote, followUps: s.followUps, removeFollowUp: s.removeFollowUp,
+    generating: s.isGenerating(), stopCurrent: s.stopCurrent, sendKey: s.sendKey,
+    missionSupported: s.missionSupported, promoteToMission: s.promoteToMission,
+    defaultCommands: s.defaultCommands, customCommands: s.customCommands,
+    addCommand: s.addCommand, removeCommand: s.removeCommand, skills: s.skills,
+  })));
+  const S = stringsFor(store.lang);
+  const isRoom = !!store.currentRoom;
+  const flowActive = isRoom && !!store.flow &&
+    store.flow.phase !== "done" && store.flow.phase !== "awaiting-retry";
+  const [helpOpen, setHelpOpen] = useState<Set<string>>(new Set());
+  const [initialDraft] = useState(() => drafts.read(scope) ?? EMPTY_DRAFT);
+  const currentDraft = useRef(initialDraft);
+  const [input, setText] = useState(initialDraft.text);
+  const [attachments, setAttachments] = useState(initialDraft.attachments);
+  const [readingFiles, setReadingFiles] = useState(0);
+  const pendingFiles = useRef(0);
+  const fileQueue = useRef(Promise.resolve());
+  const mounted = useRef(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [suggestOpen, setSuggestOpen] = useState(true);
+  const [suggestIndex, setSuggestIndex] = useState(0);
+  const [fileRef, setFileRef] = useState<{
+    query: { at: number; q: string; dir: string; filter: string };
+    candidates: (FileTreeRoot | FileTreeNode)[];
+    loading: boolean;
+  } | null>(null);
+  const [filePickerOpen, setFilePickerOpen] = useState(false);
+  const [replyHelp, setReplyHelp] = useState<{ helpId: string; name: string; taskId: string; question: string } | null>(null);
+  const [dropActive, setDropActive] = useState(false);
+  const inputRef = useRef<HTMLTextAreaElement>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useLayoutEffect(() => {
+    mounted.current = true;
+    drafts.touch(scope);
+    return () => {
+      mounted.current = false;
+      drafts.flush();
+    };
+  }, [scope]);
+
+  const writeDraft = useCallback((next: Draft) => {
+    currentDraft.current = next;
+    drafts.write(scope, next);
+  }, [scope]);
+
+  const setInput = useCallback((value: string | ((prev: string) => string), selection?: [number, number]) => {
+    const prev = currentDraft.current;
+    const text = (typeof value === "string" ? value : value(prev.text)).slice(0, DRAFT_TEXT_LIMIT);
+    const [start, end] = selection ?? [text.length, text.length];
+    writeDraft({ ...prev, text, start, end });
+    setText(text);
+    if (prev.text === text) inputRef.current?.setSelectionRange(start, end);
+  }, [writeDraft]);
+
+  const rememberCaret = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    const prev = currentDraft.current;
+    const { value, selectionStart: start, selectionEnd: end } = e.currentTarget;
+    if (value === prev.text && (start !== prev.start || end !== prev.end)) {
+      writeDraft({ ...prev, start, end });
+    }
+  };
+
+  const changeAttachments = (next: Attachment[]) => {
+    writeDraft({ ...currentDraft.current, attachments: next });
+    setAttachments(next);
+  };
+
+  useEffect(() => {
+    const fileRef = useHubStore.getState().fileRefToInsert;
+    if (!fileRef || draftScopeFor(useHubStore.getState()) !== scope) return;
+    setInput((prev) => `${prev}${fileRef}`);
+    store.clearFileRef();
+    inputRef.current?.focus();
+  }, [scope, setInput, store.fileRefToInsert, store.clearFileRef]);
+
+  useLayoutEffect(() => {
+    const el = inputRef.current;
+    if (!el) return;
+    el.style.height = "auto";
+    el.style.height = `${Math.min(el.scrollHeight, 160)}px`;
+    const { start, end } = currentDraft.current;
+    if (el.selectionStart !== start || el.selectionEnd !== end) el.setSelectionRange(start, end);
+  }, [input]);
+
+  const mention = useMemo(() => {
+    const at = input.lastIndexOf("@");
+    if (at < 0 || !store.currentRoom) return null;
+    const q = input.slice(at + 1).split(/\s/)[0];
+    if (!q) return null;
+    const members = store.currentRoom.members.filter((m) =>
+      m[1].toLowerCase().startsWith(q.toLowerCase()),
+    );
+    // 集合别名候选：内置 @all/@全员 + 房间自定义别名（hub 侧单层展开）
+    const aliasList = [
+      "all",
+      "全员",
+      ...Object.keys(store.currentRoom.aliases ?? {}),
+    ]
+      .filter((n) => n.toLowerCase().startsWith(q.toLowerCase()))
+      .map((name) => ({
+        name,
+        count: name === "all" || name === "全员"
+          ? store.currentRoom!.members.length
+          : (store.currentRoom!.aliases?.[name]?.length ?? 0),
+      }));
+    if (members.length || aliasList.length) return { at, kind: "member" as const, members, aliases: aliasList };
+    const artifacts = (store.currentArtifacts ?? []).filter((a) =>
+      a.id.toLowerCase().startsWith(q.toLowerCase()) ||
+      (a.alias && a.alias.toLowerCase().startsWith(q.toLowerCase())) ||
+      (a.path && a.path.toLowerCase().includes(q.toLowerCase())) ||
+      a.summary.toLowerCase().includes(q.toLowerCase()),
+    );
+    return artifacts.length ? { at, kind: "artifact" as const, artifacts } : null;
+  }, [input, store.currentRoom, store.currentArtifacts]);
+
+  const slash = useMemo(() => {
+    if (!input.startsWith("/") || /\s/.test(input)) return null;
+    const q = input.slice(1).toLowerCase();
+    return store.slashCommands.filter((c) => c.name.toLowerCase().startsWith(q));
+  }, [input, store.slashCommands]);
+
+  const fileRefQuery = useMemo(() => {
+    const hash = input.lastIndexOf("#");
+    if (hash < 0) return null;
+    const after = input.slice(hash + 1);
+    const stopRe = /[\s，,;；。!！?？\)\]\n]/;
+    const stop = after.search(stopRe);
+    const q = stop >= 0 ? after.slice(0, stop) : after;
+    if (!q) return { at: hash, q: "", dir: "", filter: "" };
+    const slash = q.lastIndexOf("/");
+    if (slash < 0) return { at: hash, q, dir: "", filter: q };
+    if (q.endsWith("/")) return { at: hash, q, dir: q, filter: "" };
+    return { at: hash, q, dir: q.slice(0, slash + 1), filter: q.slice(slash + 1) };
+  }, [input]);
+
+  useEffect(() => {
+    if (!fileRefQuery) {
+      setFileRef(null);
+      return;
+    }
+    let cancelled = false;
+    const t = setTimeout(async () => {
+      const client = store.client;
+      const room = store.currentRoom;
+      const session = store.currentSession;
+      const contextId = room?.roomId ?? session?.sessionId;
+      if (!client || !contextId) {
+        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: false });
+        return;
+      }
+      const isSession = !room;
+      const { dir, filter } = fileRefQuery;
+      const listDir = dir.replace(/\/$/, "");
+      if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: true });
+      try {
+        let candidates: (FileTreeRoot | FileTreeNode)[] = [];
+        if (listDir) {
+          const method = isSession ? "session.file.list" : "room.file.list";
+          const params = isSession ? { sessionId: contextId, path: listDir } : { roomId: contextId, path: listDir };
+          const result = (await client.call(method, params)) as { nodes?: FileTreeNode[] };
+          candidates = result.nodes ?? [];
+        } else {
+          const method = isSession ? "session.file.roots" : "room.file.roots";
+          const params = isSession ? { sessionId: contextId } : { roomId: contextId };
+          const result = (await client.call(method, params)) as { roots?: FileTreeRoot[] };
+          candidates = result.roots ?? [];
+        }
+        const f = filter.toLowerCase();
+        const filtered = f
+          ? candidates.filter((n) => n.name.toLowerCase().startsWith(f) || n.name.toLowerCase().includes(f))
+          : candidates;
+        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: filtered, loading: false });
+      } catch {
+        if (!cancelled) setFileRef({ query: fileRefQuery, candidates: [], loading: false });
+      }
+    }, 150);
+    return () => {
+      cancelled = true;
+      clearTimeout(t);
+    };
+  }, [fileRefQuery, store.client, store.currentRoom, store.currentSession]);
+
+  const insertMention = (name: string) => {
+    if (!mention) return;
+    const before = input.slice(0, mention.at);
+    setInput(`${before}@${name} `);
+    inputRef.current?.focus();
+  };
+
+  const insertArtifactMention = (artifact: ArtifactInfo) => {
+    if (!mention || mention.kind !== "artifact") return;
+    const before = input.slice(0, mention.at);
+    setInput(`${before}@${artifact.alias ?? artifact.id} `);
+    inputRef.current?.focus();
+  };
+
+  const insertSlash = (name: string) => {
+    setInput(`/${name} `);
+    inputRef.current?.focus();
+  };
+
+  const insertFileRef = (candidate: FileTreeRoot | FileTreeNode) => {
+    if (!fileRef?.query) return;
+    const { at, q } = fileRef.query;
+    const before = input.slice(0, at);
+    const after = input.slice(at + 1 + q.length);
+    const isDir = (candidate as FileTreeNode).kind === "dir";
+    const path = candidate.path + (isDir ? "/" : "");
+    if (isDir) {
+      setInput(`${before}#${path}${after}`);
+      setSuggestOpen(true);
+    } else {
+      setInput(`${before}#${path} ${after}`);
+      setSuggestOpen(false);
+    }
+    inputRef.current?.focus();
+  };
+
+  useEffect(() => {
+    if (mention || (slash && slash.length > 0) || (fileRef && fileRef.candidates.length > 0)) {
+      setSuggestOpen(true);
+      setSuggestIndex(0);
+    }
+  }, [mention, slash, fileRef]);
+
+  // 点击弹窗外任意位置收起建议菜单（输入变化时由上面的 effect 重新打开）
+  useEffect(() => {
+    if (!suggestOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if ((e.target as HTMLElement).closest(".suggest-popup")) return;
+      setSuggestOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [suggestOpen]);
+
+  const insertCommand = (text: string) => {
+    setInput(text);
+    setCmdOpen(false);
+    inputRef.current?.focus();
+  };
+
+  const send = () => {
+    const current = useHubStore.getState();
+    if (draftScopeFor(current) !== scope || pendingFiles.current) return;
+    const { text: raw, attachments: atts } = currentDraft.current;
+    const text = raw.trim();
+    if (!text && !atts.length) return;
+    const replyTo = replyHelp?.helpId;
+    const queued = current.deliveryReady && current.isGenerating() && !flowActive &&
+      !text.startsWith("/") && !(isRoom && isLiveRoomControl(text, replyTo));
+    const accepted = drafts.acceptSend(scope, () => {
+      if (!queued) {
+        return isRoom
+          ? current.sendRoomMessage(text, { replyTo, atts })
+          : current.sendPrompt(text, undefined, atts);
+      }
+      if (atts.length) useHubStore.setState({ pendingAttachments: atts });
+      try {
+        current.queueFollowUp(text, replyTo);
+        return useHubStore.getState().followUps.length > current.followUps.length;
+      } finally {
+        if (atts.length && useHubStore.getState().pendingAttachments === atts) current.clearAttachments();
+      }
+    });
+    if (!accepted) return;
+    currentDraft.current = EMPTY_DRAFT;
+    setText("");
+    setAttachments(EMPTY_DRAFT.attachments);
+    setReplyHelp(null);
+  };
+
+  const onPickImage = () => fileInputRef.current?.click();
+
+  const handleFileSelect = useCallback((path: string) => {
+    if (draftScopeFor(useHubStore.getState()) !== scope) return;
+    setInput(prev => `${prev}#${path} `);
+    inputRef.current?.focus();
+  }, [scope, setInput]);
+
+  const hasSuggestions = !!(mention || slash?.length || fileRef?.candidates.length);
+  useImperativeHandle(actionsRef, () => ({
+    focus: () => inputRef.current?.focus(),
+    insertFile: handleFileSelect,
+    dismissPopup() {
+      if (suggestOpen && hasSuggestions) { setSuggestOpen(false); return true; }
+      if (cmdOpen) { setCmdOpen(false); return true; }
+      return false;
+    },
+  }), [actionsRef, cmdOpen, handleFileSelect, hasSuggestions, suggestOpen]);
+
+  const ATTACH_MAX_MB = 20;
+  const ATTACH_MAX_BYTES = ATTACH_MAX_MB * 1024 * 1024;
+  const ATTACH_TOTAL_BYTES = 32 * 1024 * 1024;
+  // 图片压缩（与 Android 对称）：长边 ≤2048 + webp q85；gif/svg 跳过；失败/无收益回退原图不阻塞发送
+  const compressImageIfUseful = (f: File): Promise<{ base64: string; mimeType: string; name: string } | null> => {
+    if (!f.type.startsWith("image/") || f.type === "image/gif" || f.type === "image/svg+xml") return Promise.resolve(null);
+    if (f.size <= 2 * 1024 * 1024) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const url = URL.createObjectURL(f);
+      const img = new Image();
+      img.onload = () => {
+        try {
+          const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+          if (!longEdge) { resolve(null); return; }
+          const scale = longEdge > 2048 ? 2048 / longEdge : 1;
+          const canvas = document.createElement("canvas");
+          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
+          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
+          const ctx = canvas.getContext("2d");
+          if (!ctx) { resolve(null); return; }
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          canvas.toBlob((blob) => {
+            if (!blob || blob.size >= f.size) { resolve(null); return; }
+            const reader = new FileReader();
+            reader.onload = () => {
+              const base64 = String(reader.result ?? "").split(",")[1] ?? "";
+              resolve(base64 ? {
+                base64,
+                mimeType: "image/webp",
+                name: f.name.replace(/\.[^.]+$/, "") + ".webp",
+              } : null);
+            };
+            reader.onerror = reader.onabort = () => resolve(null);
+            reader.readAsDataURL(blob);
+          }, "image/webp", 0.85);
+        } catch { resolve(null); } finally { URL.revokeObjectURL(url); }
+      };
+      img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+      img.src = url;
+    });
+  };
+
+  // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤20MB/个，≤32MB 总，≤5 个
+  const ATTACH_EXT_OK = new Set([...ATTACH_TEXT_EXT,
+    "pdf","png","jpg","jpeg","gif","webp","svg","bmp","mjs","cjs","cs","scala","ps1","bat","r","m","pl"]);
+  const ATTACH_OK = (t: string, name = "") => {
+    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
+    return t.startsWith("image/") || t.startsWith("text/") || t === "application/pdf" ||
+      ATTACH_EXT_OK.has(ext);
+  };
+  // 统一附件入口：file input / 粘贴 / 拖拽共用同一校验+压缩+入列管线
+  const ingestFiles = (files: Iterable<File>) => {
+    const rejected: string[] = [];
+    const accepted: File[] = [];
+    const canApply = () => mounted.current && draftScopeFor(useHubStore.getState()) === scope;
+    const notifyRejected = (names: string[]) => {
+      (useHubStore.getState() as { notify?: (m: string) => void }).notify?.(
+        S.attachRejectedFmt.replace("%s", names.join(", ")).replace("%d", String(ATTACH_MAX_MB)),
+      );
+    };
+    const bytes = (attachment: Attachment) => Math.ceil(attachment.base64.length * 3 / 4);
+    for (let f of files) {
+      // 粘贴截图等来源的 File 可能无 name——归一化避免压缩重命名产出裸 ".webp"
+      if (!f.name) {
+        const ext = f.type.split("/")[1]?.split(";")[0] || "bin";
+        f = new File([f], `pasted-${Date.now()}.${ext}`, { type: f.type });
+      }
+      // 图片放宽到 64MB 输入硬顶（压缩后执行正式上限）；非图片仍按 20MB 预拒
+      const isImage = f.type.startsWith("image/");
+      const preLimit = isImage ? 64 * 1024 * 1024 : ATTACH_MAX_BYTES;
+      if (!ATTACH_OK(f.type, f.name) || f.size > preLimit ||
+          currentDraft.current.attachments.length + pendingFiles.current + accepted.length >= 5) {
+        rejected.push(f.name);
+        continue;
+      }
+      accepted.push(f);
+    }
+    if (rejected.length) notifyRejected(rejected);
+    if (!accepted.length) return;
+    pendingFiles.current += accepted.length;
+    setReadingFiles(pendingFiles.current);
+    fileQueue.current = fileQueue.current.then(async () => {
+      for (const f of accepted) {
+        if (!canApply()) break;
+        try {
+          const compressed = await compressImageIfUseful(f);
+          if (!canApply()) break;
+          const finalSize = compressed ? bytes(compressed) : f.size;
+          const used = currentDraft.current.attachments.reduce((sum, a) => sum + bytes(a), 0);
+          if (finalSize > ATTACH_MAX_BYTES || used + finalSize > ATTACH_TOTAL_BYTES) {
+            notifyRejected([f.name]);
+            continue;
+          }
+          const attachment = compressed ?? await new Promise<Attachment>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve({
+              mimeType: f.type, base64: String(reader.result ?? "").split(",")[1] ?? "", name: f.name,
+            });
+            reader.onerror = reader.onabort = reject;
+            reader.readAsDataURL(f);
+          });
+          if (canApply() && attachment.base64) changeAttachments([...currentDraft.current.attachments, attachment]);
+        } catch {
+          if (canApply()) notifyRejected([f.name]);
+        } finally {
+          pendingFiles.current--;
+          if (canApply()) setReadingFiles(pendingFiles.current);
+        }
+      }
+    });
+  };
+
+  const onFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
+    if (e.target.files) ingestFiles(e.target.files);
+    e.target.value = "";
+  };
+
+  // 粘贴附件：clipboardData 含文件项时接管（纯文本粘贴不受影响走默认行为）
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files: File[] = [];
+    for (const item of Array.from(e.clipboardData.items)) {
+      if (item.kind === "file") {
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    }
+    if (!files.length) return;
+    e.preventDefault();
+    ingestFiles(files);
+  };
+
+  // 拖拽附件：文件拖入输入区时接管
+  const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.files.length) return;
+    e.preventDefault();
+    setDropActive(false);
+    ingestFiles(e.dataTransfer.files);
+  };
+  const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    if (!dropActive) setDropActive(true);
+  };
+  const onDragLeave = (e: React.DragEvent<HTMLDivElement>) => {
+    if (e.relatedTarget && (e.currentTarget as HTMLElement).contains(e.relatedTarget as Node)) return;
+    setDropActive(false);
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+    const active = mention || (slash && slash.length > 0) || (fileRef && fileRef.candidates.length > 0);
+    if (active && suggestOpen) {
+      const items = mention
+        ? (mention.kind === "member" ? [...mention.members.map((m) => m[1]), ...mention.aliases.map((a) => a.name)] : mention.artifacts)
+        : slash && slash.length > 0
+          ? slash
+          : fileRef?.candidates ?? [];
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setSuggestIndex((i) => (i + 1) % items.length);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setSuggestIndex((i) => (i - 1 + items.length) % items.length);
+        return;
+      }
+      if (e.key === "Enter" || e.key === "Tab") {
+        e.preventDefault();
+        if (mention) {
+          if (mention.kind === "member") {
+            const names = [...mention.members.map((m) => m[1]), ...mention.aliases.map((a) => a.name)];
+            insertMention(names[suggestIndex] ?? names[0]);
+          } else {
+            insertArtifactMention(mention.artifacts[suggestIndex] ?? mention.artifacts[0]);
+          }
+        } else if (slash && slash.length > 0) {
+          insertSlash(slash[suggestIndex]?.name ?? slash[0].name);
+        } else if (fileRef && fileRef.candidates.length > 0) {
+          insertFileRef(fileRef.candidates[suggestIndex] ?? fileRef.candidates[0]);
+        }
+        return;
+      }
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setSuggestOpen(false);
+        return;
+      }
+      // 文件引用：→ 进入子目录，← 退出子目录
+      if (fileRef && fileRef.candidates.length > 0) {
+        const el = e.currentTarget;
+        const atEnd = el.selectionStart === el.selectionEnd && el.selectionStart === fileRef.query.at + 1 + fileRef.query.q.length;
+        if (atEnd) {
+          if (e.key === "ArrowRight") {
+            const selected = fileRef.candidates[suggestIndex] ?? fileRef.candidates[0];
+            if ((selected as FileTreeNode).kind === "dir") {
+              e.preventDefault();
+              insertFileRef(selected);
+              return;
+            }
+          }
+          if (e.key === "ArrowLeft" && fileRef.query.dir) {
+            e.preventDefault();
+            const dir = fileRef.query.dir.replace(/\/+$/, "");
+            const parent = dir.slice(0, dir.lastIndexOf("/") + 1);
+            const before = input.slice(0, fileRef.query.at);
+            setInput(`${before}#${parent}`);
+            setSuggestOpen(true);
+            return;
+          }
+        }
+      }
+    }
+    const { sendKey } = useHubStore.getState();
+    if (sendKey === "ctrl-enter") {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        send();
+      }
+    } else {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        send();
+      }
+    }
+  };
+
+  const pendingUserHelps = flowActive
+    ? (store.flow?.tasks.filter((t) => t.waitingFor === "user") ?? [])
+    : [];
+
+  useEffect(() => {
+    if (
+      replyHelp &&
+      !store.flow?.tasks.some(
+        (t) => t.waitingFor === "user" && t.waitingHelpId === replyHelp.helpId,
+      ) &&
+      !(
+        store.flow?.phase === "awaiting-input" &&
+        store.flow.clarificationId === replyHelp.helpId
+      )
+    ) {
+      setReplyHelp(null);
+    }
+  }, [store.flow, replyHelp]);
+  return (
+    <>
           <div className="compose-wrap">
             {(() => {
               const hint =
@@ -1497,17 +1713,19 @@ export function ChatScreen() {
             )}
 
             <div className="compose">
-              {store.pendingAttachments.length > 0 && (
+              {attachments.length > 0 && (
                 <div className="attachments-bar">
-                  {store.pendingAttachments.map((a, i) => (
+                  {attachments.map((a, i) => (
                     <span key={i} className="attachment-chip">
                       <img
                         src={`data:${a.mimeType};base64,${a.base64}`}
                         alt=""
-                        onClick={() => setLightbox({ src: `data:${a.mimeType};base64,${a.base64}`, name: a.name })}
+                        onClick={() => onImageClick(`data:${a.mimeType};base64,${a.base64}`, a.name)}
                       />
                       {a.name}
-                      <button className="icon-btn" style={{ width: "1.3rem", height: "1.3rem" }} onClick={() => store.removeAttachment(a)}>
+                      <button className="icon-btn" style={{ width: "1.3rem", height: "1.3rem" }} onClick={() =>
+                        changeAttachments(currentDraft.current.attachments.filter((attachment) => attachment !== a))
+                      }>
                         <X size={11} />
                       </button>
                     </span>
@@ -1550,7 +1768,13 @@ export function ChatScreen() {
             <textarea
               ref={inputRef}
               value={input}
-              onChange={(e) => setInput(e.currentTarget.value)}
+              maxLength={DRAFT_TEXT_LIMIT}
+              onChange={(e) => {
+                const el = e.currentTarget;
+                setInput(el.value, [el.selectionStart, el.selectionEnd]);
+              }}
+              onSelect={rememberCaret}
+              onBlur={rememberCaret}
               onKeyDown={onKeyDown}
               onPaste={onPaste}
               placeholder={
@@ -1676,13 +1900,13 @@ export function ChatScreen() {
             )}
           </div>
 
-              {store.isGenerating() ? (
+              {store.generating ? (
                 <>
                   {/* 生成中仍可发送：flow 活跃时并入编排，否则排入 follow-up 队列 */}
                   <button
                     className="send-btn"
                     onClick={send}
-                    disabled={!input.trim() && !store.pendingAttachments.length}
+                    disabled={!!readingFiles || (!input.trim() && !attachments.length)}
                     title={
                       flowActive
                         ? S.sendMergeTitleFmt.replace("%s", store.sendKey === "ctrl-enter" ? "Ctrl+Enter" : "Enter")
@@ -1703,7 +1927,7 @@ export function ChatScreen() {
                 <button
                   className="send-btn"
                   onClick={send}
-                  disabled={!input.trim() && !store.pendingAttachments.length}
+                  disabled={!!readingFiles || (!input.trim() && !attachments.length)}
                   title={S.sendTitleFmt.replace("%s", store.sendKey === "ctrl-enter" ? "Ctrl+Enter" : "Enter")}
                 >
                   <ArrowUp size={16} />
@@ -1774,177 +1998,119 @@ export function ChatScreen() {
               </div>
             </div>
           </div>
-        </div>
-
-        {sidePanel && (
-          <aside className="chat-side">
-            <div className="chat-side-tabs">
-              <button
-                className={`icon-btn ${sidePanel === "files" ? "active" : ""}`}
-                title={S.projectFiles}
-                onClick={() => setSidePanel("files")}
-              >
-                <FolderTree size={14} />
-              </button>
-              {isRoom && (
-                <>
-                  <button
-                    className={`icon-btn ${sidePanel === "flow" ? "active" : ""}`}
-                    title={S.flowCountFmt.replace("%s", String(flowCount))}
-                    disabled={flowCount === 0 && sidePanel !== "flow"}
-                    onClick={() => {
-                      scrollToFlowCard();
-                    }}
-                  >
-                    <ListTodo size={14} />
-                  </button>
-                  <button
-                    className={`icon-btn ${sidePanel === "blackboard" ? "active" : ""}`}
-                    title={S.blackboardCountFmt.replace("%s", String(blackboardCount))}
-                    disabled={blackboardCount === 0 && sidePanel !== "blackboard"}
-                    onClick={() => {
-                      store.clearNewCounts("blackboard");
-                      setSidePanel("blackboard");
-                    }}
-                  >
-                    <NotebookText size={14} />
-                    {store.newCounts.blackboard > 0 && sidePanel !== "blackboard" && (
-                      <span className="new-badge">{store.newCounts.blackboard > 99 ? "99+" : store.newCounts.blackboard}</span>
-                    )}
-                  </button>
-                </>
-              )}
-              <button
-                className={`icon-btn ${sidePanel === "artifact" ? "active" : ""}`}
-                title={S.artifactCountFmt.replace("%s", String(artifactCount))}
-                disabled={artifactCount === 0 && sidePanel !== "artifact"}
-                onClick={() => {
-                  store.clearNewCounts("artifact");
-                  setSidePanel("artifact");
-                }}
-              >
-                <Package size={14} />
-                {store.newCounts.artifact > 0 && sidePanel !== "artifact" && (
-                  <span className="new-badge">{store.newCounts.artifact > 99 ? "99+" : store.newCounts.artifact}</span>
-                )}
-              </button>
-              <button
-                className={`icon-btn ${sidePanel === "event" ? "active" : ""}`}
-                title={S.eventCountFmt.replace("%s", String(eventCount))}
-                disabled={eventCount === 0 && sidePanel !== "event"}
-                onClick={() => {
-                  store.clearNewCounts("event");
-                  setSidePanel("event");
-                }}
-              >
-                <Zap size={14} />
-                {store.newCounts.event > 0 && sidePanel !== "event" && (
-                  <span className="new-badge">{store.newCounts.event > 99 ? "99+" : store.newCounts.event}</span>
-                )}
-              </button>
-              <span className="spacer" />
-              <button className="icon-btn" onClick={() => setSidePanel(null)} title={S.closePanelTitle}>
-                <X size={14} />
-              </button>
-            </div>
-            <div className="chat-side-body">
-              {sidePanel === "files" && store.currentRoom && (
-                <FileTreePanel
-                  contextId={store.currentRoom.roomId}
-                  isSession={false}
-                  onClose={() => setSidePanel(null)}
-                  initialPath={fileTreeInitialPath}
-                  onQuote={(filePath) => {
-                    setSidePanel(null);
-                    setInput((prev) => `${prev}#${filePath.endsWith("/") ? filePath.slice(0, -1) : filePath} `);
-                    inputRef.current?.focus();
-                  }}
-                  onPreview={(file) => setFilePreview(file)}
-                />
-              )}
-              {sidePanel === "files" && !store.currentRoom && store.currentSession && (
-                <FileTreePanel
-                  contextId={store.currentSession.sessionId}
-                  isSession
-                  onClose={() => setSidePanel(null)}
-                  initialPath={fileTreeInitialPath}
-                  onQuote={(filePath) => {
-                    setSidePanel(null);
-                    setInput((prev) => `${prev}#${filePath.endsWith("/") ? filePath.slice(0, -1) : filePath} `);
-                    inputRef.current?.focus();
-                  }}
-                  onPreview={(file) => setFilePreview(file)}
-                />
-              )}
-              {sidePanel === "blackboard" && <BlackboardPanel blackboard={store.blackboard} />}
-              {sidePanel === "artifact" && <ArtifactPanel artifacts={store.currentArtifacts ?? []} minimal />}
-              {sidePanel === "event" && <EventPanel events={store.currentEvents ?? []} minimal />}
-            </div>
-          </aside>
-        )}
-      </div>
-
-      {filePreview && (
-        <div className="dialog-backdrop" onClick={() => setFilePreview(null)}>
-          <div className="dialog file-preview" onClick={(e) => e.stopPropagation()}>
-            <h4>{filePreview.name}</h4>
-            {filePreview.text != null ? (
-              <pre>{filePreview.text}</pre>
-            ) : filePreview.data && filePreview.mime?.startsWith("image/") ? (
-              <img
-                src={`data:${filePreview.mime};base64,${filePreview.data}`}
-                alt={filePreview.name}
-                style={{ maxWidth: "100%", maxHeight: "60vh", objectFit: "contain" }}
-              />
-            ) : (
-              <div className="subtitle">{S.binaryFileLabel}</div>
-            )}
-            <div className="form-row" style={{ justifyContent: "flex-end" }}>
-              <button onClick={() => setFilePreview(null)}>{S.close}</button>
-              {filePreview.text != null && (
-                <button onClick={() => navigator.clipboard.writeText(filePreview.text ?? "").catch(() => {})}>{S.copy}</button>
-              )}
-              <button
-                onClick={() => {
-                  if (filePreview.data) {
-                    const bytes = new Uint8Array(
-                      atob(filePreview.data)
-                        .split("")
-                        .map((c) => c.charCodeAt(0)),
-                    );
-                    const blob = new Blob([bytes], { type: filePreview.mime ?? "application/octet-stream" });
-                    saveBlob(filePreview.name, blob);
-                  } else if (filePreview.text != null) {
-                    saveText(filePreview.name, filePreview.text);
-                  }
-                }}
-              >
-                {S.saveLabel}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {store.showModelPicker && <ModelPicker />}
-
       <FilePicker
         open={filePickerOpen}
         onClose={() => setFilePickerOpen(false)}
         onSelect={handleFileSelect}
       />
 
-      {lightbox && (
-        <div className="image-lightbox" onClick={() => setLightbox(null)}>
-          <img src={lightbox.src} alt={lightbox.name} onClick={(e) => e.stopPropagation()} />
-          <button className="lightbox-close" onClick={() => setLightbox(null)}>
-            <X size={16} />
-          </button>
+    </>
+  );
+});
+
+interface MessageActions {
+  onToggleThought: (key: string) => void;
+  onImageClick: (src: string, name?: string) => void;
+  onFilePillClick: (path: string) => void;
+}
+
+const ChatRows = memo(function ChatRows({
+  items, strings, showAuthor, hostName, quote, thoughtOpen, highlight, currentMatchIndex,
+  onToggleThought, onImageClick, onFilePillClick,
+}: MessageActions & {
+  items: ChatItem[];
+  strings: Strings;
+  showAuthor: boolean;
+  hostName: string | null;
+  quote: [string, string] | null;
+  thoughtOpen: Record<string, boolean>;
+  highlight: string;
+  currentMatchIndex: number;
+}) {
+  return items.map((item, i) => {
+    const key = itemKey(item, i);
+    const previous = items[i - 1];
+    return (
+      <MessageRow
+        key={key}
+        index={key}
+        item={item}
+        previousKind={previous?.kind}
+        previousAuthor={previous?.author}
+        previousAt={previous ? previous.at ?? 0 : undefined}
+        nextKind={items[i + 1]?.kind}
+        strings={strings}
+        showAuthor={showAuthor}
+        fullWidth={!!hostName && !!item.author &&
+          (item.author === hostName || item.author.startsWith(`${hostName} (`) || item.author.startsWith(`${hostName}·`))}
+        expanded={thoughtOpen[key] ?? false}
+        isQuoted={!!quote && (quote[0] === (item.author || strings.meLabel) || quote[0] === "我") &&
+          "text" in item && item.text.startsWith(quote[1])}
+        highlight={highlight}
+        isCurrentMatch={currentMatchIndex === i}
+        onToggleThought={onToggleThought}
+        onImageClick={onImageClick}
+        onFilePillClick={onFilePillClick}
+      />
+    );
+  });
+});
+
+const MessageRow = memo(function MessageRow({
+  item, previousKind, previousAuthor, previousAt, nextKind, strings: S, ...messageProps
+}: MessageActions & {
+  item: ChatItem;
+  previousKind?: ChatItem["kind"];
+  previousAuthor?: string;
+  previousAt?: number;
+  nextKind?: ChatItem["kind"];
+  strings: Strings;
+  index: string;
+  showAuthor: boolean;
+  fullWidth: boolean;
+  expanded: boolean;
+  isQuoted: boolean;
+  highlight: string;
+  isCurrentMatch: boolean;
+}) {
+  const sameDay = previousAt !== undefined &&
+    new Date(item.at ?? 0).toDateString() === new Date(previousAt).toDateString();
+  const gap = (item.at ?? 0) - (previousAt ?? 0);
+  const grouped = sameDay && gap >= 0 && gap < 120_000 &&
+    item.kind === previousKind && sameAuthor(item.author ?? "", previousAuthor ?? "") &&
+    (item.kind === "assistant" || item.kind === "thought");
+  const prevInTurn = previousKind !== undefined && TURN_KINDS.has(previousKind);
+  const nextInTurn = nextKind !== undefined && TURN_KINDS.has(nextKind);
+  const turnPos = TURN_KINDS.has(item.kind)
+    ? prevInTurn ? (nextInTurn ? "mid" : "tail") : (nextInTurn ? "head" : "solo")
+    : undefined;
+  return (
+    <>
+      {!sameDay && <div className="date-sep"><span>{dateLabel(S, item.at)}</span></div>}
+      <ChatMessage {...messageProps} item={item} grouped={grouped} turnPos={turnPos} />
+      {item.kind === "user" && item.sendStatus && (
+        <div className={`send-status send-status-${item.sendStatus}`}>
+          {item.sendStatus === "pending" && S.sendStatusPending}
+          {item.sendStatus === "sending" && S.sendStatusSending}
+          {item.sendStatus === "sent" && S.sendStatusSent}
+          {item.sendStatus === "uncertain" && S.sendStatusUncertain}
+          {item.sendStatus === "failed" && (item.sendError === "context" ? S.sendErrorContext : item.sendError === "expired" ? S.sendErrorExpired : S.sendStatusFailed)}
+          {item.sendStatus === "dismissed" && S.sendStatusDismissed}
+          {item.sendStatus === "uncertain" && <span className="send-status-hint">{item.attachmentNames?.length ? S.outboxAttachmentNamesFmt.replace("%s", item.attachmentNames.join(", ")) : (item.attachments?.length ? S.sendAttachmentUncertainHint : S.sendUncertainHint)}</span>}
+          {(item.sendStatus === "pending" || item.sendStatus === "uncertain") && item.clientMessageId && item.deliveryTracked !== false && (
+            <button className="link" onClick={() => useHubStore.getState().checkOutgoing(item.clientMessageId!)}>{S.checkOutgoing}</button>
+          )}
+          {(item.sendStatus === "pending" || item.sendStatus === "failed" || item.sendStatus === "uncertain") && item.clientMessageId && (
+            <button className="link" onClick={() => {
+              if (item.sendStatus === "uncertain" && !window.confirm(S.dismissUncertainConfirm)) return;
+              useHubStore.getState().dismissOutgoing(item.clientMessageId!);
+            }}>{S.dismissOutgoing}</button>
+          )}
         </div>
       )}
-    </div>
+    </>
   );
-}
+});
 
 function getItemText(item: ChatItem, S: Strings): string {
   if ("text" in item) return item.text;
@@ -2377,12 +2543,13 @@ const ChatMessage = memo(function ChatMessage({
   }
 });
 
-/** 消息列表稳定 key：flow/process 用业务 id（合成项升级落库后 key 不变），其次 historyId（库行唯一）、自增 id，均缺时退 index */
+/** 消息列表稳定 key：业务 id 优先（乐观项落库后 key 不变），其次 historyId、自增 id，均缺时退 index */
 const itemKey = (it: ChatItem, i: number): string => {
   const rec = it as { kind?: string; flowId?: string; processId?: string; historyId?: number; id?: number };
   if (rec.kind === "flow" && rec.flowId) return `flow:${rec.flowId}`;
   if ((rec as { missionId?: string }).missionId && rec.kind === "mission") return `mission:${(rec as { missionId?: string }).missionId}`;
   if (rec.kind === "process" && rec.processId) return `process:${rec.processId}`;
+  if (it.kind === "user" && it.clientMessageId) return `client:${it.clientMessageId}`;
   if (rec.historyId != null) return `h${rec.historyId}`;
   return rec.id ? `k${rec.id}` : `x${i}`;
 };
@@ -2398,8 +2565,7 @@ const stepText = (t: string): string => {
 
 /** 已加载的过程步骤（会话历史项），紧凑渲染 */
 function ProcessSteps({ items }: { items: ChatItem[] }) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
+  const S = stringsFor(useHubStore((s) => s.lang));
   return (
     <div className="process-steps">
       {items.map((it, i) => {
@@ -2436,7 +2602,10 @@ function ProcessCard({
   showAuthor: boolean;
   currentMatchClass: string;
 }) {
-  const store = useHubStore();
+  const store = useHubStore(useShallow((s) => ({
+    lang: s.lang, sessions: s.sessions, flow: s.flow?.flowId === item.flowId ? s.flow : null,
+    fetchProcessItems: s.fetchProcessItems, openMission: s.openMission,
+  })));
   const S = stringsFor(store.lang);
   const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -2531,7 +2700,7 @@ function ElicitationCard({
   selectModal: ReactNode;
   currentMatchClass: string;
 }) {
-  const store = useHubStore();
+  const store = useHubStore(useShallow((s) => ({ lang: s.lang, answerElicitation: s.answerElicitation })));
   const S = stringsFor(store.lang);
   const [values, setValues] = useState<Record<string, ElicitationValue>>(() => {
     const init: Record<string, ElicitationValue> = {};
@@ -2958,7 +3127,7 @@ const HUB_SYNTHETIC_PREFIX = "__hub_";
 
 /** 决策卡：permission/elicitation 统一审批，once/task/always 粒度 + 可撤销 */
 function DecisionCard({ meta }: { meta: DecisionMeta }) {
-  const store = useHubStore();
+  const store = useHubStore(useShallow((s) => ({ lang: s.lang, client: s.client })));
   const S = stringsFor(store.lang);
   const [scope, setScope] = useState<"once" | "task" | "always">("once");
   const pending = meta.status === "pending";
@@ -3050,7 +3219,15 @@ function DecisionCard({ meta }: { meta: DecisionMeta }) {
  *  唯一时间线表面——吸收 flow 进度节（live flow 或 m.flow 快照），goal 截断可展开，
  *  验收标准/执行进度默认折叠，footer 按状态语境化；closed 塌缩单行点击展开只读详情。 */
 function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
-  const store = useHubStore();
+  const store = useHubStore(useShallow((s) => ({
+    lang: s.lang, missions: s.missions, sessionGoals: s.sessionGoals,
+    flow: s.flow && s.missions.some((m) => m.id === item.missionId && m.flowId === s.flow?.flowId) ? s.flow : null,
+    rooms: s.rooms, currentRoom: s.currentRoom, missionError: s.missionError, client: s.client,
+    fetchMission: s.fetchMission, startMission: s.startMission, retryMission: s.retryMission,
+    stopMission: s.stopMission, acceptMission: s.acceptMission, reworkMission: s.reworkMission,
+    supplementMission: s.supplementMission, deleteMission: s.deleteMission,
+    createMissionSchedule: s.createMissionSchedule, cancelFlow: s.cancelFlow,
+  })));
   const S = stringsFor(store.lang);
   const live = store.missions.find((m) => m.id === item.missionId);
   const [fetched, setFetched] = useState<boolean | null>(null);
@@ -3061,7 +3238,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
       return () => { cancelled = true; };
     }
     return undefined;
-  }, [item.missionId, live, fetched, store]);
+  }, [item.missionId, live, fetched, store.fetchMission]);
   // 懒查 404/失败 → 快照按已结束渲染，动作禁用
   const status = live?.status ?? (fetched === false ? "closed" : item.snapshot.status);
   const goal = live?.goal || item.snapshot.goal;
@@ -3442,8 +3619,7 @@ function visibleFlowTasks(tasks: FlowTask[], count: number, targetTaskId?: strin
 
 /** 验收清单 + 完成摘要 + 任务列表 + supplements，FlowPanel 与 FlowCard 共用 */
 function FlowCardBody({ flow, showRetry, targetTaskId }: { flow: FlowView; showRetry: boolean; targetTaskId?: string | null }) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
+  const S = stringsFor(useHubStore((s) => s.lang));
   const { progress, tasks, phase } = flow;
   const [shownTasks, setShownTasks] = useState(20);
   return (
@@ -3519,7 +3695,12 @@ function FlowCard({
   item: Extract<ChatItem, { kind: "flow" }>;
   currentMatchClass: string;
 }) {
-  const store = useHubStore();
+  useHubStore((s) => s.lang);
+  useHubStore((s) => s.currentRoom);
+  useHubStore((s) => s.flow && (s.flow.flowId ?? "__live") === item.flowId ? s.flow : null);
+  useHubStore((s) => s.missionExecutionTarget?.flowId === item.flowId ? s.missionExecutionTarget : null);
+  useHubStore((s) => s.client);
+  const store = useHubStore.getState();
   const S = stringsFor(store.lang);
   const live = store.flow && (store.flow.flowId ?? "__live") === item.flowId ? store.flow : null;
   const flow: FlowView = live ?? item.snapshot;
@@ -4182,7 +4363,11 @@ function eventLabel(S: Strings, action?: string): string {
 
 function FlowTaskItem({ task, showRetry, flowId }: { task: FlowTask; showRetry: boolean; flowId: string }) {
   const [expanded, setExpanded] = useState(false);
-  const store = useHubStore();
+  useHubStore((s) => s.lang);
+  useHubStore((s) => s.currentRoom?.roomId);
+  useHubStore((s) => s.flow?.flowId === flowId);
+  useHubStore((s) => s.missionExecutionTarget?.taskId === task.id ? s.missionExecutionTarget : null);
+  const store = useHubStore.getState();
   const S = stringsFor(store.lang);
   const statusIcon =
     task.status === "done" ? (
