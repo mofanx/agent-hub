@@ -7,6 +7,7 @@ import type {
   ChatItem,
   ConnProfile,
   ConnectionInfo,
+  ConnectionState,
   ContextUsage,
   ElicitationField,
   DecisionMeta,
@@ -79,8 +80,9 @@ interface State {
   sendKey: "enter" | "ctrl-enter";
   connecting: boolean;
   connectError: string | null;
-  /** 链路断开/重连中（显式 disconnect 与 close 事件置位，onOpen 复位） */
+  /** 链路断开/重连中（显式 disconnect 与 close 事件置位，恢复完成复位） */
   linkDown: boolean;
+  connectionState: ConnectionState;
   deliveryReady: boolean;
   deliveryProtocol: number;
   deliveryHubId: string | null;
@@ -631,7 +633,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       case "user": {
         const clientMessageId = typeof o.clientMessageId === "string" ? o.clientMessageId : undefined;
         const queued = clientMessageId ? outbox.find((i) => i.clientMessageId === clientMessageId) : undefined;
-        return { kind: "user", at, historyId, text, author, attachments, clientMessageId, sendStatus: queued?.status,
+        return { kind: "user", at, historyId, text, author, attachments, clientMessageId,
+          sendStatus: queued?.status === "uncertain" ? "sent" : queued?.status,
           ...(typeof o.missionId === "string" ? { missionId: o.missionId } : {}) };
       }
       case "assistant":
@@ -878,10 +881,54 @@ export const useHubStore = create<State & Actions>((set, get) => {
     const stale = () => seq !== roomOpenSeq || get().client !== client || epoch !== connectionEpoch ||
       !client.isConnected || loadSeq !== historyLoadSeq;
     const method = scope === "room" ? "room.history" : "session.history";
-    const beforeItems = new Set(scopeItems(scope, id));
-    const requestItems = new Set([...scopeItems(scope, id), ...(scopeKeyNow() === key ? get().chatItems : [])]);
     if (scopeKeyNow() === key && !get().historySearchContext) set({ historyLoading: true });
-    try {
+
+    const updateIncrementalWindow = () => {
+      const items = scopeItems(scope, id);
+      const active = new Set(items.filter((it) => isActiveTimelineItem(key, it)));
+      const stableAll = items.filter((it) => !active.has(it)).sort(compareTimeline);
+      const stable = stableAll.slice(-50);
+      const kept = new Set(stable);
+      const compacted = items.filter((it) => active.has(it) || kept.has(it));
+      const overflow = compacted.length !== items.length;
+      if (overflow) applyHistoryRows(scope, id, [], { existing: compacted, replace: true });
+      const cursorRows = stable.filter((it) => it.historyId != null && typeof it.at === "number");
+      if (!cursorRows.length) return;
+      const first = cursorRows[0]!;
+      scopePageCursors.set(key, { at: first.at!, id: first.historyId! });
+      if (overflow && scopeKeyNow() === key && !get().historySearchContext) {
+        set({ historyHasMore: true });
+      }
+    };
+
+    const catchUpAfterId = async () => {
+      let afterId = scopeWatermarks.get(key) ?? 0;
+      const cardIds = new Set<number>();
+      for (;;) {
+        const requestItems = new Set([...scopeItems(scope, id), ...(scopeKeyNow() === key ? get().chatItems : [])]);
+        const res = await client.call(method, { [idKey]: id, afterId, limit: 200, ifcAuthorized: true }, 30000);
+        if (stale()) throw new Error("recovery_stale");
+        if (res.truncated === true) throw new Error("history_truncated");
+        const rows = historyRows(res);
+        if (!rows.length) {
+          if (res.hasMore === true) throw new Error("history_sync_invalid");
+          break;
+        }
+        rememberHistoryRows(scope, id, rows, true);
+        applyHistoryRows(scope, id, rows, { requestItems });
+        for (const cardId of cardIdsOf(rows)) cardIds.add(cardId);
+        const maxId = rows.reduce((max, row) => typeof row.id === "number" ? Math.max(max, row.id) : max, 0);
+        if (maxId <= afterId) throw new Error("history_sync_invalid");
+        afterId = maxId;
+        if (res.hasMore !== true) break;
+      }
+      await refreshKnownHistory(scope, id, client, stale, { cardIds: [...cardIds] });
+      updateIncrementalWindow();
+    };
+
+    const resetTail = async () => {
+      const beforeItems = new Set(scopeItems(scope, id));
+      const requestItems = new Set([...scopeItems(scope, id), ...(scopeKeyNow() === key ? get().chatItems : [])]);
       const res = await client.call(method, { [idKey]: id, limit: 50, ifcAuthorized: true }, 30000);
       if (stale()) throw new Error("recovery_stale");
       const rows = historyRows(res);
@@ -899,6 +946,19 @@ export const useHubStore = create<State & Actions>((set, get) => {
       else scopePageCursors.delete(key);
       if (scopeKeyNow() === key && !get().historySearchContext) set({ historyHasMore: res.hasMore === true });
       await refreshKnownHistory(scope, id, client, stale, { cardIds: cardIdsOf(rows) });
+    };
+
+    try {
+      let caughtUp = false;
+      if (get().linkDown && (scopeWatermarks.get(key) ?? 0) > 0) {
+        try {
+          await catchUpAfterId();
+          caughtUp = true;
+        } catch (error) {
+          if (stale()) throw error;
+        }
+      }
+      if (!caughtUp) await resetTail();
     } finally {
       if (!stale() && scopeKeyNow() === key && !get().historySearchContext) set({ historyLoading: false });
     }
@@ -919,9 +979,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
 
   const applyHistoryRows = (
     scope: "room" | "session", id: string, rows: Record<string, unknown>[],
-    options: { requestItems?: ReadonlySet<ChatItem>; cache?: boolean; existing?: ChatItem[]; liveFirst?: boolean; replace?: boolean } = {},
+    options: { requestItems?: ReadonlySet<ChatItem>; cache?: boolean; existing?: ChatItem[]; liveFirst?: boolean; replace?: boolean; advanceWatermark?: boolean } = {},
   ) => {
-    rememberHistoryRows(scope, id, rows, false);
+    rememberHistoryRows(scope, id, rows, options.advanceWatermark === true);
     const key = `${scope}:${id}`;
     const changedById = new Map<number, ChatItem>();
     if (options.requestItems) {
@@ -935,6 +995,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const cur = it.historyId != null ? changedById.get(it.historyId) : undefined;
         return cur && it.kind !== "assistant" && it.kind !== "user" ? cur : it;
       });
+    settleUncertainOutboxFromHistory(scope, id, items);
     const cids = new Set(items.map((i) => (i.kind === "user" ? i.clientMessageId : undefined)).filter(Boolean));
     const restoredBubbles = outbox
       .filter((i) => i.scopeKey === `${scope}:${id}` && i.origin === get().deliveryOrigin && i.hubId === get().deliveryHubId && i.bubble && !cids.has(i.bubble.clientMessageId))
@@ -1077,8 +1138,14 @@ export const useHubStore = create<State & Actions>((set, get) => {
       ? it.at + serverOffset()
       : timelineAt(it);
 
-  const compareTimeline = (a: ChatItem, b: ChatItem): number =>
-    liveInsertKey(a) - liveInsertKey(b) || (a.historyId ?? Infinity) - (b.historyId ?? Infinity);
+  const compareTimeline = (a: ChatItem, b: ChatItem): number => {
+    const byAt = liveInsertKey(a) - liveInsertKey(b);
+    if (byAt !== 0 && !Number.isNaN(byAt)) return byAt;
+    if (a.historyId != null || b.historyId != null) return (a.historyId ?? Infinity) - (b.historyId ?? Infinity);
+    const aLocal = (a.kind === "assistant" || a.kind === "thought") ? a.id : 0;
+    const bLocal = (b.kind === "assistant" || b.kind === "thought") ? b.id : 0;
+    return aLocal - bLocal;
+  };
 
   const mergeHistoryItems = (a: ChatItem[], b: ChatItem[]): ChatItem[] => {
     const byId = new Map<number, ChatItem>();
@@ -1112,7 +1179,17 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if (!existing || (it.at ?? 0) >= (existing.at ?? 0)) live.set(k, it);
       }
     }
-    const hist = [...byId.values()];
+    const rawHist = [...byId.values()];
+    const canonicalUsers = new Map<string, ChatItem>();
+    for (const it of rawHist) {
+      if (it.kind !== "user" || !it.clientMessageId) continue;
+      const prev = canonicalUsers.get(it.clientMessageId);
+      if (!prev || (it.historyId ?? Infinity) < (prev.historyId ?? Infinity)) {
+        canonicalUsers.set(it.clientMessageId, it);
+      }
+    }
+    const hist = rawHist.filter((it) =>
+      it.kind !== "user" || !it.clientMessageId || canonicalUsers.get(it.clientMessageId) === it);
     const result = [...hist];
     for (const it of live.values()) {
       if (it.kind === "user" && it.clientMessageId &&
@@ -1551,10 +1628,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const entryRaw = (params.entry ?? params) as Record<string, unknown>;
         const item = entryToChatItem(entryRaw);
         if (!item) break;
+        rememberHistoryRows("room", roomId, [entryRaw], true);
         if (item.kind !== "process" && item.kind !== "flow" && item.kind !== "mission") {
           // 普通落库条目（user/assistant/system/thought/tool/plan/decision）实时归位：
           // 走标准 merge——historyId/clientMessageId 去重、live 流式项吸收、按时序排序
-          applyHistoryRows("room", roomId, [entryRaw]);
+          applyHistoryRows("room", roomId, [entryRaw], { advanceWatermark: true });
           break;
         }
         const items = [...scopeItems("room", roomId)];
@@ -1587,7 +1665,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const sid = String(params.id ?? "");
         const entryRaw = params.entry as Record<string, unknown> | undefined;
         if (!sid || !entryRaw || !get().inScope(sid)) break;
-        applyHistoryRows("session", sid, [entryRaw]);
+        applyHistoryRows("session", sid, [entryRaw], { advanceWatermark: true });
         break;
       }
       case "room.artifact": {
@@ -1986,6 +2064,43 @@ export const useHubStore = create<State & Actions>((set, get) => {
   };
 
   type SendOutcome = "accepted" | "blocked";
+  const acceptOutboxItem = (item: OutboxItem, result: Record<string, unknown>): SendOutcome => {
+    item.status = "sent";
+    if (item.method === "prompt.send") {
+      const sid = String(item.params.sessionId ?? item.scopeKey.slice(8));
+      // outbox 单会话 FIFO：promote 入队前的 prompt 此刻已全部 accepted 并计入 pendingTurns
+      if (item.clientMessageId === pendingPromoteDraftCmId) {
+        // pendingTurns=本端已接受未终止（在途+排队）；activeTurns 额外覆盖外端发起的在途回合
+        pendingPromoteDraftSkips = Math.max(pendingTurns.get(sid) ?? 0, activeTurns.get(sid) ?? 0);
+      }
+      bumpTurn(pendingTurns, sid, 1);
+    }
+    const hid = typeof result.historyId === "number" ? result.historyId : undefined;
+    markUserSendStatus(item.clientMessageId, "sent", hid);
+    const index = outbox.indexOf(item);
+    if (index >= 0) outbox.splice(index, 1);
+    saveOutbox();
+    syncOutboxPending();
+    return "accepted";
+  };
+
+  const settleUncertainOutboxFromHistory = (scope: "room" | "session", id: string, items: ChatItem[]) => {
+    const scopeKey = `${scope}:${id}`;
+    let settled = false;
+    for (const row of items) {
+      if (row.kind !== "user" || !row.clientMessageId || typeof row.historyId !== "number") continue;
+      const item = outbox.find((i) => i.scopeKey === scopeKey &&
+        i.origin === get().deliveryOrigin && i.hubId === get().deliveryHubId &&
+        i.clientMessageId === row.clientMessageId);
+      if (item?.status !== "uncertain") continue;
+      acceptOutboxItem(item, { historyId: row.historyId });
+      settled = true;
+    }
+    if (settled && get().deliveryReady && get().client?.isConnected) {
+      void drainScope(scopeKey).catch(() => {});
+    }
+  };
+
   const scopeWorkers = new Map<string, Promise<void>>();
   const scopeWakes = new Set<string>();
   const drainScope = (scopeKey: string) => {
@@ -2042,25 +2157,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       !outbox.includes(item) ||
       item.origin !== get().deliveryOrigin || item.hubId !== get().deliveryHubId || !get().deliveryReady;
     if (stale() || !client) return "blocked";
-    const finish = (result: Record<string, unknown>): SendOutcome => {
-      item.status = "sent";
-      if (item.method === "prompt.send") {
-        const sid = String(item.params.sessionId ?? item.scopeKey.slice(8));
-        // outbox 单会话 FIFO：promote 入队前的 prompt 此刻已全部 accepted 并计入 pendingTurns
-        if (item.clientMessageId === pendingPromoteDraftCmId) {
-          // pendingTurns=本端已接受未终止（在途+排队）；activeTurns 额外覆盖外端发起的在途回合
-          pendingPromoteDraftSkips = Math.max(pendingTurns.get(sid) ?? 0, activeTurns.get(sid) ?? 0);
-        }
-        bumpTurn(pendingTurns, sid, 1);
-      }
-      const hid = typeof result.historyId === "number" ? result.historyId : undefined;
-      markUserSendStatus(item.clientMessageId, "sent", hid);
-      const index = outbox.indexOf(item);
-      if (index >= 0) outbox.splice(index, 1);
-      saveOutbox();
-      syncOutboxPending();
-      return "accepted";
-    };
+    const finish = (result: Record<string, unknown>): SendOutcome => acceptOutboxItem(item, result);
     if (item.attempted && item.status !== "sent") {
       if (get().deliveryProtocol !== 1) return "blocked";
       try {
@@ -2073,11 +2170,29 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if (st.deliveryStatus === "accepted") {
           return finish(st);
         }
-        item.status = "uncertain";
-        markUserSendStatus(item.clientMessageId, "uncertain");
-        saveOutbox();
-        syncOutboxPending();
-        return "blocked";
+        if (st.deliveryStatus === "not_found") {
+          if (!item.replayable) {
+            item.status = "failed";
+            item.error = "attachments";
+            markUserSendStatus(item.clientMessageId, "failed");
+            set({ outboxError: "attachments" });
+            saveOutbox();
+            syncOutboxPending();
+            return "blocked";
+          }
+          item.status = "pending";
+          item.error = undefined;
+          item.sendError = undefined;
+          markUserSendStatus(item.clientMessageId, "pending");
+          saveOutbox();
+          syncOutboxPending();
+        } else {
+          item.status = "uncertain";
+          markUserSendStatus(item.clientMessageId, "uncertain");
+          saveOutbox();
+          syncOutboxPending();
+          return "blocked";
+        }
       } catch (e) {
         if (!stale()) {
           item.status = "uncertain";
@@ -2607,6 +2722,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     connecting: false,
     connectError: null,
     linkDown: false,
+    connectionState: "offline",
     deliveryReady: false,
     deliveryProtocol: 0,
     deliveryHubId: null,
@@ -2806,12 +2922,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
     connect: (address: string, token: string, name?: string) => {
       get().disconnect();
       deliveryProfile = { address, token };
-      set({ connecting: true, connectError: null });
+      set({ connecting: true, connectError: null, connectionState: "connecting" });
       const url = buildWsUrl(address, token);
 
-      const client = new HubClient({ heartbeatIntervalMs: 20000, maxReconnectDelayMs: 60000 });
+      const client = new HubClient({ heartbeatIntervalMs: 20000, maxReconnectDelayMs: 5000 });
       set({ client });
 
+      client.addEventListener("state", (state) => {
+        if (get().client === client) set({ connectionState: state });
+      });
       client.addEventListener("event", (obj) => {
         if (get().client !== client) return;
         const p = (obj.params ?? {}) as Record<string, unknown>;
@@ -2831,6 +2950,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
         activeTurns.clear();
         settledTurns.clear();
         parkOutbox();
+        const authenticatedProfile = get().profiles.some((p) => p.address === address && p.token === token);
+        if (!authenticatedProfile) client.disconnect();
         set({ agentStatus: stringsFor(get().lang).agentDisconnected, linkDown: true, deliveryReady: false });
         updateTray();
       });
@@ -2844,13 +2965,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
         async () => {
           if (get().client !== client) return;
           const epoch = ++connectionEpoch;
-          set({ connecting: false, connectError: null, linkDown: false, deliveryReady: false, agentStatus: stringsFor(get().lang).connected });
-          get().saveProfileAndConnect(address, token, name);
+          set({ connecting: false, connectError: null, deliveryReady: false, agentStatus: stringsFor(get().lang).connected });
           try {
             await get().reconnectRecovery();
+            if (get().client === client && epoch === connectionEpoch) get().saveProfileAndConnect(address, token, name);
           } catch {
             if (get().client === client && epoch === connectionEpoch) {
-              set({ connectError: stringsFor(get().lang).recoveryFailed, deliveryReady: false });
+              set({ connectError: stringsFor(get().lang).recoveryFailed, deliveryReady: false, linkDown: false });
             }
           }
         },
@@ -2911,6 +3032,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         connecting: false,
         connectError: null,
         linkDown: false,
+        connectionState: "offline",
         outboxPending: 0,
         agentStatus: stringsFor(get().lang).notConnected,
         selectedIds: { sessions: [], rooms: [] },
@@ -3057,7 +3179,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if (stale()) throw new Error("recovery_stale");
         if (seq === roomOpenSeq) break;
       }
-      set({ deliveryReady: true, connectError: null });
+      set({ deliveryReady: true, connectError: null, linkDown: false });
       replayOutbox();
       void get().refreshAll();
       });

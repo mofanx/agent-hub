@@ -1,7 +1,10 @@
+import type { ConnectionState } from "./types";
+
 type EventListener = (obj: Record<string, unknown>) => void;
 type OpenListener = () => void;
 type CloseListener = () => void;
 type ErrorListener = (msg: string) => void;
+type StateListener = (state: ConnectionState) => void;
 
 export class HubRpcError extends Error {
   readonly serverError: unknown;
@@ -39,6 +42,7 @@ export class HubClient {
   private openListeners = new Set<OpenListener>();
   private closeListeners = new Set<CloseListener>();
   private errorListeners = new Set<ErrorListener>();
+  private stateListeners = new Set<StateListener>();
 
   private heartbeatTimer?: number;
   private reconnectTimer?: number;
@@ -49,8 +53,15 @@ export class HubClient {
   private hadError = false;
 
   isConnected = false;
+  connectionState: ConnectionState = "offline";
 
   constructor(private options: HubClientOptions = {}) {}
+
+  private setConnectionState(state: ConnectionState) {
+    if (this.connectionState === state) return;
+    this.connectionState = state;
+    this.stateListeners.forEach((l) => l(state));
+  }
 
   connect(url: string, onOpen: () => void, onFailure: (msg: string) => void) {
     this.disconnect(false);
@@ -59,6 +70,8 @@ export class HubClient {
     this.closed = false;
     this.shouldReconnect = true;
     this.hadError = false;
+    this.reconnectAttempt = 0;
+    this.setConnectionState("connecting");
     this._connect();
   }
 
@@ -75,8 +88,12 @@ export class HubClient {
       } catch {}
     }
 
-    if (!this.url) return;
+    if (!this.url) {
+      this.setConnectionState("offline");
+      return;
+    }
 
+    this.setConnectionState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting");
     try {
       this.ws = new WebSocket(this.url);
     } catch (e) {
@@ -95,6 +112,7 @@ export class HubClient {
     this.reconnectAttempt = 0;
     this.reconnecting = false;
     this.hadError = false;
+    this.setConnectionState("open");
     this._startHeartbeat();
     this.openListeners.forEach((l) => l());
     this.callbacks?.onOpen();
@@ -138,6 +156,7 @@ export class HubClient {
   private _onClose() {
     this.isConnected = false;
     this._stopHeartbeat();
+    this.setConnectionState(!this.closed && this.shouldReconnect ? "reconnecting" : "offline");
     if (this.hadError) {
       this.closeListeners.forEach((l) => l());
     } else {
@@ -174,6 +193,7 @@ export class HubClient {
   private _scheduleReconnect() {
     if (this.reconnecting || this.closed || !this.url) return;
     this.reconnecting = true;
+    this.setConnectionState("reconnecting");
     // 退避封顶 5s+jitter：hub 重启恢复红线 <30s——旧默认 60s 封顶下单次睡眠即越线
     const delay = Math.min(
       1000 * Math.pow(2, this.reconnectAttempt) * (0.5 + Math.random() * 0.5),
@@ -259,6 +279,7 @@ export class HubClient {
       } catch {}
     }
     this.isConnected = false;
+    this.setConnectionState("offline");
     this._failPending(new Error("disconnected"));
   }
 
@@ -266,31 +287,35 @@ export class HubClient {
   addEventListener(type: "open", listener: OpenListener): () => void;
   addEventListener(type: "close", listener: CloseListener): () => void;
   addEventListener(type: "error", listener: ErrorListener): () => void;
+  addEventListener(type: "state", listener: StateListener): () => void;
   addEventListener(
-    type: "event" | "open" | "close" | "error",
-    listener: EventListener | OpenListener | CloseListener | ErrorListener,
+    type: "event" | "open" | "close" | "error" | "state",
+    listener: EventListener | OpenListener | CloseListener | ErrorListener | StateListener,
   ): () => void {
     const wrapped = listener as unknown as () => void;
     if (type === "event") this.eventListeners.add(listener as EventListener);
     else if (type === "open") this.openListeners.add(listener as OpenListener);
     else if (type === "close") this.closeListeners.add(listener as CloseListener);
     else if (type === "error") this.errorListeners.add(listener as ErrorListener);
+    else if (type === "state") this.stateListeners.add(listener as StateListener);
     return () => {
       if (type === "event") this.eventListeners.delete(listener as EventListener);
       else if (type === "open") this.openListeners.delete(listener as OpenListener);
       else if (type === "close") this.closeListeners.delete(listener as CloseListener);
       else if (type === "error") this.errorListeners.delete(listener as ErrorListener);
+      else if (type === "state") this.stateListeners.delete(listener as StateListener);
       void wrapped;
     };
   }
 
   removeEventListener(
-    type: "event" | "open" | "close" | "error",
-    listener: EventListener | OpenListener | CloseListener | ErrorListener,
+    type: "event" | "open" | "close" | "error" | "state",
+    listener: EventListener | OpenListener | CloseListener | ErrorListener | StateListener,
   ) {
     if (type === "event") this.eventListeners.delete(listener as EventListener);
     else if (type === "open") this.openListeners.delete(listener as OpenListener);
     else if (type === "close") this.closeListeners.delete(listener as CloseListener);
     else if (type === "error") this.errorListeners.delete(listener as ErrorListener);
+    else if (type === "state") this.stateListeners.delete(listener as StateListener);
   }
 }

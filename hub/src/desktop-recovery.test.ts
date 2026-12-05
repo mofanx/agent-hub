@@ -699,7 +699,7 @@ test("持久化：离线文本入队→新 VM 同 storage 恢复同 CID，恢复
   assert.equal(msgs.length, 1, "同 CID 仅首发一次");
 });
 
-test("持久化：attempted 重启先查 status，not_found 也不重发", async (t) => {
+test("持久化：attempted 重启先查 status，not_found 回退 pending 自动重发", async (t) => {
   const map = new Map<string, string>();
   const e1 = await environment(t, "store.ts", map);
   await e1.connect();
@@ -710,19 +710,21 @@ test("持久化：attempted 重启先查 status，not_found 也不重发", async
   });
   assert.equal(e1.get().sendRoomMessage("a", undefined), true);
   await until(() => e1.calls.some((r) => r.method === "room.message"));
+  const cid = (e1.get().chatItems.find((c: Obj) => c.kind === "user") as Obj).clientMessageId;
   e1.get().disconnect();
   const statusCalls: Obj[] = [];
   const e2 = await environment(t, "store.ts", map);
   e2.route((req) => {
     if (req.method === "client.message.status") { statusCalls.push(req); return { deliveryStatus: "not_found" }; }
-    if (req.method === "room.message") { throw new Error("must not resend"); }
+    if (req.method === "room.message") return { deliveryStatus: "accepted", historyId: 209, sent: [] };
     return e2.base(req);
   });
   await e2.connect();
   await e2.view();
-  await new Promise((r) => setTimeout(r, 50));
+  await until(() => e2.calls.some((r) => r.method === "room.message"));
   assert.ok(statusCalls.length >= 1, "先查 receipt");
-  assert.equal(e2.calls.filter((r) => r.method === "room.message").length, 0, "not_found 不重发");
+  const resent = e2.calls.filter((r) => r.method === "room.message" && r.params?.clientMessageId === cid);
+  assert.equal(resent.length, 1, "not_found 后同 CID 自动重发一次，hub 幂等兜底");
 });
 
 test("持久化：accepted receipt 结算优先 TTL/flow 变更", async (t) => {

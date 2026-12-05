@@ -8,6 +8,8 @@ export type JsonValue =
 
 export type JsonObject = Record<string, JsonValue>;
 
+export type ConnectionState = "connecting" | "open" | "reconnecting" | "offline";
+
 export interface OutboxSummary {
   clientMessageId: string;
   scopeKey: string;
