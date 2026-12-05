@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
 import { Archive, ArrowRight, Bot, Plus, Users } from "lucide-react";
 import { useHubStore } from "../hub/store";
-import { stringsFor, type Strings } from "../hub/strings";
+import { joinDisplayList, stringsFor, type Strings } from "../hub/strings";
 import { modeLabel, truncatePath } from "./session-shared";
 import { SessionDialog } from "./dialogs/SessionDialog";
 import { RoomDialog } from "./dialogs/RoomDialog";
 import { MissionPanel } from "./MissionPanel";
+import { activateOnKeyboard } from "../components/a11y";
 
 function greeting(S: Strings): string {
   const h = new Date().getHours();
@@ -100,7 +101,14 @@ export function HomeScreen() {
             <div className="home-section-title">{S.recentSessions}</div>
             <div className="home-recent">
               {recentSessions.map((s) => (
-                <div key={s.sessionId} className="home-recent-item" onClick={() => store.openChat(s)}>
+                <div
+                  key={s.sessionId}
+                  className="home-recent-item"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => store.openChat(s)}
+                  onKeyDown={(e) => activateOnKeyboard(e, () => store.openChat(s))}
+                >
                   <span
                     className="dot"
                     style={{ background: s.busy ? "var(--warn)" : s.offline ? "var(--muted)" : "var(--success)" }}
@@ -115,12 +123,19 @@ export function HomeScreen() {
                 </div>
               ))}
               {recentRooms.map((r) => (
-                <div key={r.roomId} className="home-recent-item" onClick={() => store.openRoom(r)}>
+                <div
+                  key={r.roomId}
+                  className="home-recent-item"
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => store.openRoom(r)}
+                  onKeyDown={(e) => activateOnKeyboard(e, () => store.openRoom(r))}
+                >
                   <Users size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
                   <div className="nav-text">
                     <span className="nav-title">{r.name}</span>
                     <span className="nav-sub">
-                      {modeLabel(S, r.mode)} · {r.members.map((m) => m[1]).join("、")}
+                      {modeLabel(S, r.mode)} · {joinDisplayList(store.lang, r.members.map((m) => m[1]))}
                     </span>
                   </div>
                   <ArrowRight size={13} style={{ color: "var(--muted)" }} />
@@ -147,7 +162,10 @@ export function HomeScreen() {
                     <div
                       key={it.s.sessionId}
                       className="home-recent-item archived"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => store.openChat(it.s)}
+                      onKeyDown={(e) => activateOnKeyboard(e, () => store.openChat(it.s))}
                     >
                       <div className="nav-text">
                         <span className="nav-title">{store.displayName(it.s)}</span>
@@ -170,7 +188,10 @@ export function HomeScreen() {
                     <div
                       key={it.r.roomId}
                       className="home-recent-item archived"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => store.openRoom(it.r)}
+                      onKeyDown={(e) => activateOnKeyboard(e, () => store.openRoom(it.r))}
                     >
                       <Users size={13} style={{ color: "var(--muted)", flexShrink: 0 }} />
                       <div className="nav-text">

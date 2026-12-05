@@ -2,8 +2,10 @@ import { useState } from "react";
 import { useHubStore } from "../../hub/store";
 import { stringsFor } from "../../hub/strings";
 import { FormRow } from "../../components/FormRow";
+import { useEscapeClose } from "./useEscapeClose";
 
 export function SessionDialog({ onClose }: { onClose: () => void }) {
+  useEscapeClose(onClose);
   const store = useHubStore();
   const S = stringsFor(store.lang);
   const [form, setForm] = useState({
@@ -40,10 +42,10 @@ export function SessionDialog({ onClose }: { onClose: () => void }) {
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog" onClick={(e) => e.stopPropagation()}>
+      <div className="dialog" role="dialog" aria-modal="true" aria-label={S.newSessionTitle} onClick={(e) => e.stopPropagation()}>
         <h3>{S.newSessionTitle}</h3>
         <FormRow label={S.cwdSection}>
-          <input value={form.cwd} onChange={(e) => setForm({ ...form, cwd: e.currentTarget.value })} />
+          <input autoFocus value={form.cwd} onChange={(e) => setForm({ ...form, cwd: e.currentTarget.value })} />
         </FormRow>
         <FormRow label={S.nameLabel}>
           <input value={form.name} onChange={(e) => setForm({ ...form, name: e.currentTarget.value })} />

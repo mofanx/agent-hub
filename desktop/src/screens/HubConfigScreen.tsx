@@ -29,6 +29,76 @@ function parseConnectUri(raw: string): { address: string; token: string } | null
   }
 }
 
+
+function preserveEditedProfileUntilAuthenticated(previousProfile: ConnProfile, newProfile: ConnProfile) {
+  const oldAddress = profileKey(previousProfile);
+  const newAddress = profileKey(newProfile);
+  const initialProfiles = useHubStore.getState().profiles;
+  const initialCurrentProfile = useHubStore.getState().currentProfile;
+  const initialIndex = initialProfiles.findIndex((p) => profileKey(p) === oldAddress);
+  let attemptClient: unknown;
+  let done = false;
+  let restoring = false;
+  let timeout: ReturnType<typeof setTimeout> | undefined;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    unsubscribe();
+    if (timeout !== undefined) clearTimeout(timeout);
+  };
+  const withoutTransactionProfiles = (profiles: ConnProfile[]) =>
+    profiles.filter((p) => profileKey(p) !== oldAddress && profileKey(p) !== newAddress);
+  const insertAtOriginalPosition = (profiles: ConnProfile[], profile: ConnProfile) => {
+    const at = Math.min(initialIndex >= 0 ? initialIndex : profiles.length, profiles.length);
+    return [...profiles.slice(0, at), profile, ...profiles.slice(at)];
+  };
+  const restorePreviousProfile = (persist = false) => {
+    if (restoring) return;
+    restoring = true;
+    try {
+      useHubStore.setState({
+        profiles: initialProfiles,
+        currentProfile: initialCurrentProfile,
+      });
+    } finally {
+      restoring = false;
+    }
+    if (persist) void useHubStore.getState().persistConfig();
+  };
+  const commitNewProfile = () => {
+    if (restoring) return;
+    restoring = true;
+    try {
+      const state = useHubStore.getState();
+      useHubStore.setState({
+        profiles: insertAtOriginalPosition(withoutTransactionProfiles(state.profiles), newProfile),
+        currentProfile: newProfile,
+      });
+    } finally {
+      restoring = false;
+    }
+    void useHubStore.getState().persistConfig();
+  };
+  const unsubscribe = useHubStore.subscribe((state) => {
+    if (restoring || attemptClient == null || state.client !== attemptClient) return;
+    if (state.deliveryReady) {
+      finish();
+      commitNewProfile();
+      return;
+    }
+    if (state.connectError) {
+      finish();
+      restorePreviousProfile(true);
+      return;
+    }
+    if (state.currentProfile?.address === newAddress) restorePreviousProfile();
+  });
+  timeout = setTimeout(finish, 30000);
+  return (client: unknown) => {
+    attemptClient = client;
+  };
+}
+
 export function HubConfigScreen() {
   const store = useHubStore();
   const S = stringsFor(store.lang);
@@ -69,14 +139,18 @@ export function HubConfigScreen() {
 
   const onSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const trimmed = name.trim();
-    if (editing && profileKey(editing) !== host) {
-      store.deleteProfile(editing);
-    }
-    store.connect(host, token, trimmed);
+    const trimmedName = name.trim();
+    const trimmedHost = host.trim();
+    const trimmedToken = token.trim();
+    const bindProfileTransaction = editing && (profileKey(editing) !== trimmedHost || editing.token !== trimmedToken || editing.name !== trimmedName)
+      ? preserveEditedProfileUntilAuthenticated(editing, { name: trimmedName, address: trimmedHost, token: trimmedToken })
+      : null;
+    store.connect(trimmedHost, trimmedToken, trimmedName);
+    bindProfileTransaction?.(useHubStore.getState().client);
   };
 
   const onDelete = (p: ConnProfile) => {
+    if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", p.name))) return;
     store.deleteProfile(p);
     if (editing && profileKey(editing) === profileKey(p)) reset();
   };
@@ -108,7 +182,7 @@ export function HubConfigScreen() {
               required
             />
           </FormRow>
-          <FormRow label="Token">
+          <FormRow label={S.tokenLabel}>
             <input
               value={token}
               onChange={(e) => setToken(e.currentTarget.value)}

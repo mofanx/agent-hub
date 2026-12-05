@@ -383,3 +383,8 @@ html[data-theme="dark"] .search-highlight {
   height: 24px;
   font-size: 0.68rem;
 }
+
+[role="button"]:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}

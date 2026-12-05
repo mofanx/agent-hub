@@ -27,6 +27,7 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
   const [rootBase, setRootBase] = useState<{ name: string; path: string } | null>(null);
   const searchRef = useRef<HTMLInputElement>(null);
   const listRef = useRef<HTMLDivElement>(null);
+  const loadSeq = useRef(0);
 
   const isRoom = !!store.currentRoom;
   const contextId = store.currentRoom?.roomId ?? store.currentSession?.sessionId;
@@ -36,6 +37,7 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
     const client = store.client;
     if (!client || !contextId) return;
 
+    const seq = ++loadSeq.current;
     setLoading(true);
     try {
       let nodes: FileNode[] = [];
@@ -50,12 +52,13 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
         const result = await client.call(method, params) as { roots?: FileTreeRoot[] };
         nodes = (result.roots ?? []).map(n => ({ ...n, kind: "dir" } as FileNode));
       }
+      if (seq !== loadSeq.current) return;
       setFiles(nodes);
       setSelectedIndex(0);
     } catch {
-      setFiles([]);
+      if (seq === loadSeq.current) setFiles([]);
     } finally {
-      setLoading(false);
+      if (seq === loadSeq.current) setLoading(false);
     }
   };
 
@@ -72,6 +75,10 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
   useEffect(() => {
     loadFiles(currentPath);
   }, [currentPath]);
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [searchQuery]);
 
   // 过滤文件
   const filteredFiles = searchQuery
@@ -99,9 +106,11 @@ export function FilePicker({ open, onClose, onSelect }: FilePickerProps) {
   const onKeyDown = (e: React.KeyboardEvent) => {
     if (e.key === "ArrowDown") {
       e.preventDefault();
+      if (!filteredFiles.length) return;
       setSelectedIndex(i => (i + 1) % filteredFiles.length);
     } else if (e.key === "ArrowUp") {
       e.preventDefault();
+      if (!filteredFiles.length) return;
       setSelectedIndex(i => (i - 1 + filteredFiles.length) % filteredFiles.length);
     } else if (e.key === "Enter") {
       e.preventDefault();

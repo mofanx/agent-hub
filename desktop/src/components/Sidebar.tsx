@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArchiveRestore,
@@ -25,7 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { useHubStore } from "../hub/store";
-import { stringsFor } from "../hub/strings";
+import { joinDisplayList, stringsFor } from "../hub/strings";
 import type { ConnProfile, RoomInfo, SessionInfo } from "../hub/types";
 import {
   modeLabel,
@@ -43,6 +43,7 @@ import {
 import { SessionDialog } from "../screens/dialogs/SessionDialog";
 import { RoomDialog } from "../screens/dialogs/RoomDialog";
 import { FilterSheet } from "../screens/dialogs/FilterSheet";
+import { activateOnKeyboard, isEditableTarget } from "./a11y";
 
 type Dialog = { type: "session" } | { type: "room" } | { type: "editRoom"; room: RoomInfo } | null;
 
@@ -61,14 +62,46 @@ const EMPTY_ROOM_FILTER: RoomListFilter = {
   showArchived: false,
 };
 
-export function Sidebar() {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
+export const Sidebar = memo(function Sidebar() {
+  const lang = useHubStore((s) => s.lang);
+  const sessions = useHubStore((s) => s.sessions);
+  const rooms = useHubStore((s) => s.rooms);
+  const selectedIds = useHubStore((s) => s.selectedIds);
+  const pinnedIds = useHubStore((s) => s.pinnedIds);
+  const pinnedAt = useHubStore((s) => s.pinnedAt);
+  const pinnedRoomAt = useHubStore((s) => s.pinnedRoomAt);
+  const screen = useHubStore((s) => s.screen);
+  const themeMode = useHubStore((s) => s.themeMode);
+  const client = useHubStore((s) => s.client);
+  const connectionState = useHubStore((s) => s.connectionState);
+  const linkDown = useHubStore((s) => s.linkDown);
+  const connections = useHubStore((s) => s.connections);
+  const currentSession = useHubStore((s) => s.currentSession);
+  const agentStatus = useHubStore((s) => s.agentStatus);
+  const sessionOrigin = useHubStore((s) => s.sessionOrigin);
+  const displayName = useHubStore((s) => s.displayName);
+  const search = useHubStore((s) => s.search);
+  const clearSelection = useHubStore((s) => s.clearSelection);
+  const selectSession = useHubStore((s) => s.selectSession);
+  const selectRoom = useHubStore((s) => s.selectRoom);
+  const batchDelete = useHubStore((s) => s.batchDelete);
+  const updateThemeMode = useHubStore((s) => s.updateThemeMode);
+  const refreshAll = useHubStore((s) => s.refreshAll);
+  const backToList = useHubStore((s) => s.backToList);
+  const openChat = useHubStore((s) => s.openChat);
+  const store = {
+    lang, sessions, rooms, selectedIds, pinnedIds, pinnedAt, pinnedRoomAt, screen,
+    themeMode, client, connections, currentSession, agentStatus,
+    sessionOrigin, displayName, search, clearSelection, selectSession, selectRoom, batchDelete,
+    updateThemeMode, refreshAll, backToList, openChat, connectionState, linkDown,
+  };
+  const S = stringsFor(lang);
   const [collapsed, setCollapsed] = useState(() => localStorage.getItem("sidebarCollapsed") === "1");
   const [query, setQuery] = useState("");
   const [batch, setBatch] = useState(false);
   const [dialog, setDialog] = useState<Dialog>(null);
   const [showFilter, setShowFilter] = useState(false);
+  const [searching, setSearching] = useState(false);
   const [sessionFilter, setSessionFilter] = useState<SessionListFilter>(EMPTY_SESSION_FILTER);
   const [roomFilter, setRoomFilter] = useState<RoomListFilter>(EMPTY_ROOM_FILTER);
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -78,11 +111,22 @@ export function Sidebar() {
   }, [collapsed]);
 
   useEffect(() => {
-    if (query.trim()) {
-      const t = setTimeout(() => void store.search(query.trim()), 200);
-      return () => clearTimeout(t);
+    if (!query.trim()) {
+      setSearching(false);
+      useHubStore.setState({ searchQuery: "", searchGroups: [] });
+      return;
     }
-    useHubStore.setState({ searchQuery: "", searchGroups: [] });
+    setSearching(true);
+    let alive = true;
+    const t = setTimeout(() => {
+      void store.search(query.trim()).finally(() => {
+        if (alive) setSearching(false);
+      });
+    }, 200);
+    return () => {
+      alive = false;
+      clearTimeout(t);
+    };
   }, [query]);
 
   useEffect(() => {
@@ -91,16 +135,19 @@ export function Sidebar() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key === "k") {
+      const modalOpen = !!document.querySelector(".dialog-backdrop");
+      const shortcutBlocked = e.defaultPrevented || e.isComposing || e.keyCode === 229 || isEditableTarget(e.target);
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k" && !modalOpen && !shortcutBlocked) {
         e.preventDefault();
         if (collapsed) setCollapsed(false);
-        searchInputRef.current?.focus();
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
       }
-      if ((e.ctrlKey || e.metaKey) && e.key === "n") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "n" && !modalOpen && !shortcutBlocked) {
         e.preventDefault();
+        if (collapsed) setCollapsed(false);
         setDialog({ type: "session" });
       }
-      if (e.key === "Escape" && (query || showFilter)) {
+      if (e.key === "Escape" && !modalOpen && (query || showFilter)) {
         if (showFilter) setShowFilter(false);
         setQuery("");
         setSessionFilter(EMPTY_SESSION_FILTER);
@@ -162,7 +209,7 @@ export function Sidebar() {
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([title, sessions]) => ({ title, sessions }));
-  }, [store.sessions, store.pinnedIds, store.connections, sessionFilter, store.sessionOrigin]);
+  }, [store.sessions, store.pinnedIds, store.pinnedAt, store.connections, sessionFilter, store.sessionOrigin]);
 
   const roomGroups = useMemo(() => {
     const q = roomFilter.query.trim().toLowerCase();
@@ -193,7 +240,7 @@ export function Sidebar() {
     return Array.from(map.entries())
       .sort(([a], [b]) => a.localeCompare(b))
       .map(([title, rooms]) => ({ title, rooms }));
-  }, [store.rooms, roomFilter]);
+  }, [store.rooms, store.pinnedRoomAt, roomFilter]);
 
   const activeChips = useMemo(
     () => [
@@ -221,24 +268,37 @@ export function Sidebar() {
   };
 
   const selectAll = () => {
-    const allS = store.sessions.map((s) => s.sessionId);
-    const allR = store.rooms.map((r) => r.roomId).filter((id) => !store.rooms.find((r) => r.roomId === id)?.internal);
-    const allSelected =
-      store.selectedIds.sessions.length === allS.length &&
-      store.selectedIds.rooms.length === allR.length;
-    if (allSelected) store.clearSelection();
-    else {
-      allS.forEach((id) => store.selectSession(id));
-      allR.forEach((id) => store.selectRoom(id));
+    const visibleS = sessionGroups.flatMap((g) => g.sessions.map((s) => s.sessionId));
+    const visibleR = roomGroups.flatMap((g) => g.rooms.map((r) => r.roomId));
+    const selectedS = new Set(store.selectedIds.sessions);
+    const selectedR = new Set(store.selectedIds.rooms);
+    const allSelected = visibleS.length + visibleR.length > 0 &&
+      visibleS.every((id) => selectedS.has(id)) && visibleR.every((id) => selectedR.has(id));
+    if (allSelected) {
+      store.clearSelection();
+      return;
     }
+    const visibleSIds = new Set(visibleS);
+    const visibleRIds = new Set(visibleR);
+    store.clearSelection();
+    store.selectedIds.sessions.forEach((id) => { if (!visibleSIds.has(id)) store.selectSession(id); });
+    store.selectedIds.rooms.forEach((id) => { if (!visibleRIds.has(id)) store.selectRoom(id); });
+    visibleS.forEach((id) => store.selectSession(id));
+    visibleR.forEach((id) => store.selectRoom(id));
   };
 
   const invertSelection = () => {
-    const nextS = store.sessions.map((s) => s.sessionId).filter((id) => !store.selectedIds.sessions.includes(id));
-    const nextR = store.rooms.map((r) => r.roomId).filter((id) => !store.selectedIds.rooms.includes(id) && !store.rooms.find((r) => r.roomId === id)?.internal);
+    const visibleS = sessionGroups.flatMap((g) => g.sessions.map((s) => s.sessionId));
+    const visibleR = roomGroups.flatMap((g) => g.rooms.map((r) => r.roomId));
+    const visibleSIds = new Set(visibleS);
+    const visibleRIds = new Set(visibleR);
+    const selectedS = new Set(store.selectedIds.sessions);
+    const selectedR = new Set(store.selectedIds.rooms);
     store.clearSelection();
-    nextS.forEach((id) => store.selectSession(id));
-    nextR.forEach((id) => store.selectRoom(id));
+    store.selectedIds.sessions.forEach((id) => { if (!visibleSIds.has(id)) store.selectSession(id); });
+    store.selectedIds.rooms.forEach((id) => { if (!visibleRIds.has(id)) store.selectRoom(id); });
+    visibleS.forEach((id) => { if (!selectedS.has(id)) store.selectSession(id); });
+    visibleR.forEach((id) => { if (!selectedR.has(id)) store.selectRoom(id); });
   };
 
   const onBatchDelete = () => {
@@ -269,7 +329,7 @@ export function Sidebar() {
         <span
           className="dot rail-status"
           title={store.agentStatus}
-          style={{ background: store.client?.isConnected ? "var(--success)" : "var(--warn)" }}
+          style={{ background: store.connectionState === "open" && !store.linkDown && store.client?.isConnected ? "var(--success)" : "var(--warn)" }}
         />
         <div className="rail-list">
           {store.sessions.filter((s) => !s.archived).slice(0, 12).map((s) => (
@@ -358,7 +418,7 @@ export function Sidebar() {
 
       <div className="sidebar-scroll">
         {inSearch ? (
-          <SidebarSearchResults query={query} />
+          <SidebarSearchResults query={query} searching={searching} />
         ) : (
           <>
             <div className="sidebar-section">
@@ -471,14 +531,22 @@ export function Sidebar() {
       )}
     </aside>
   );
-}
+});
 
-function HubCard() {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
+const HubCard = memo(function HubCard() {
+  const lang = useHubStore((s) => s.lang);
+  const client = useHubStore((s) => s.client);
+  const connectionState = useHubStore((s) => s.connectionState);
+  const linkDown = useHubStore((s) => s.linkDown);
+  const currentProfile = useHubStore((s) => s.currentProfile);
+  const profiles = useHubStore((s) => s.profiles);
+  const switchProfile = useHubStore((s) => s.switchProfile);
+  const disconnect = useHubStore((s) => s.disconnect);
+  const store = { lang, client, connectionState, linkDown, currentProfile, profiles, switchProfile, disconnect };
+  const S = stringsFor(lang);
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
-  const connected = !!store.client?.isConnected;
+  const connected = store.connectionState === "open" && !store.linkDown && !!store.client?.isConnected;
 
   useEffect(() => {
     if (!open) return;
@@ -496,7 +564,13 @@ function HubCard() {
 
   return (
     <div className="hub-popover-wrap" ref={wrapRef}>
-      <div className="hub-card" onClick={() => setOpen(!open)}>
+      <div
+        className="hub-card"
+        role="button"
+        tabIndex={0}
+        onClick={() => setOpen(!open)}
+        onKeyDown={(e) => activateOnKeyboard(e, () => setOpen(!open))}
+      >
         <span className="dot" style={{ background: connected ? "var(--success)" : "var(--warn)" }} />
         <div className="title-wrap">
           <span className="hub-name">{store.currentProfile?.name ?? S.notConnected}</span>
@@ -510,7 +584,14 @@ function HubCard() {
           {store.profiles.map((p) => {
             const active = store.currentProfile?.address === p.address;
             return (
-              <div key={p.address} className={`hub-popover-item ${active ? "active" : ""}`} onClick={() => onSelect(p)}>
+              <div
+                key={p.address}
+                className={`hub-popover-item ${active ? "active" : ""}`}
+                role="button"
+                tabIndex={0}
+                onClick={() => onSelect(p)}
+                onKeyDown={(e) => activateOnKeyboard(e, () => onSelect(p))}
+              >
                 <span
                   className="dot"
                   style={{ background: active ? (connected ? "var(--success)" : "var(--warn)") : "var(--border-strong)" }}
@@ -525,10 +606,16 @@ function HubCard() {
           <div className="hub-popover-sep" />
           <div
             className="hub-popover-item"
+            role="button"
+            tabIndex={0}
             onClick={() => {
               setOpen(false);
               useHubStore.setState({ screen: "connect" });
             }}
+            onKeyDown={(e) => activateOnKeyboard(e, () => {
+              setOpen(false);
+              useHubStore.setState({ screen: "connect" });
+            })}
           >
             <Plus size={14} style={{ color: "var(--muted)" }} />
             <span className="title">{S.manageHubsTitle}</span>
@@ -536,10 +623,16 @@ function HubCard() {
           {store.client && (
             <div
               className="hub-popover-item"
+              role="button"
+              tabIndex={0}
               onClick={() => {
                 setOpen(false);
                 store.disconnect();
               }}
+              onKeyDown={(e) => activateOnKeyboard(e, () => {
+                setOpen(false);
+                store.disconnect();
+              })}
             >
               <Unplug size={14} style={{ color: "var(--danger)" }} />
               <span className="title" style={{ color: "var(--danger)" }}>
@@ -551,14 +644,27 @@ function HubCard() {
       )}
     </div>
   );
-}
+});
 
-function SessionNavItem({ s, batch }: { s: SessionInfo; batch: boolean }) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
-  const selected = store.selectedIds.sessions.includes(s.sessionId);
-  const active = store.currentSession?.sessionId === s.sessionId;
-  const pinned = store.pinnedIds.includes(s.sessionId);
+const SessionNavItem = memo(function SessionNavItem({ s, batch }: { s: SessionInfo; batch: boolean }) {
+  const lang = useHubStore((s) => s.lang);
+  const selected = useHubStore((st) => st.selectedIds.sessions.includes(s.sessionId));
+  const active = useHubStore((st) => st.currentSession?.sessionId === s.sessionId);
+  const pinned = useHubStore((st) => st.pinnedIds.includes(s.sessionId));
+  const display = useHubStore((st) => st.displayName(s));
+  const selectSession = useHubStore((st) => st.selectSession);
+  const openChat = useHubStore((st) => st.openChat);
+  const renameSession = useHubStore((st) => st.renameSession);
+  const togglePin = useHubStore((st) => st.togglePin);
+  const cloneSession = useHubStore((st) => st.cloneSession);
+  const archiveSession = useHubStore((st) => st.archiveSession);
+  const resumeSession = useHubStore((st) => st.resumeSession);
+  const deleteSession = useHubStore((st) => st.deleteSession);
+  const store = {
+    lang, selectSession, openChat, renameSession, togglePin, cloneSession,
+    archiveSession, resumeSession, deleteSession,
+  };
+  const S = stringsFor(lang);
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(s.name);
 
@@ -575,7 +681,10 @@ function SessionNavItem({ s, batch }: { s: SessionInfo; batch: boolean }) {
   return (
     <div
       className={`nav-item ${active ? "active" : ""} ${batch && selected ? "selected" : ""}`}
+      role="button"
+      tabIndex={0}
       onClick={() => (batch ? store.selectSession(s.sessionId) : store.openChat(s))}
+      onKeyDown={(e) => activateOnKeyboard(e, () => (batch ? store.selectSession(s.sessionId) : store.openChat(s)))}
     >
       {batch && (
         <input
@@ -611,7 +720,7 @@ function SessionNavItem({ s, batch }: { s: SessionInfo; batch: boolean }) {
                   <Pin size={10} />
                 </span>
               )}
-              {store.displayName(s)}
+              {display}
               {s.busy && <span className="busy-tag">{S.busyTag}</span>}
               {s.offline && <span className="offline-tag">{S.statusOffline}</span>}
             </span>
@@ -642,24 +751,42 @@ function SessionNavItem({ s, batch }: { s: SessionInfo; batch: boolean }) {
               <RotateCw size={12} />
             </button>
           )}
-          <button className="icon-btn danger" title={S.deleteLabel} onClick={() => void store.deleteSession(s)}>
+          <button
+            className="icon-btn danger"
+            title={S.deleteLabel}
+            onClick={() => {
+              if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", s.name))) return;
+              void store.deleteSession(s);
+            }}
+          >
             <Trash2 size={12} />
           </button>
         </div>
       )}
     </div>
   );
-}
+});
 
-function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
-  const selected = store.selectedIds.rooms.includes(r.roomId);
-  const active = store.currentRoom?.roomId === r.roomId;
+const RoomNavItem = memo(function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
+  const lang = useHubStore((st) => st.lang);
+  const selected = useHubStore((st) => st.selectedIds.rooms.includes(r.roomId));
+  const active = useHubStore((st) => st.currentRoom?.roomId === r.roomId);
+  const pinned = useHubStore((st) => st.pinnedRoomAt[r.roomId] !== undefined);
+  const connTag = useHubStore((st) => st.connTag());
+  const selectRoom = useHubStore((st) => st.selectRoom);
+  const openRoom = useHubStore((st) => st.openRoom);
+  const renameRoom = useHubStore((st) => st.renameRoom);
+  const toggleRoomPin = useHubStore((st) => st.toggleRoomPin);
+  const openEditRoomDialog = useHubStore((st) => st.openEditRoomDialog);
+  const cloneRoom = useHubStore((st) => st.cloneRoom);
+  const archiveRoom = useHubStore((st) => st.archiveRoom);
+  const deleteRooms = useHubStore((st) => st.deleteRooms);
+  const store = {
+    lang, selectRoom, openRoom, renameRoom, toggleRoomPin, openEditRoomDialog, cloneRoom, archiveRoom, deleteRooms,
+  };
+  const S = stringsFor(lang);
   const [renaming, setRenaming] = useState(false);
   const [name, setName] = useState(r.name);
-  const connTag = store.connTag();
-
   const commitRename = () => {
     const trimmed = name.trim();
     if (trimmed && trimmed !== r.name) void store.renameRoom(r, trimmed);
@@ -673,7 +800,10 @@ function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
   return (
     <div
       className={`nav-item ${active ? "active" : ""} ${batch && selected ? "selected" : ""}`}
+      role="button"
+      tabIndex={0}
       onClick={() => (batch ? store.selectRoom(r.roomId) : store.openRoom(r))}
+      onKeyDown={(e) => activateOnKeyboard(e, () => (batch ? store.selectRoom(r.roomId) : store.openRoom(r)))}
     >
       {batch && (
         <input
@@ -701,7 +831,7 @@ function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
         ) : (
           <>
             <span className="nav-title">
-              {store.pinnedRoomAt[r.roomId] !== undefined && (
+              {pinned && (
                 <span className="pin-mark">
                   <Pin size={10} />
                 </span>
@@ -711,14 +841,14 @@ function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
               {r.archived && <span className="offline-tag">{S.statusArchived}</span>}
             </span>
             <span className="nav-sub">
-              {modeLabel(S, r.mode)} · {r.members.map((m) => m[1]).join("、")}
+              {modeLabel(S, r.mode)} · {joinDisplayList(lang, r.members.map((m) => m[1]))}
             </span>
           </>
         )}
       </div>
       {!batch && !renaming && (
         <div className="nav-actions" onClick={(e) => e.stopPropagation()}>
-          <button className="icon-btn" title={store.pinnedRoomAt[r.roomId] !== undefined ? S.unpinTitle : S.pinTitle} onClick={() => store.toggleRoomPin(r.roomId)}>
+          <button className="icon-btn" title={pinned ? S.unpinTitle : S.pinTitle} onClick={() => store.toggleRoomPin(r.roomId)}>
             <Pin size={12} />
           </button>
           <button className="icon-btn" title={S.renameTitle} onClick={() => { setName(r.name); setRenaming(true); }}>
@@ -737,18 +867,32 @@ function RoomNavItem({ r, batch }: { r: RoomInfo; batch: boolean }) {
           >
             {r.archived ? <ArchiveRestore size={12} /> : <Archive size={12} />}
           </button>
-          <button className="icon-btn danger" title={S.deleteLabel} onClick={() => void store.deleteRooms([r.roomId])}>
+          <button
+            className="icon-btn danger"
+            title={S.deleteLabel}
+            onClick={() => {
+              if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", r.name))) return;
+              void store.deleteRooms([r.roomId]);
+            }}
+          >
             <Trash2 size={12} />
           </button>
         </div>
       )}
     </div>
   );
-}
+});
 
-function SidebarSearchResults({ query }: { query: string }) {
-  const store = useHubStore();
-  const S = stringsFor(store.lang);
+const SidebarSearchResults = memo(function SidebarSearchResults({ query, searching }: { query: string; searching: boolean }) {
+  const lang = useHubStore((s) => s.lang);
+  const sessions = useHubStore((s) => s.sessions);
+  const rooms = useHubStore((s) => s.rooms);
+  const pinnedIds = useHubStore((s) => s.pinnedIds);
+  const searchGroups = useHubStore((s) => s.searchGroups);
+  const sessionOrigin = useHubStore((s) => s.sessionOrigin);
+  const connections = useHubStore((s) => s.connections);
+  const store = { lang, sessions, rooms, pinnedIds, searchGroups, sessionOrigin, connections };
+  const S = stringsFor(lang);
   const q = query.trim().toLowerCase();
 
   const sessionMatches = useMemo(() => {
@@ -763,7 +907,7 @@ function SidebarSearchResults({ query }: { query: string }) {
         return a.name.localeCompare(b.name);
       })
       .slice(0, 5);
-  }, [q, store.sessions, store.pinnedIds, store.sessionOrigin]);
+  }, [q, store.sessions, store.pinnedIds, store.connections, store.sessionOrigin]);
 
   const roomMatches = useMemo(() => {
     if (!q) return [];
@@ -778,6 +922,7 @@ function SidebarSearchResults({ query }: { query: string }) {
   }, [q, store.rooms]);
 
   const hasAny = sessionMatches.length > 0 || roomMatches.length > 0 || store.searchGroups.length > 0;
+  if (searching) return <div className="empty">{S.loadingDots}</div>;
   if (!hasAny) return <div className="empty">{S.noResults}</div>;
 
   return (
@@ -810,4 +955,4 @@ function SidebarSearchResults({ query }: { query: string }) {
       )}
     </div>
   );
-}
+});

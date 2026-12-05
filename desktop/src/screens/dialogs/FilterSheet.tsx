@@ -15,6 +15,7 @@ import {
   type SessionListFilter,
   type SessionStatus,
 } from "../session-shared";
+import { useEscapeClose } from "./useEscapeClose";
 
 export function FilterSheet({
   sessionFilter,
@@ -37,11 +38,12 @@ export function FilterSheet({
   archivedRoomCount: number;
   onClose: () => void;
 }) {
+  useEscapeClose(onClose);
   const S = stringsFor(useHubStore().lang);
   const [tab, setTab] = useState<"session" | "room">("session");
   return (
     <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog filter-sheet" onClick={(e) => e.stopPropagation()}>
+      <div className="dialog filter-sheet" role="dialog" aria-modal="true" aria-label={S.filterTitle} onClick={(e) => e.stopPropagation()}>
         <div className="filter-sheet-tabs">
           <button className={tab === "session" ? "active" : ""} onClick={() => setTab("session")}>
             {S.sessionsLabel}
@@ -133,7 +135,7 @@ function FilterSheetSession({
 
       {agents.length > 0 && (
         <div className="filter-section">
-          <span className="chip-label">Agent</span>
+          <span className="chip-label">{S.typeLabel}</span>
           <div className="chips">
             {agents.map((a) => (
               <FilterChip

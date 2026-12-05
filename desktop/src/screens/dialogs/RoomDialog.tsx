@@ -4,6 +4,7 @@ import { useHubStore } from "../../hub/store";
 import { stringsFor, type Strings } from "../../hub/strings";
 import type { PersonaCard, RoomInfo, RoomModeConfig, SessionInfo } from "../../hub/types";
 import { FormRow } from "../../components/FormRow";
+import { useEscapeClose } from "./useEscapeClose";
 
 type RoomModeOption = { value: string; label: string; description: string };
 
@@ -25,6 +26,7 @@ function modeOptions(S: Strings): RoomModeOption[] {
 const isAdvancedMode = (m: string) => ADV_MODES.includes(m);
 
 export function RoomDialog({ onClose, editingRoom }: { onClose: () => void; editingRoom?: RoomInfo | null }) {
+  useEscapeClose(onClose);
   const store = useHubStore();
   const S = stringsFor(store.lang);
   const modes = modeOptions(S);
@@ -65,10 +67,13 @@ export function RoomDialog({ onClose, editingRoom }: { onClose: () => void; edit
     </option>
   ));
 
-  const ensureDebateDefaults = (selected: string[]) => {
-    const sides: [string, string] = [...form.debateSides];
+  const ensureDebateDefaults = (selected: string[], current: [string, string] = form.debateSides) => {
+    const sides: [string, string] = [
+      selected.includes(current[0]) ? current[0] : "",
+      selected.includes(current[1]) ? current[1] : "",
+    ];
     if (!sides[0] && selected[0]) sides[0] = selected[0];
-    if (!sides[1] && selected[1]) sides[1] = selected[1];
+    if (!sides[1] && selected.find((id) => id !== sides[0])) sides[1] = selected.find((id) => id !== sides[0])!;
     return sides;
   };
 
@@ -109,6 +114,10 @@ export function RoomDialog({ onClose, editingRoom }: { onClose: () => void; edit
     if (form.selected.length < (isEdit ? 1 : 2) || !form.name.trim()) return false;
     if (needsSpecial(form.mode) && !form.specialId && !form.selected[0]) return false;
     if (form.mode === "pipeline" && form.pipelineOrder.length === 0) return false;
+    if (form.mode === "debate") {
+      const [pro, con] = form.debateSides;
+      if (!pro || !con || pro === con || !form.selected.includes(pro) || !form.selected.includes(con)) return false;
+    }
     if (!limitsValid()) return false;
     return true;
   };
@@ -371,10 +380,11 @@ export function RoomDialog({ onClose, editingRoom }: { onClose: () => void; edit
 
   return (
     <div className="dialog-backdrop" onClick={onClose}>
-      <div className="dialog" onClick={(e) => e.stopPropagation()}>
+      <div className="dialog" role="dialog" aria-modal="true" aria-label={isEdit ? S.editRoomTitle : S.newRoomTitle} onClick={(e) => e.stopPropagation()}>
         <h3>{isEdit ? S.editRoomTitle : S.newRoomTitle}</h3>
         <FormRow label={S.nameLabel}>
           <input
+            autoFocus
             value={form.name}
             onChange={(e) => setForm({ ...form, name: e.currentTarget.value })}
           />

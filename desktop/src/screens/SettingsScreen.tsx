@@ -134,6 +134,8 @@ function GeneralSettings() {
 }
 
 function QrImage({ text, size = 120 }: { text: string; size?: number }) {
+  const lang = useHubStore((s) => s.lang);
+  const S = stringsFor(lang);
   const [url, setUrl] = useState("");
   useEffect(() => {
     let dead = false;
@@ -143,7 +145,7 @@ function QrImage({ text, size = 120 }: { text: string; size?: number }) {
     return () => { dead = true; };
   }, [text, size]);
   return (
-    <img className="qr-img" src={url || undefined} width={size} height={size} alt="QR" />
+    <img className="qr-img" src={url || undefined} width={size} height={size} alt={S.qrCodeAlt} />
   );
 }
 
@@ -198,6 +200,7 @@ function ShareConnectCard() {
       <h3>{S.shareConnectTitle}</h3>
       <div className="subtitle">{S.shareConnectHint}</div>
       {err && <div className="error">{err}</div>}
+      {!err && !info && <div className="connect-share-sub">{S.loadingDots}</div>}
       {info?.localOnly && (
         <div className="connect-share-warning">{S.lanLoopbackHint}</div>
       )}
@@ -326,6 +329,7 @@ function ConnectionsSettings() {
     <>
       <ShareConnectCard />
       <RemoteBackendJoin />
+      {store.connections.length === 0 && <div className="empty">{S.noAgentSources}</div>}
       {store.connections.map((c) => (
         <ConnectionCard key={c.id} c={c} />
       ))}
@@ -355,7 +359,7 @@ function ConnectionsSettings() {
           <FormRow label={S.cwdSection}>
             <input value={form.cwd ?? ""} onChange={(e) => setForm({ ...form, cwd: e.currentTarget.value })} />
           </FormRow>
-          <FormRow label="Token">
+          <FormRow label={S.tokenLabel}>
             <input value={form.token ?? ""} onChange={(e) => setForm({ ...form, token: e.currentTarget.value })} />
           </FormRow>
           <FormRow label={S.localStartLabel}>
@@ -400,12 +404,18 @@ function ConnectionCard({ c }: { c: ConnectionInfo }) {
           />
           {c.name} · {c.agent} {badge}
         </span>
-        <button className="danger tiny" onClick={() => void store.deleteConnection(c.id)}>
+        <button
+          className="danger tiny"
+          onClick={() => {
+            if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", c.name))) return;
+            void store.deleteConnection(c.id);
+          }}
+        >
           {S.deleteLabel}
         </button>
       </div>
       <div className="card-meta">
-        {c.local ? S.localLaunch : `Token: ${c.token}`}
+        {c.local ? S.localLaunch : S.tokenValueFmt.replace("%s", c.token)}
         {c.address && ` · ${c.address}`}
         {c.cwd && ` · ${c.cwd}`}
         {!c.local && c.lastSeen !== undefined && (
@@ -443,6 +453,7 @@ function RolesSettings() {
 
   return (
     <>
+      {store.roles.length === 0 && <div className="empty">{S.noRolesYet}</div>}
       {store.roles.map((r) => (
         <RoleCard key={r.id} r={r} />
       ))}
@@ -502,7 +513,13 @@ function RoleCard({ r }: { r: RoleInfo }) {
           {r.name} {r.builtin && <span className="status-badge off">{S.builtinBadge}</span>}
         </span>
         {!r.builtin && (
-          <button className="danger tiny" onClick={() => void store.deleteRole(r.id)}>
+          <button
+            className="danger tiny"
+            onClick={() => {
+              if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", r.name))) return;
+              void store.deleteRole(r.id);
+            }}
+          >
             {S.deleteLabel}
           </button>
         )}

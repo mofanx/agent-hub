@@ -5,17 +5,16 @@ import { stringsFor, type Strings } from "../hub/strings";
 import type { ScheduledTask, Schedule, SimpleSchedule, CronSchedule, TaskLog } from "../hub/types";
 import { FormRow } from "../components/FormRow";
 
-function formatTime(ts: number | null): string {
+function formatTime(ts: number | null, locale: string): string {
   if (!ts) return "—";
-  const d = new Date(ts);
-  return d.toLocaleString();
+  return new Date(ts).toLocaleString(locale);
 }
 
-function describeSchedule(S: Strings, s: Schedule): string {
+function describeSchedule(S: Strings, s: Schedule, locale: string): string {
   if (s.mode === "cron") return `Cron: ${s.expr}`;
   if (s.kind === "daily") return S.schedDailyFmt.replace("%s", s.time ?? "09:00");
   if (s.kind === "interval") return S.schedIntervalFmt.replace("%s", String(s.intervalMinutes ?? 0));
-  if (s.kind === "once") return S.schedOnceFmt.replace("%s", formatTime(s.at ?? null));
+  if (s.kind === "once") return S.schedOnceFmt.replace("%s", formatTime(s.at ?? null, locale));
   return "—";
 }
 
@@ -89,7 +88,7 @@ export function ScheduleScreen() {
               </div>
               <div style={{ fontSize: 13, color: "var(--text-dim)", lineHeight: 1.8 }}>
                 <div>{S.targetRowFmt.replace("%s", task.targetType === "room" ? S.roomsLabel : S.sessionsLabel).replace("%s", task.targetName)}</div>
-                <div>{S.scheduleRowFmt.replace("%s", describeSchedule(S, task.schedule))}</div>
+                <div>{S.scheduleRowFmt.replace("%s", describeSchedule(S, task.schedule, store.lang === "zh" ? "zh-CN" : "en"))}</div>
                 <div>{S.messageRowFmt.replace("%s", task.message.slice(0, 80) + (task.message.length > 80 ? "…" : ""))}</div>
                 {task.missionTemplate && (
                   <>
@@ -102,8 +101,8 @@ export function ScheduleScreen() {
                     <div className="nav-sub">{S.taskTemplateRebuild}</div>
                   </>
                 )}
-                <div>{S.nextRunFmt.replace("%s", formatTime(task.nextRunAt))}</div>
-                <div>{S.lastRunFmt.replace("%s", formatTime(task.lastRunAt))}</div>
+                <div>{S.nextRunFmt.replace("%s", formatTime(task.nextRunAt, store.lang === "zh" ? "zh-CN" : "en"))}</div>
+                <div>{S.lastRunFmt.replace("%s", formatTime(task.lastRunAt, store.lang === "zh" ? "zh-CN" : "en"))}</div>
               </div>
               <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
                 <button
@@ -119,7 +118,10 @@ export function ScheduleScreen() {
                 <button
                   className="icon-btn danger"
                   title={S.deleteLabel}
-                  onClick={() => void store.deleteScheduledTask(task.id)}
+                  onClick={() => {
+                    if (!window.confirm(S.confirmDeleteNamedFmt.replace("%s", task.name))) return;
+                    void store.deleteScheduledTask(task.id);
+                  }}
                 >
                   <Trash2 size={14} />
                 </button>
@@ -154,7 +156,16 @@ export function ScheduleScreen() {
             />
           )}
 
-          {showLogs && <LogsPanel logs={store.taskLogs} onClose={() => setShowLogs(false)} onClear={() => void store.clearTaskLogs()} />}
+          {showLogs && (
+            <LogsPanel
+              logs={store.taskLogs}
+              onClose={() => setShowLogs(false)}
+              onClear={() => {
+                if (!window.confirm(S.confirmClearLogs)) return;
+                void store.clearTaskLogs();
+              }}
+            />
+          )}
         </div>
       </div>
     </div>
@@ -162,7 +173,9 @@ export function ScheduleScreen() {
 }
 
 function LogsPanel({ logs, onClose, onClear }: { logs: TaskLog[]; onClose: () => void; onClear: () => void }) {
-  const S = stringsFor(useHubStore().lang);
+  const lang = useHubStore((s) => s.lang);
+  const S = stringsFor(lang);
+  const locale = lang === "zh" ? "zh-CN" : "en";
   return (
     <div className="card" style={{ position: "relative" }}>
       <div style={{ display: "flex", alignItems: "center", gap: 8, marginBottom: 12 }}>
@@ -203,7 +216,7 @@ function LogsPanel({ logs, onClose, onClear }: { logs: TaskLog[]; onClose: () =>
               <div style={{ flex: 1, minWidth: 0 }}>
                 <div style={{ fontWeight: 500 }}>{log.taskName}</div>
                 <div style={{ color: "var(--text-dim)", fontSize: 12 }}>
-                  {formatTime(log.at)} → {log.targetType === "room" ? S.roomsLabel : S.sessionsLabel} · {log.targetName}
+                  {formatTime(log.at, locale)} → {log.targetType === "room" ? S.roomsLabel : S.sessionsLabel} · {log.targetName}
                 </div>
                 <div style={{ color: "var(--text-dim)", fontSize: 12 }}>
                   {S.messageRowFmt.replace("%s", log.message.slice(0, 60) + (log.message.length > 60 ? "…" : ""))}
@@ -265,11 +278,20 @@ function TaskEditor({
       ? store.rooms.map((r) => ({ id: r.roomId, name: r.name }))
       : store.sessions.map((s) => ({ id: s.sessionId, name: s.name }));
 
+  const scheduleValid = mode === "cron"
+    ? cronExpr.trim().split(/\s+/).filter(Boolean).length === 5
+    : kind === "daily"
+      ? /^\d{2}:\d{2}$/.test(time)
+      : kind === "interval"
+        ? Number.isSafeInteger(intervalMinutes) && intervalMinutes >= 1
+        : !!at && Number.isFinite(new Date(at).getTime());
+  const formValid = !!name.trim() && !!targetId && !!message.trim() && scheduleValid;
+
   const submit = async () => {
-    if (!name || !targetId || !message) return;
+    if (!formValid) return;
     let schedule: Schedule;
     if (mode === "cron") {
-      schedule = { mode: "cron", expr: cronExpr } as CronSchedule;
+      schedule = { mode: "cron", expr: cronExpr.trim() } as CronSchedule;
     } else {
       schedule = {
         mode: "simple",
@@ -281,11 +303,11 @@ function TaskEditor({
     }
     const target = targets.find((t) => t.id === targetId);
     await onSave({
-      name,
+      name: name.trim(),
       targetType,
       targetId,
       targetName: target?.name ?? "",
-      message,
+      message: message.trim(),
       schedule,
       enabled,
     });
@@ -389,7 +411,7 @@ function TaskEditor({
         </select>
       </FormRow>
       <div style={{ display: "flex", gap: 8, marginTop: 12 }}>
-        <button onClick={() => void submit()}>{S.saveLabel}</button>
+        <button disabled={!formValid} onClick={() => void submit()}>{S.saveLabel}</button>
         <button onClick={onCancel}>{S.cancelLabel}</button>
       </div>
     </div>
@@ -415,7 +437,7 @@ function CronHelpDialog({ onClose, onPick }: { onClose: () => void; onPick: (exp
         <div>· {S.cronFieldMonth}: 1-12</div>
         <div>· {S.cronFieldWeek}: 0-6 (0={S.cronSundayLabel})</div>
         <div style={{ marginTop: 4 }}>
-          {S.cronSupportPrefix} <code>*</code>（{S.cronAny}）、<code>*/N</code>（{S.cronStep}）、<code>1-5</code>（{S.cronRange}）、<code>1,3,5</code>（{S.cronList}）
+          {S.cronSupportPrefix} <code>*</code> = {S.cronAny}; <code>*/N</code> = {S.cronStep}; <code>1-5</code> = {S.cronRange}; <code>1,3,5</code> = {S.cronList}
         </div>
       </div>
       <div style={{ fontWeight: 500, marginBottom: 6 }}>{S.cronExamplesTitle}</div>

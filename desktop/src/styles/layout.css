@@ -325,7 +325,8 @@
   padding-left: 0.4rem;
 }
 
-.nav-item:hover .nav-actions {
+.nav-item:hover .nav-actions,
+.nav-item:focus-within .nav-actions {
   display: flex;
 }
 
@@ -700,3 +701,121 @@
 .mission-review { display: flex; flex-direction: column; gap: 4px; }
 .mission-review-edit { display: flex; flex-direction: column; gap: 4px; }
 .permission-options { display: flex; flex-wrap: wrap; gap: 4px; }
+
+/* ---- 全局连接状态条 ---- */
+.connection-status {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.38rem 0.8rem;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.78rem;
+  flex-shrink: 0;
+}
+
+.connection-status .connection-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  flex-shrink: 0;
+}
+
+.connection-status.connecting .connection-dot,
+.connection-status.reconnecting .connection-dot {
+  animation: connectionPulse 1.2s ease-in-out infinite;
+}
+
+.connection-status.offline {
+  color: var(--danger);
+}
+
+.connection-status.offline .connection-dot {
+  background: var(--danger);
+}
+
+.connection-status .connection-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.connection-retry {
+  padding: 0.16rem 0.48rem;
+  font-size: 0.75rem;
+  border-radius: var(--r-sm);
+}
+
+@keyframes connectionPulse {
+  0%, 100% { opacity: 0.45; }
+  50% { opacity: 1; }
+}
+
+/* ---- 渲染错误兜底页 ---- */
+.error-boundary {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 2rem;
+  background: var(--bg);
+}
+
+.error-boundary-card {
+  width: min(27rem, 100%);
+  padding: 1.5rem;
+  border: 1px solid var(--border);
+  border-radius: var(--r-lg);
+  background: var(--surface);
+  box-shadow: var(--shadow, 0 12px 40px rgb(0 0 0 / 0.12));
+}
+
+.error-boundary-card h1 {
+  margin: 0 0 0.6rem;
+  font-size: 1.25rem;
+}
+
+.error-boundary-card p {
+  margin: 0 0 1.1rem;
+  color: var(--muted);
+}
+
+.error-boundary-actions {
+  display: flex;
+  gap: 0.6rem;
+  justify-content: flex-end;
+}
+
+/* ---- 全局非阻断错误提示 ---- */
+.global-error-toast {
+  position: fixed;
+  right: 1rem;
+  bottom: 1rem;
+  z-index: 10000;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  max-width: min(32rem, calc(100vw - 2rem));
+  padding: 0.65rem 0.75rem;
+  border-radius: var(--r-md);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, var(--border));
+  background: var(--surface);
+  color: var(--fg);
+  box-shadow: 0 10px 32px rgb(0 0 0 / 0.18);
+  font-size: 0.82rem;
+}
+
+.global-error-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.global-error-close {
+  flex-shrink: 0;
+  padding: 0.15rem 0.45rem;
+  font-size: 0.75rem;
+}
