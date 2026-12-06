@@ -415,6 +415,8 @@ export interface BackendConfig {
   config?: Record<string, string>;
 }
 
+export type SessionConfigScalar = string | boolean | number;
+
 export interface SessionConfigOptionValue {
   value: string;
   name: string;
@@ -426,7 +428,7 @@ export interface SessionConfigOption {
   name: string;
   category?: string;
   type?: string;
-  currentValue?: string;
+  currentValue?: SessionConfigScalar;
   options?: SessionConfigOptionValue[];
 }
 
@@ -630,6 +632,7 @@ export interface AppConfig {
   theme: string;
   lang: string;
   sendKey?: "enter" | "ctrl-enter";
+  modelRecents?: Record<string, string[]>;
   last: { address: string; token: string } | null;
 }
 

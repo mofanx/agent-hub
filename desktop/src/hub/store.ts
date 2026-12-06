@@ -55,6 +55,7 @@ import {
   isNotificationPermissionGranted,
 } from "./commands";
 import { stringsFor } from "./strings";
+import { rememberRecentModel, type ModelRecents } from "./model-prefs";
 
 type SelectedIds = { sessions: string[]; rooms: string[] };
 
@@ -138,6 +139,7 @@ interface State {
   modelList: ModelInfo[];
   modelCurrent: string;
   modelFilter: string;
+  modelRecents: ModelRecents;
   showModelPicker: boolean;
   /** 当前选中会话的非模型 ACP 配置项（mode/thought_level 等） */
   sessionConfigOptions: SessionConfigOption[];
@@ -334,7 +336,7 @@ interface Actions {
   showModelPickerDialog(): Promise<void>;
   refreshModelList(): Promise<void>;
   refreshSessionConfigOptions(sessionId: string): Promise<void>;
-  setSessionConfigOption(sessionId: string, configId: string, value: string): Promise<void>;
+  setSessionConfigOption(sessionId: string, configId: string, value: string | boolean | number): Promise<void>;
   refreshBackendQuota(force?: boolean): Promise<void>;
   refreshRoomMemberModels(): Promise<void>;
   refreshModelListForMember(sessionId: string): Promise<void>;
@@ -637,7 +639,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
   };
 
   const persist = async () => {
-    const { profiles, pinnedIds, recentCwds, customCommands, themeMode, lang, sendKey } = get();
+    const { profiles, pinnedIds, recentCwds, customCommands, themeMode, lang, sendKey, modelRecents } = get();
     const cfg: AppConfig = {
       profiles,
       pinned: pinnedIds,
@@ -648,6 +650,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       theme: themeMode,
       lang,
       sendKey,
+      modelRecents,
       last: defaultConfig.last,
     };
     try {
@@ -2760,14 +2763,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
   const parseSessionConfigOptions = (raw: unknown): SessionConfigOption[] =>
     ((raw as unknown[] | undefined) ?? [])
       .map((it) => it as SessionConfigOption)
-      .filter(
-        (o) =>
-          o &&
-          typeof o.id === "string" &&
-          o.id !== "model" &&
-          Array.isArray(o.options) &&
-          o.options.length > 0,
-      );
+      .filter((o) => {
+        if (!o || typeof o.id !== "string" || o.id === "model" || o.category === "model") return false;
+        const type = o.type || ((o.options ?? []).length ? "select" : typeof o.currentValue === "boolean" ? "boolean" : "string");
+        return type !== "select" || ((o.options ?? []).length > 0);
+      });
 
   // 组合 uid（swe-2-1-high / swe-2-1-medium-lightning）还原 base——对照 hub model.ts 解码同构：
   // 先剥 speed 后缀（-lightning/-fast）→ 精确命中或 stem+level 命中家族 base；再剥尾部 level 词重复同判。
@@ -2811,6 +2811,12 @@ export const useHubStore = create<State & Actions>((set, get) => {
           : {}),
       });
     } catch { /* 显示刷新失败不阻塞 */ }
+  };
+
+  const rememberModelUse = (backend: string, uid: string) => {
+    if (!uid) return;
+    set({ modelRecents: rememberRecentModel(get().modelRecents, backend, uid) });
+    void persist();
   };
 
   const store: State & Actions = {
@@ -2875,6 +2881,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     modelList: [],
     modelCurrent: "",
     modelFilter: "",
+    modelRecents: {},
     showModelPicker: false,
     sessionConfigOptions: [],
     backendQuota: null,
@@ -2935,6 +2942,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
           themeMode: cfg.theme ?? "system",
           lang: cfg.lang ?? "zh",
           sendKey: cfg.sendKey ?? "enter",
+          modelRecents: cfg.modelRecents ?? {},
           agentStatus: S.notConnected,
           defaultCommands: [S.cmdContinue, S.cmdSummarize, S.cmdRunTests],
         });
@@ -5175,7 +5183,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    setSessionConfigOption: async (sessionId: string, configId: string, value: string) => {
+    setSessionConfigOption: async (sessionId: string, configId: string, value: string | boolean | number) => {
       try {
         const result = await getOrCall<Record<string, unknown>>("session.setConfigOption", { sessionId, configId, value });
         set({ sessionConfigOptions: parseSessionConfigOptions(result.configOptions) });
@@ -5242,6 +5250,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     switchModel: async (model: ModelInfo) => {
       try {
         const sessionId = get().currentSession?.sessionId;
+        const previousUid = currentBaseUid(get().modelCurrent, get().modelList);
         const result = await requestModelSwitch({ model: model.uid, ...(sessionId ? { sessionId } : {}) });
         const uid = String(result.model?.uid ?? model.uid);
         set({
@@ -5249,9 +5258,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
           modelCurrent: uid,
           modelList: markCurrent(get().modelList, uid),
         });
+        const recentBackend = model.backend || get().currentSession?.backendType || get().currentSession?.agent || "devin";
+        if (previousUid && previousUid !== model.uid) rememberModelUse(recentBackend, previousUid);
+        rememberModelUse(recentBackend, model.uid);
         const S = stringsFor(get().lang);
         set({ chatItems: [...get().chatItems, { kind: "system", text: S.modelSwitched.replace("%s", model.label).replace("%s", model.uid), author: "" }] });
-        if (sessionId) await get().refreshSessionConfigOptions(sessionId);
+        if (sessionId) {
+          await refreshModelCurrent(sessionId);
+          await get().refreshSessionConfigOptions(sessionId);
+        }
       } catch (e) {
         set({ connectError: String(e) });
       }
@@ -5259,9 +5274,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
 
     switchModelForMember: async (sessionId: string, model: ModelInfo) => {
       try {
+        const infoBefore = get().roomMemberModels[sessionId];
+        const previousUid = currentBaseUid(infoBefore?.model ?? "", get().modelList);
         const result = await requestModelSwitch({ model: model.uid, sessionId });
         const uid = String(result.model?.uid ?? model.uid);
-        const info = get().roomMemberModels[sessionId];
+        const info = infoBefore;
         const memberName = info?.name ?? sessionId;
         // 更新成员模型信息
         set({
@@ -5269,7 +5286,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
           modelCurrent: uid,
           modelList: markCurrent(get().modelList, uid),
         });
+        const recentBackend = model.backend || info?.backendType || info?.backend || "devin";
+        if (previousUid && previousUid !== model.uid) rememberModelUse(recentBackend, previousUid);
+        rememberModelUse(recentBackend, model.uid);
         set({ chatItems: [...get().chatItems, { kind: "system", text: stringsFor(get().lang).modelSwitchedForFmt.replace("%s", memberName).replace("%s", model.label || model.uid), author: "" }] });
+        await refreshModelCurrent(sessionId);
         await get().refreshSessionConfigOptions(sessionId);
       } catch (e) {
         set({ connectError: String(e) });

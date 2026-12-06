@@ -246,10 +246,14 @@ interface Strings {
     val modelNoResults: String
     val modelClearFilters: String
     val modelCurrentLabel: String
+    val modelQuickSwitchHint: String
+    val modelQuickOpenPicker: String
+    val modelReadbackMismatch: String
     val modelSessionConfig: String
     val sessionOptionMode: String
     val sessionOptionThinking: String
     val sessionOptionSpeed: String
+    val configApply: String
     val unknownCommandHint: String
     val exit: String
     val exitConfirmTitle: String
@@ -960,10 +964,14 @@ object ZhStrings : Strings {
     override val modelNoResults = "没有匹配的模型"
     override val modelClearFilters = "清除筛选"
     override val modelCurrentLabel = "当前"
+    override val modelQuickSwitchHint = "点按在最近模型间切换，长按查看全部"
+    override val modelQuickOpenPicker = "全部模型"
+    override val modelReadbackMismatch = "模型回读不一致：期望 %s，实际 %s"
     override val modelSessionConfig = "用量与会话配置"
     override val sessionOptionMode = "模式"
     override val sessionOptionThinking = "思考档位"
     override val sessionOptionSpeed = "速度"
+    override val configApply = "应用"
     override val unknownCommandHint = "未知命令，输入 /help 查看说明"
     override val exit = "退出"
     override val exitConfirmTitle = "退出当前连接？"
@@ -1682,10 +1690,14 @@ object EnStrings : Strings {
     override val modelNoResults = "No matching models"
     override val modelClearFilters = "Clear filters"
     override val modelCurrentLabel = "Current"
+    override val modelQuickSwitchHint = "Tap to cycle recent models; long-press for all models"
+    override val modelQuickOpenPicker = "All models"
+    override val modelReadbackMismatch = "Model readback mismatch: expected %s, got %s"
     override val modelSessionConfig = "Usage & session config"
     override val sessionOptionMode = "Mode"
     override val sessionOptionThinking = "Thinking"
     override val sessionOptionSpeed = "Speed"
+    override val configApply = "Apply"
     override val unknownCommandHint = "Unknown command, type /help for usage"
     override val exit = "Exit"
     override val exitConfirmTitle = "Exit current connection?"

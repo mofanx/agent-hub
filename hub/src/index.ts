@@ -46,8 +46,11 @@ import {
   HUB_SLASH_COMMANDS,
   handleSessionModeSlash,
   handleRoomModeSlash,
+  handleSessionModelSlash,
+  handleRoomModelSlash,
   type SlashCmd,
   type ModeSlashDeps,
+  type ModelSlashDeps,
 } from "./slash.js";
 import { Scheduler, parseSchedule, type ScheduledTask, type TaskLog } from "./scheduler.js";
 import { buildProcessMeta, newProcessId, TurnProcessRecorder, type ProcessCardMeta } from "./process-log.js";
@@ -1952,7 +1955,41 @@ const modeSlashDeps: ModeSlashDeps = {
   setBackendConfig: (b, k, v) => modelManager.setBackendConfig(b, k, v),
 };
 
+const modelSlashDeps: ModelSlashDeps = {
+  memberBackendType,
+  memberDisplayName: (m) => rooms.displayNameFor(m),
+  configOptions: (sid) => agentForSession(sid)?.getConfigOptions(sid) ?? null,
+  current: (backend, sid, options) => modelManager.current(backend, sid, options),
+  setForSession: async (name, sid, backend) => {
+    const agent = agentForSession(sid);
+    if (!agent) throw new Error("agent 未连接");
+    return modelManager.setForSession(name, sid, agent, backend);
+  },
+};
+
+function configOptionsSummary(options: unknown[]): string {
+  const parts = options.flatMap((raw) => {
+    const o = raw as Record<string, unknown>;
+    if (!o || typeof o.id !== "string") return [];
+    const current = typeof o.currentValue === "string" ? o.currentValue : "?";
+    return [`${o.id}=${current}`];
+  });
+  return parts.length ? parts.join(", ") : "无 configOptions";
+}
+
 async function handleSessionSlash(sessionId: string, slash: SlashCmd): Promise<unknown> {
+  if (slash.command === "model") {
+    const result = await handleSessionModelSlash(sessionId, slash, modelSlashDeps) as {
+      action: string; current?: string; model?: string; configOptions: unknown[];
+    };
+    const notice = result.action === "show"
+      ? `当前模型: ${result.current}; ${configOptionsSummary(result.configOptions)}`
+      : `模型已切换: ${result.model}; ${configOptionsSummary(result.configOptions)}`;
+    broadcastEntry("session", sessionId, store.append("session", sessionId, {
+      at: Date.now(), kind: "system", author: "", text: notice,
+    }));
+    return { ...result, notice };
+  }
   if (slash.command === "bypass" || slash.command === "mode") {
     return handleSessionModeSlash(sessionId, slash, modeSlashDeps);
   }
@@ -1984,6 +2021,23 @@ async function handleRoomSlash(
       : rawText,
   }));
 
+  if (slash.command === "model") {
+    const result = await handleRoomModelSlash(room, slash, modelSlashDeps) as {
+      action: string; requested?: string; applied?: string[]; failed?: string[];
+      members?: Array<{ sessionId: string; name: string; current: string; configOptions: unknown[] }>;
+    };
+    let notice: string;
+    if (result.action === "show") {
+      const parts = (result.members ?? []).map((m) => `${m.name}: ${m.current}（${configOptionsSummary(m.configOptions)}）`);
+      notice = `当前房间模型: ${parts.join("；") || "无成员"}`;
+    } else {
+      const names = (result.applied ?? []).map((sid) => room.members.find((m) => m.sessionId === sid)?.name ?? sid);
+      notice = `模型已切换: ${result.requested}（${names.join(", ")}）`;
+      if (result.failed?.length) notice += `；失败: ${result.failed.join(", ")}`;
+    }
+    broadcastRoomNotice(room.roomId, notice);
+    return { ...result, notice };
+  }
   if (slash.command === "bypass" || slash.command === "mode") {
     return handleRoomModeSlash(room, slash, modeSlashDeps);
   }
@@ -2309,14 +2363,14 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
       const configId = String(req.params?.configId ?? "");
       const value = req.params?.value;
       if (!sessionId || !configId) throw new Error("sessionId and configId required");
-      if (typeof value !== "string" && typeof value !== "boolean") {
-        throw new Error("value must be string or boolean");
+      if (typeof value !== "string" && typeof value !== "boolean" && (typeof value !== "number" || !Number.isFinite(value))) {
+        throw new Error("value must be string, boolean or finite number");
       }
       const agent = ownerOf(sessionId);
       if (configId === "model" || configId === modelConfigOption(agent.getConfigOptions(sessionId))?.id) {
         await modelManager.setForSession(String(value), sessionId, agent, memberBackendType(sessionId));
       } else {
-        await agent.setConfigOption(sessionId, configId, String(value));
+        await agent.setConfigOption(sessionId, configId, value as string);
         modelManager.setSessionConfigForSession(sessionId, configId, String(value));
       }
       return { set: true, configOptions: agent.getConfigOptions(sessionId) ?? [] };

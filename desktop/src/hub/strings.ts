@@ -74,6 +74,8 @@ export interface Strings {
   modelClearFilters: string;
   modelFilterHint: string;
   modelSessionConfig: string;
+  modelRecentLabel: string;
+  configApply: string;
   sessionOptionMode: string;
   sessionOptionThinking: string;
   sessionOptionSpeed: string;
@@ -854,6 +856,8 @@ const zh: Strings = {
   modelClearFilters: "清除筛选",
   modelFilterHint: "搜索模型名称、UID 或别名",
   modelSessionConfig: "用量与会话配置",
+  modelRecentLabel: "最近使用",
+  configApply: "应用",
   sessionOptionMode: "模式",
   sessionOptionThinking: "思考档位",
   sessionOptionSpeed: "速度",
@@ -1632,6 +1636,8 @@ const en: Strings = {
   modelClearFilters: "Clear filters",
   modelFilterHint: "Search by name, UID or alias",
   modelSessionConfig: "Usage & session config",
+  modelRecentLabel: "Recent",
+  configApply: "Apply",
   sessionOptionMode: "Mode",
   sessionOptionThinking: "Thinking",
   sessionOptionSpeed: "Speed",

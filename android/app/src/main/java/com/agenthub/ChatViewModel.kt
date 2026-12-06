@@ -99,6 +99,7 @@ data class SessionConfigOption(
     val name: String,
     val currentValue: String,
     val options: List<SessionConfigOptionValue>,
+    val type: String = "select",
 )
 
 data class QuotaWindow(
@@ -1217,6 +1218,38 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     var selectedMemberSession by mutableStateOf<String?>(null)
     /** 当前选中会话的非模型 ACP 配置项（mode/thought_level 等） */
     val sessionConfigOptions = mutableStateListOf<SessionConfigOption>()
+    var quickModelSwitching by mutableStateOf(false)
+        private set
+    /** 最近使用模型：backend\tuid，新的在前；用于输入区一键轮换 */
+    val recentModels = mutableStateListOf<String>().apply {
+        addAll(prefs.getString("recent_models", "")!!.split("\n").filter { it.contains('\t') })
+    }
+
+    private fun persistRecentModels() {
+        prefs.edit().putString("recent_models", recentModels.joinToString("\n")).apply()
+    }
+
+    private fun noteRecentModel(backend: String, uid: String) {
+        if (backend.isBlank() || uid.isBlank()) return
+        val entry = "$backend\t$uid"
+        recentModels.remove(entry)
+        recentModels.add(0, entry)
+        while (recentModels.size > 12) recentModels.removeAt(recentModels.lastIndex)
+        persistRecentModels()
+    }
+
+    private fun recentUidsFor(backend: String): List<String> = recentModels.mapNotNull { entry ->
+        val idx = entry.indexOf('\t')
+        if (idx <= 0) null
+        else if (entry.substring(0, idx) == backend) entry.substring(idx + 1) else null
+    }
+
+    private fun noteCanonicalRecentModel(backend: String, uid: String) {
+        val level = sessionConfigOptions.firstOrNull { it.id == "thought_level" }?.currentValue
+        val speed = sessionConfigOptions.firstOrNull { it.id == "speed" }?.currentValue
+        val row = modelList.firstOrNull { quickModelMatches(it.uid, uid, level, speed) }
+        noteRecentModel(backend, row?.uid ?: uid)
+    }
 
     private fun persistProfiles() {
         prefs.edit().putStringSet(
@@ -1659,6 +1692,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             val uid = model["uid"]?.jsonPrimitive?.content ?: modelName
                             val label = model["label"]?.jsonPrimitive?.content ?: ""
                             chatItems.add(ChatItem.System(++itemSeq, S.modelSwitchedForFmt.format(memberName, label.ifBlank { uid })))
+                            noteCanonicalRecentModel(roomMemberModels[member.first]?.second ?: sessions.find { it.sessionId == member.first }?.agent ?: "devin", uid)
                             refreshCurrentModel()
                         } else {
                             chatItems.add(ChatItem.Error(++itemSeq, S.modelUnknown.format(modelName)))
@@ -1676,6 +1710,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                             val label = model["label"]?.jsonPrimitive?.content ?: ""
                             val cost = formatModelCost(S, model)
                             chatItems.add(ChatItem.System(++itemSeq, S.modelSwitched.format(uid, "$label $cost").trim()))
+                            noteCanonicalRecentModel(currentSession?.agent ?: "devin", uid)
                             refreshCurrentModel()
                         } else {
                             chatItems.add(ChatItem.Error(++itemSeq, S.modelUnknown.format(arg)))
@@ -1721,27 +1756,32 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun loadSessionConfigOptions(sessionId: String) {
-        viewModelScope.launch {
-            try {
-                val result = hubCall("session.configOptions", buildJsonObject {
-                    put("sessionId", sessionId)
-                })
-                sessionConfigOptions.clear()
-                sessionConfigOptions.addAll(parseSessionConfigOptions(result["configOptions"]?.jsonArray))
-            } catch (_: Exception) {
-                sessionConfigOptions.clear()
-            }
+    private suspend fun fetchSessionConfigOptions(sessionId: String) {
+        try {
+            val result = hubCall("session.configOptions", buildJsonObject {
+                put("sessionId", sessionId)
+            })
+            sessionConfigOptions.clear()
+            sessionConfigOptions.addAll(parseSessionConfigOptions(result["configOptions"]?.jsonArray))
+        } catch (_: Exception) {
+            sessionConfigOptions.clear()
         }
     }
 
-    fun setSessionConfigOption(sessionId: String, configId: String, value: String) {
+    fun loadSessionConfigOptions(sessionId: String) {
+        viewModelScope.launch { fetchSessionConfigOptions(sessionId) }
+    }
+
+    fun setSessionConfigOption(sessionId: String, configId: String, value: Any) {
         viewModelScope.launch {
             try {
                 val result = hubCall("session.setConfigOption", buildJsonObject {
                     put("sessionId", sessionId)
                     put("configId", configId)
-                    put("value", value)
+                    when (value) {
+                        is Boolean -> put("value", value)
+                        else -> put("value", value.toString())
+                    }
                 })
                 sessionConfigOptions.clear()
                 sessionConfigOptions.addAll(parseSessionConfigOptions(result["configOptions"]?.jsonArray))
@@ -1823,47 +1863,89 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun switchModel(model: ModelInfo) {
-        viewModelScope.launch {
-            val S = stringsFor(lang)
-            try {
-                val room = currentRoom
-                val selectedMember = selectedMemberSession
-                if (room != null && selectedMember != null) {
-                    // 群聊模式：切指定成员的模型
-                    val result = requestModelSwitch(buildJsonObject {
-                        put("model", model.uid)
-                        put("sessionId", selectedMember)
-                    })
-                    val m = result["model"]?.jsonObject
-                    val uid = m?.get("uid")?.jsonPrimitive?.content ?: model.uid
-                    val memberName = roomMemberModels[selectedMember]?.first ?: selectedMember
-                    roomMemberModels[selectedMember] = Triple(memberName, roomMemberModels[selectedMember]?.second ?: "devin", uid)
-                    modelCurrent = uid
-                    modelList.forEachIndexed { i, item -> modelList[i] = item.copy(isCurrent = item.uid == uid) }
-                    chatItems.add(ChatItem.System(++itemSeq, stringsFor(lang).modelSwitchedForFmt.format(memberName, model.label.ifBlank { model.uid })))
-                    loadSessionConfigOptions(selectedMember)
-                } else {
-                    // 单聊模式
-                    val sid = currentSession?.sessionId
-                    val result = requestModelSwitch(buildJsonObject {
-                        put("model", model.uid)
-                        if (!sid.isNullOrBlank()) put("sessionId", sid)
-                    })
-                    val m = result["model"]?.jsonObject
-                    if (m != null) {
-                        val uid = m["uid"]?.jsonPrimitive?.content ?: model.uid
-                        val label = m["label"]?.jsonPrimitive?.content ?: ""
-                        val cost = formatModelCost(S, m)
-                        chatItems.add(ChatItem.System(++itemSeq, S.modelSwitched.format(uid, "$label $cost").trim()))
-                        refreshCurrentModel()
-                        if (sid != null) loadSessionConfigOptions(sid)
-                    }
-                }
-                showModelPicker = false
-                modelFilter = ""
-            } catch (e: Exception) {
-                chatItems.add(ChatItem.Error(++itemSeq, S.modelSwitchError.format(e.message ?: "")))
+        viewModelScope.launch { performModelSwitch(model) }
+    }
+
+    private suspend fun readbackModelUid(sessionId: String?, expectedUid: String, S: Strings): String {
+        if (sessionId.isNullOrBlank()) return expectedUid
+        val cur = hubCall("model.current", buildJsonObject { put("sessionId", sessionId) })
+        val actual = cur["uid"]?.jsonPrimitive?.content ?: ""
+        val cfg = hubCall("session.configOptions", buildJsonObject { put("sessionId", sessionId) })
+        val rawOptions = cfg["configOptions"]?.jsonArray.orEmpty()
+        val modelOption = rawOptions.mapNotNull { it as? JsonObject }.firstOrNull {
+            it["id"]?.jsonPrimitive?.contentOrNull == "model" || it["category"]?.jsonPrimitive?.contentOrNull == "model"
+        }
+        val actualBase = modelOption?.get("currentValue")?.jsonPrimitive?.contentOrNull
+        val options = parseSessionConfigOptions(cfg["configOptions"]?.jsonArray)
+        val level = options.firstOrNull { it.id == "thought_level" }?.currentValue
+        val speed = options.firstOrNull { it.id == "speed" }?.currentValue
+        if (!actualBase.isNullOrBlank() && actualBase != expectedUid) {
+            error(S.modelReadbackMismatch.format(expectedUid, actualBase))
+        }
+        if (actualBase.isNullOrBlank() && actual.isNotBlank() && actual != expectedUid && !quickModelMatches(expectedUid, actual, level, speed)) {
+            error(S.modelReadbackMismatch.format(expectedUid, actual))
+        }
+        return if (actual.isBlank()) expectedUid else actual
+    }
+
+    private suspend fun performModelSwitch(model: ModelInfo) {
+        val S = stringsFor(lang)
+        try {
+            val room = currentRoom
+            val target = quickModelTarget()
+            val selectedMember = if (room != null) selectedMemberSession ?: target?.first else null
+            val backend = if (room != null && selectedMember != null) {
+                roomMemberModels[selectedMember]?.second ?: sessions.find { it.sessionId == selectedMember }?.agent ?: model.backend
+            } else {
+                currentSession?.agent ?: model.backend
             }
+            val previousUid = if (room != null && selectedMember != null) roomMemberModels[selectedMember]?.third else modelCurrent
+            val level = sessionConfigOptions.firstOrNull { it.id == "thought_level" }?.currentValue
+            val speed = sessionConfigOptions.firstOrNull { it.id == "speed" }?.currentValue
+            previousUid?.takeIf { it.isNotBlank() }?.let { current ->
+                modelList.firstOrNull { quickModelMatches(it.uid, current, level, speed) }?.let {
+                    noteRecentModel(backend, it.uid)
+                }
+            }
+            if (room != null && selectedMember != null) {
+                // 群聊模式：切指定成员的模型
+                val result = requestModelSwitch(buildJsonObject {
+                    put("model", model.uid)
+                    put("sessionId", selectedMember)
+                })
+                val m = result["model"]?.jsonObject
+                val responseUid = m?.get("uid")?.jsonPrimitive?.content ?: model.uid
+                val uid = readbackModelUid(selectedMember, responseUid, S)
+                val memberName = roomMemberModels[selectedMember]?.first ?: selectedMember
+                roomMemberModels[selectedMember] = Triple(memberName, roomMemberModels[selectedMember]?.second ?: backend, uid)
+                modelCurrent = uid
+                modelList.forEachIndexed { i, item -> modelList[i] = item.copy(isCurrent = item.uid == uid) }
+                noteCanonicalRecentModel(backend, uid)
+                chatItems.add(ChatItem.System(++itemSeq, stringsFor(lang).modelSwitchedForFmt.format(memberName, model.label.ifBlank { model.uid })))
+                loadSessionConfigOptions(selectedMember)
+            } else {
+                // 单聊模式
+                val sid = currentSession?.sessionId
+                val result = requestModelSwitch(buildJsonObject {
+                    put("model", model.uid)
+                    if (!sid.isNullOrBlank()) put("sessionId", sid)
+                })
+                val m = result["model"]?.jsonObject
+                if (m != null) {
+                    val responseUid = m["uid"]?.jsonPrimitive?.content ?: model.uid
+                    val uid = readbackModelUid(sid, responseUid, S)
+                    val label = m["label"]?.jsonPrimitive?.content ?: ""
+                    val cost = formatModelCost(S, m)
+                    noteCanonicalRecentModel(backend, uid)
+                    chatItems.add(ChatItem.System(++itemSeq, S.modelSwitched.format(uid, "$label $cost").trim()))
+                    refreshCurrentModel()
+                    if (sid != null) loadSessionConfigOptions(sid)
+                }
+            }
+            showModelPicker = false
+            modelFilter = ""
+        } catch (e: Exception) {
+            chatItems.add(ChatItem.Error(++itemSeq, S.modelSwitchError.format(e.message ?: "")))
         }
     }
 
@@ -1884,6 +1966,142 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             } catch (e: Exception) {
                 val S = stringsFor(lang)
                 chatItems.add(ChatItem.Error(++itemSeq, S.modelListError.format(e.message ?: "")))
+            }
+        }
+    }
+
+    private fun quickModelTarget(): Pair<String, String>? {
+        val room = currentRoom
+        if (room != null) {
+            val sid = selectedMemberSession
+                ?: roomMemberModels.keys.firstOrNull()
+                ?: room.members.firstOrNull()?.first
+                ?: return null
+            val backend = roomMemberModels[sid]?.second
+                ?: sessions.find { it.sessionId == sid }?.agent
+                ?: "devin"
+            return sid to backend
+        }
+        val session = currentSession ?: return null
+        return session.sessionId to session.agent
+    }
+
+    fun quickModelTargetName(): String? {
+        val room = currentRoom ?: return null
+        val sid = quickModelTarget()?.first ?: return null
+        return roomMemberModels[sid]?.first
+            ?: room.members.firstOrNull { it.first == sid }?.second
+            ?: sid
+    }
+
+    fun quickModelUid(): String {
+        val room = currentRoom
+        val target = quickModelTarget() ?: return modelCurrent
+        return if (room != null) roomMemberModels[target.first]?.third ?: modelCurrent else modelCurrent
+    }
+
+    fun quickConfigSummary(): String = sessionConfigOptions
+        .filter { it.id == "thought_level" || it.id == "speed" }
+        .mapNotNull { opt ->
+            val value = opt.currentValue.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            opt.options.firstOrNull { it.value == value }?.name ?: value
+        }
+        .joinToString(" · ")
+
+    fun prepareQuickModelState() {
+        viewModelScope.launch {
+            if (!hub.isConnected) return@launch
+            val target = quickModelTarget() ?: return@launch
+            fetchSessionConfigOptions(target.first)
+        }
+    }
+
+    private fun composeQuickModelUid(uid: String, level: String, speed: String?): String {
+        val q = uid.lowercase()
+        var composed = "$uid-$level"
+        for (l in listOf("low", "medium", "high", "xhigh", "max")) {
+            val suffix = "-$l"
+            if (q.endsWith(suffix)) {
+                composed = "${uid.dropLast(suffix.length)}-$level"
+                break
+            }
+        }
+        if (speed == "ultrafast") {
+            val sfx = when {
+                q.startsWith("swe-") -> "lightning"
+                q.startsWith("claude-") -> "fast"
+                else -> null
+            }
+            if (sfx != null) composed = "$composed-$sfx"
+        }
+        return composed
+    }
+
+    private fun quickModelMatches(rowUid: String, currentUid: String, level: String?, speed: String?): Boolean {
+        if (rowUid == currentUid) return true
+        if (level.isNullOrBlank()) return false
+        return composeQuickModelUid(rowUid, level, speed) == currentUid
+    }
+
+    private suspend fun fetchModelChoices(backend: String, sessionId: String?) {
+        val result = hubCall("model.list", buildJsonObject {
+            put("backend", backend)
+            if (!sessionId.isNullOrBlank()) put("sessionId", sessionId)
+        })
+        val current = result["current"]?.jsonPrimitive?.content ?: ""
+        val list = result["models"]?.jsonArray ?: emptyList()
+        modelList.clear()
+        modelList.addAll(list.map { it.jsonObject.toModelInfo(current) })
+        if (currentRoom != null && !sessionId.isNullOrBlank()) {
+            roomMemberModels[sessionId]?.let {
+                roomMemberModels[sessionId] = Triple(it.first, it.second, current)
+            }
+        } else {
+            modelCurrent = current
+        }
+    }
+
+    fun quickSwitchModel() {
+        if (quickModelSwitching) return
+        viewModelScope.launch {
+            val target = quickModelTarget()
+            if (target == null) {
+                loadModelList()
+                return@launch
+            }
+            quickModelSwitching = true
+            try {
+                val (targetSid, backend) = target
+                fetchSessionConfigOptions(targetSid)
+                fetchModelChoices(backend, targetSid)
+                val rows = modelList.filter { it.backend == backend }
+                val recents = recentUidsFor(backend)
+                    .mapNotNull { uid -> rows.firstOrNull { it.uid == uid } }
+                    .distinctBy { it.uid }
+                if (recents.size < 2) {
+                    loadModelList()
+                    return@launch
+                }
+                val currentUid = quickModelUid()
+                val level = sessionConfigOptions.firstOrNull { it.id == "thought_level" }?.currentValue
+                val speed = sessionConfigOptions.firstOrNull { it.id == "speed" }?.currentValue
+                val currentIndex = recents.indexOfFirst { quickModelMatches(it.uid, currentUid, level, speed) }
+                val next = if (currentIndex >= 0) {
+                    recents[(currentIndex + 1) % recents.size]
+                } else {
+                    recents.firstOrNull { !quickModelMatches(it.uid, currentUid, level, speed) } ?: recents.first()
+                }
+                if (quickModelMatches(next.uid, currentUid, level, speed)) {
+                    loadModelList()
+                    return@launch
+                }
+                if (currentRoom != null) selectedMemberSession = targetSid
+                performModelSwitch(next)
+            } catch (e: Exception) {
+                val S = stringsFor(lang)
+                chatItems.add(ChatItem.Error(++itemSeq, S.modelSwitchError.format(e.message ?: "")))
+            } finally {
+                quickModelSwitching = false
             }
         }
     }
@@ -4218,6 +4436,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         viewModelScope.launch { refreshSessionArtifacts(session.sessionId) }
         refreshCurrentModel()
+        loadSessionConfigOptions(session.sessionId)
         refreshMemberStatus()
         refreshSessionUsage(session.sessionId)
     }
@@ -7724,28 +7943,45 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    // 过滤出非模型的 select 型会话配置项（mode/thought_level 等）
+    // 过滤模型本身，完整保留 ACP select/boolean 及自定义文本/数值型会话配置项
     private fun parseSessionConfigOptions(raw: JsonArray?): List<SessionConfigOption> {
         if (raw == null) return emptyList()
+        fun parseValue(vo: JsonObject): SessionConfigOptionValue? {
+            val value = vo["value"]?.jsonPrimitive?.content ?: return null
+            return SessionConfigOptionValue(
+                value = value,
+                name = vo["name"]?.jsonPrimitive?.content ?: value,
+                description = vo["description"]?.jsonPrimitive?.content,
+            )
+        }
         return raw.mapNotNull { el ->
             val o = el as? JsonObject ?: return@mapNotNull null
-            val id = o["id"]?.jsonPrimitive?.content ?: return@mapNotNull null
-            if (id == "model") return@mapNotNull null
-            val options = o["options"]?.jsonArray?.mapNotNull { v ->
-                val vo = v as? JsonObject ?: return@mapNotNull null
-                val value = vo["value"]?.jsonPrimitive?.content ?: return@mapNotNull null
-                SessionConfigOptionValue(
-                    value = value,
-                    name = vo["name"]?.jsonPrimitive?.content ?: value,
-                    description = vo["description"]?.jsonPrimitive?.content,
-                )
-            } ?: return@mapNotNull null
-            if (options.isEmpty()) return@mapNotNull null
+            val id = o["id"]?.jsonPrimitive?.contentOrNull
+                ?: o["configId"]?.jsonPrimitive?.contentOrNull
+                ?: return@mapNotNull null
+            if (id == "model" || o["category"]?.jsonPrimitive?.contentOrNull == "model") return@mapNotNull null
+            val options = o["options"]?.jsonArray?.flatMap { v ->
+                val vo = v as? JsonObject ?: return@flatMap emptyList()
+                val direct = parseValue(vo)
+                if (direct != null) listOf(direct)
+                else vo["options"]?.jsonArray?.mapNotNull { nested ->
+                    (nested as? JsonObject)?.let(::parseValue)
+                } ?: emptyList()
+            } ?: emptyList()
+            val rawCurrent = o["currentValue"]?.jsonPrimitive
+            val currentValue = rawCurrent?.content ?: ""
+            val type = o["type"]?.jsonPrimitive?.contentOrNull ?: when {
+                options.isNotEmpty() -> "select"
+                rawCurrent?.contentOrNull == "true" || rawCurrent?.contentOrNull == "false" -> "boolean"
+                else -> "string"
+            }
+            if (type == "select" && options.isEmpty()) return@mapNotNull null
             SessionConfigOption(
                 id = id,
                 name = o["name"]?.jsonPrimitive?.content ?: id,
-                currentValue = o["currentValue"]?.jsonPrimitive?.content ?: "",
+                currentValue = currentValue,
                 options = options,
+                type = type,
             )
         }
     }

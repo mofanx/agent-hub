@@ -1,5 +1,5 @@
 import type { Room } from "./room.js";
-import type { ModelBackend } from "./model.js";
+import type { ModelBackend, ModelInfo } from "./model.js";
 
 export type SlashCmd = { command: string; mentions: string[]; args: string[] };
 
@@ -18,7 +18,7 @@ export function parseSlash(text: string): SlashCmd | null {
 export const SESSION_MODES = new Set(["accept-edits", "ask", "plan", "bypass", "smart", "autonomous"]);
 
 /** dispatch 白名单：这些 /命令 由 hub 侧 handler 处理；其余 /x 透传给 agent（兼容 agent skill） */
-export const HUB_SLASH_COMMANDS = new Set(["stop", "mode", "bypass"]);
+export const HUB_SLASH_COMMANDS = new Set(["stop", "mode", "bypass", "model"]);
 
 /** /mode、/bypass 处理所需的外部依赖，由 index.ts 注入（测试可替身） */
 export type ModeSlashDeps = {
@@ -114,4 +114,80 @@ export async function handleRoomModeSlash(
   for (const b of backends) deps.setBackendConfig(b, "mode", mode);
 
   return { mode, applied, failed, backendDefault: backends.length > 0 };
+}
+
+export const MODEL_USAGE = "usage: /model [模型名] [@成员]（如 /model swe-2-1-high @devin；speed 后缀：-lightning/-fast）";
+
+export type ModelSlashDeps = {
+  memberBackendType(sessionId: string): ModelBackend;
+  memberDisplayName(member: { sessionId: string; name: string }): string;
+  configOptions(sessionId: string): unknown[] | null;
+  current(backend: ModelBackend, sessionId: string, options?: unknown[] | null): { uid: string };
+  setForSession(name: string, sessionId: string, backend: ModelBackend): Promise<ModelInfo>;
+};
+
+function modelSlashTargetName(slash: SlashCmd): string | null {
+  if (slash.args.length === 0) return null;
+  if (slash.args.length !== 1) throw new Error(MODEL_USAGE);
+  return slash.args[0]!;
+}
+
+export async function handleSessionModelSlash(
+  sessionId: string,
+  slash: SlashCmd,
+  deps: ModelSlashDeps,
+): Promise<unknown> {
+  const backend = deps.memberBackendType(sessionId);
+  const options = deps.configOptions(sessionId);
+  const name = modelSlashTargetName(slash);
+  if (!name) {
+    return { action: "show", sessionId, current: deps.current(backend, sessionId, options).uid, configOptions: options ?? [] };
+  }
+  try {
+    const model = await deps.setForSession(name, sessionId, backend);
+    return { action: "set", sessionId, model: model.uid, configOptions: deps.configOptions(sessionId) ?? [] };
+  } catch (error) {
+    throw new Error(`${String((error as Error)?.message ?? error)}; ${MODEL_USAGE}`);
+  }
+}
+
+export async function handleRoomModelSlash(
+  room: Room,
+  slash: SlashCmd,
+  deps: ModelSlashDeps,
+): Promise<unknown> {
+  const name = modelSlashTargetName(slash);
+  const matches = (m: { sessionId: string; name: string }, mention: string) =>
+    m.name === mention || deps.memberDisplayName(m) === mention;
+  if (!name) {
+    return {
+      action: "show",
+      members: room.members.map((m) => {
+        const backend = deps.memberBackendType(m.sessionId);
+        const options = deps.configOptions(m.sessionId);
+        return { sessionId: m.sessionId, name: m.name, current: deps.current(backend, m.sessionId, options).uid, configOptions: options ?? [] };
+      }),
+    };
+  }
+  const targets = slash.mentions.length
+    ? room.members.filter((m) => slash.mentions.some((mention) => matches(m, mention)))
+    : room.members;
+  const unknownMention = slash.mentions.some((mention) => !room.members.some((m) => matches(m, mention)));
+  if (!targets.length || unknownMention) {
+    throw new Error(`unknown member mention; ${MODEL_USAGE}`);
+  }
+  const applied: string[] = [];
+  const failed: string[] = [];
+  const models: Record<string, string> = {};
+  for (const member of targets) {
+    try {
+      const model = await deps.setForSession(name, member.sessionId, deps.memberBackendType(member.sessionId));
+      applied.push(member.sessionId);
+      models[member.sessionId] = model.uid;
+    } catch {
+      failed.push(member.sessionId);
+    }
+  }
+  if (!applied.length) throw new Error(`model switch failed; ${MODEL_USAGE}`);
+  return { action: "set", requested: name, applied, failed, models };
 }

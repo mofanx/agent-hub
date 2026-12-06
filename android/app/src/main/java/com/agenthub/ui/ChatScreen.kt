@@ -1414,6 +1414,7 @@ pendingClarification?.let { clarFlow ->
                     )
                 }
             }
+            ModelQuickBar(vm)
             Row(
                 Modifier
                     .padding(horizontal = 12.dp, vertical = 8.dp)

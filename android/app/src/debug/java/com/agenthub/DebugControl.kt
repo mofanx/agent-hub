@@ -147,6 +147,53 @@ class DebugControl : BroadcastReceiver() {
                     vm.profiles.forEach { p -> add(buildJsonObject { put("name", p.name); put("address", p.address) }) }
                 }
             })
+            "model_state" -> log(buildJsonObject {
+                put("sessionId", vm.currentSession?.sessionId ?: "")
+                put("modelCurrent", vm.modelCurrent)
+                put("quickUid", vm.quickModelUid())
+                put("quickConfig", vm.quickConfigSummary())
+                put("quickSwitching", vm.quickModelSwitching)
+                put("modelCount", vm.modelList.size)
+                put("pickerOpen", vm.showModelPicker)
+                putJsonArray("configOptions") {
+                    vm.sessionConfigOptions.forEach { opt ->
+                        add(buildJsonObject {
+                            put("id", opt.id)
+                            put("type", opt.type)
+                            put("currentValue", opt.currentValue)
+                            put("values", opt.options.joinToString(",") { it.value })
+                        })
+                    }
+                }
+                putJsonArray("recentModels") {
+                    vm.recentModels.forEach { add(JsonPrimitive(it)) }
+                }
+            })
+            "quick_model" -> {
+                vm.quickSwitchModel()
+                log(buildJsonObject { put("quickModel", "requested") })
+            }
+            "open_model_picker" -> {
+                vm.loadModelList()
+                log(buildJsonObject { put("modelPicker", "requested") })
+            }
+            "select_model" -> {
+                val uid = intent.getStringExtra("uid") ?: ""
+                val model = vm.modelList.find { it.uid == uid || it.aliases.contains(uid) || it.slug == uid }
+                if (model == null) { Log.w(TAG, """{"error":"model_not_loaded","uid":"$uid"}"""); return }
+                vm.switchModel(model)
+                log(buildJsonObject { put("selectModel", uid) })
+            }
+            "set_config" -> {
+                val sid = vm.currentSession?.sessionId
+                val configId = intent.getStringExtra("configId") ?: ""
+                val value = intent.getStringExtra("value") ?: ""
+                if (sid == null || configId.isBlank() || value.isBlank()) { Log.w(TAG, """{"error":"set_config_bad_params"}"""); return }
+                val opt = vm.sessionConfigOptions.find { it.id == configId }
+                val typedValue: Any = if (opt?.type == "boolean") value.equals("true", ignoreCase = true) else value
+                vm.setSessionConfigOption(sid, configId, typedValue)
+                log(buildJsonObject { put("setConfig", configId); put("value", value); put("type", opt?.type ?: "") })
+            }
             "timeline_all" -> {
                 val items = vm.chatItems.toList()
                 Log.i(TAG, buildJsonObject {

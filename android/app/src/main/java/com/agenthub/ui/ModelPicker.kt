@@ -1,7 +1,9 @@
 package com.agenthub.ui
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -17,6 +19,7 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -32,6 +35,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -57,6 +61,82 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+fun ModelQuickBar(vm: ChatViewModel) {
+    val S = LocalStrings.current
+    val room = vm.currentRoom
+    val targetSid = if (room != null) {
+        vm.selectedMemberSession ?: vm.roomMemberModels.keys.firstOrNull() ?: room.members.firstOrNull()?.first
+    } else {
+        vm.currentSession?.sessionId
+    }
+    if (targetSid == null) return
+    LaunchedEffect(targetSid, room?.roomId, vm.currentSession?.sessionId) {
+        vm.prepareQuickModelState()
+    }
+    val uid = vm.quickModelUid()
+    val targetName = vm.quickModelTargetName()
+    val configSummary = vm.quickConfigSummary()
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Surface(
+            modifier = Modifier
+                .weight(1f, fill = false)
+                .combinedClickable(
+                    enabled = !vm.quickModelSwitching,
+                    onClick = { vm.quickSwitchModel() },
+                    onLongClick = { vm.loadModelList() },
+                ),
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    Icons.Filled.Bolt,
+                    contentDescription = S.modelQuickSwitchHint,
+                    modifier = Modifier.size(14.dp),
+                    tint = MaterialTheme.colorScheme.primary,
+                )
+                Spacer(Modifier.width(6.dp))
+                Column {
+                    Text(
+                        buildString {
+                            if (!targetName.isNullOrBlank()) append("@$targetName · ")
+                            append(uid.ifBlank { "…" })
+                            if (vm.quickModelSwitching) append(" …")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    if (configSummary.isNotBlank()) {
+                        Text(
+                            configSummary,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        TextButton(
+            onClick = { vm.loadModelList() },
+            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+        ) {
+            Text(S.modelQuickOpenPicker, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelPicker = false }) {
@@ -74,7 +154,7 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
 
     val filter = vm.modelFilter
     var filtersExpanded by remember { mutableStateOf(false) }
-    var configExpanded by remember { mutableStateOf(false) }
+    var configExpanded by remember { mutableStateOf(true) }
     // 切换成员时清空筛选（模型列表已换为成员后端）
     LaunchedEffect(selectedMember) {
         selectedTiers.clear()
@@ -324,16 +404,44 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier.width(88.dp),
                                                 )
-                                                LazyRow(Modifier.weight(1f)) {
-                                                    items(opt.options, key = { it.value }) { o ->
-                                                        FilterChip(
-                                                            selected = opt.currentValue == o.value,
-                                                            onClick = {
-                                                                vm.setSessionConfigOption(configTargetSid, opt.id, o.value)
+                                                when {
+                                                    opt.type == "boolean" -> {
+                                                        Spacer(Modifier.weight(1f))
+                                                        Switch(
+                                                            checked = opt.currentValue == "true",
+                                                            onCheckedChange = { checked ->
+                                                                vm.setSessionConfigOption(configTargetSid, opt.id, checked)
                                                             },
-                                                            label = { Text(o.name) },
-                                                            modifier = Modifier.padding(end = 8.dp),
                                                         )
+                                                    }
+                                                    opt.options.isNotEmpty() -> LazyRow(Modifier.weight(1f)) {
+                                                        items(opt.options, key = { it.value }) { o ->
+                                                            FilterChip(
+                                                                selected = opt.currentValue == o.value,
+                                                                onClick = {
+                                                                    vm.setSessionConfigOption(configTargetSid, opt.id, o.value)
+                                                                },
+                                                                label = { Text(o.name) },
+                                                                modifier = Modifier.padding(end = 8.dp),
+                                                            )
+                                                        }
+                                                    }
+                                                    else -> {
+                                                        var input by remember(opt.id, opt.currentValue) { mutableStateOf(opt.currentValue) }
+                                                        val numeric = opt.type == "number" || opt.type == "integer"
+                                                        val valid = !numeric || if (opt.type == "integer") input.matches(Regex("-?\\d+")) else input.toDoubleOrNull() != null
+                                                        OutlinedTextField(
+                                                            value = input,
+                                                            onValueChange = { input = it },
+                                                            singleLine = true,
+                                                            isError = !valid,
+                                                            textStyle = MaterialTheme.typography.labelSmall,
+                                                            modifier = Modifier.weight(1f).padding(vertical = 2.dp),
+                                                        )
+                                                        TextButton(
+                                                            enabled = valid && input != opt.currentValue,
+                                                            onClick = { vm.setSessionConfigOption(configTargetSid, opt.id, input) },
+                                                        ) { Text(S.configApply) }
                                                     }
                                                 }
                                             }

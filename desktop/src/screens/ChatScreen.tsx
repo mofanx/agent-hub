@@ -51,6 +51,8 @@ import {
 import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
+import { ModelQuickBar } from "../components/ModelQuickBar";
+import { SessionConfigControl } from "../components/SessionConfigControl";
 import { modeLabel } from "./session-shared";
 
 type SidePanelKind = "files" | "flow" | "blackboard" | "artifact" | "event" | null;
@@ -899,6 +901,7 @@ export function ChatScreen() {
             )}
           </div>
 
+          {draftScope && <ModelQuickBar />}
           {draftScope && <Composer key={draftScope} scope={draftScope} actionsRef={composerRef} onImageClick={handleImageClick} />}
         </div>
 
@@ -5129,16 +5132,11 @@ function ModelPicker() {
               {opts.map((opt) => (
                 <div className="model-picker-chip-row" key={opt.id} style={{ alignItems: "center" }}>
                   <span style={{ opacity: 0.6, fontSize: "0.8rem", marginRight: "0.25rem" }}>{optLabel(opt)}</span>
-                  {(opt.options ?? []).map((o) => (
-                    <button
-                      key={o.value}
-                      className={`model-chip ${opt.currentValue === o.value ? "active" : ""}`}
-                      title={o.description ?? o.value}
-                      onClick={() => void store.setSessionConfigOption(targetSid, opt.id, o.value)}
-                    >
-                      {o.name}
-                    </button>
-                  ))}
+                  <SessionConfigControl
+                    opt={opt}
+                    S={S}
+                    onChange={(value) => void store.setSessionConfigOption(targetSid, opt.id, value)}
+                  />
                 </div>
               ))}
             </div>

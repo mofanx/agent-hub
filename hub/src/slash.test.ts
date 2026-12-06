@@ -52,12 +52,12 @@ const slash = (text: string) => {
 };
 
 describe("slash dispatch 白名单", () => {
-  it("stop/mode/bypass 进 handler；其余未知 /x 透传（agent skill 兼容）", () => {
-    for (const cmd of ["stop", "mode", "bypass"]) {
+  it("stop/mode/bypass/model 进 handler；其余未知 /x 透传（agent skill 兼容）", () => {
+    for (const cmd of ["stop", "mode", "bypass", "model"]) {
       assert.equal(HUB_SLASH_COMMANDS.has(cmd), true, `${cmd} 应进 handler`);
     }
-    // /model、/review 等不在白名单 → dispatch 落到普通消息路径，透传给 agent
-    for (const cmd of ["model", "review", "skill-foo"]) {
+    // /review 等不在白名单 → dispatch 落到普通消息路径，透传给 agent
+    for (const cmd of ["review", "skill-foo"]) {
       const s = slash(`/${cmd} arg1`);
       assert.equal(s.command, cmd);
       assert.equal(HUB_SLASH_COMMANDS.has(s.command), false, `/${cmd} 应透传`);

@@ -2881,3 +2881,86 @@ div.turn-tail {
   font-size: 12px;
   cursor: pointer;
 }
+
+.model-quickbar {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.35rem 0.75rem 0;
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.model-quick-current,
+.model-quick-select {
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border-radius: 999px;
+  min-height: 1.65rem;
+  padding: 0.15rem 0.55rem;
+  font-size: 0.75rem;
+}
+
+.model-quick-current {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  max-width: 16rem;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.model-quick-current span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.model-quick-current:hover,
+.model-quick-select:hover {
+  border-color: var(--accent);
+}
+
+.model-quick-recent,
+.model-quick-option {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  white-space: nowrap;
+}
+
+.model-quick-label {
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+}
+
+.model-quick-select {
+  max-width: 10rem;
+}
+
+.model-quick-checkbox {
+  accent-color: var(--accent);
+  width: 1rem;
+  height: 1rem;
+}
+
+.model-config-input-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.model-config-input {
+  border: 1px solid var(--border);
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border-radius: 999px;
+  min-height: 1.65rem;
+  padding: 0.15rem 0.5rem;
+  font-size: 0.75rem;
+  width: 7.5rem;
+}
+
+.model-config-input[aria-invalid="true"] {
+  border-color: var(--danger, #d33);
+}
