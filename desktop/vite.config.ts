@@ -7,6 +7,19 @@ const host = process.env.TAURI_DEV_HOST;
 // https://vite.dev/config/
 export default defineConfig(async () => ({
   plugins: [react()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ["react", "react-dom", "react/jsx-runtime", "react-dom/client"],
+          markdown: ["marked"],
+          icons: ["lucide-react"],
+          tauri: ["@tauri-apps/api", "@tauri-apps/plugin-notification", "@tauri-apps/plugin-opener"],
+          qrcode: ["qrcode"],
+        },
+      },
+    },
+  },
 
   // Vite options tailored for Tauri development and only applied in `tauri dev` or `tauri build`
   //

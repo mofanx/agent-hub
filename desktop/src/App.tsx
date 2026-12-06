@@ -1,16 +1,37 @@
-import { useEffect } from "react";
+import { lazy, Suspense, useEffect, type ComponentType } from "react";
 import { X } from "lucide-react";
 import { useHubStore } from "./hub/store";
 import { stringsFor } from "./hub/strings";
-import { HubConfigScreen } from "./screens/HubConfigScreen";
 import { HomeScreen } from "./screens/HomeScreen";
-import { ChatScreen } from "./screens/ChatScreen";
-import { SettingsScreen } from "./screens/SettingsScreen";
-import { ScheduleScreen } from "./screens/ScheduleScreen";
 import { Sidebar } from "./components/Sidebar";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ConnectionStatusBar } from "./components/ConnectionStatusBar";
 import { RoomDialog } from "./screens/dialogs/RoomDialog";
+
+import { HubConfigScreen } from "./screens/HubConfigScreen";
+
+const lazyRetryResetters = new Set<() => void>();
+
+function resetLazyRetries() {
+  for (const reset of lazyRetryResetters) reset();
+}
+
+function lazyWithRetry(loader: () => Promise<{ default: ComponentType }>) {
+  let Lazy = lazy(loader);
+  lazyRetryResetters.add(() => {
+    Lazy = lazy(loader);
+  });
+  return function LazyWithRetry() {
+    return <Lazy />;
+  };
+}
+
+const loadChatScreen = () => import("./screens/ChatScreen").then((m) => ({ default: m.ChatScreen }));
+const loadSettingsScreen = () => import("./screens/SettingsScreen").then((m) => ({ default: m.SettingsScreen }));
+const loadScheduleScreen = () => import("./screens/ScheduleScreen").then((m) => ({ default: m.ScheduleScreen }));
+const ChatScreen = lazyWithRetry(loadChatScreen);
+const SettingsScreen = lazyWithRetry(loadSettingsScreen);
+const ScheduleScreen = lazyWithRetry(loadScheduleScreen);
 
 function App() {
   const screen = useHubStore((s) => s.screen);
@@ -19,10 +40,20 @@ function App() {
   const editRoomTarget = useHubStore((s) => s.editRoomTarget);
   const init = useHubStore((s) => s.init);
   const closeEditRoomDialog = useHubStore((s) => s.closeEditRoomDialog);
+  const lang = useHubStore((s) => s.lang);
+  const S = stringsFor(lang);
+  const screenFallback = <div className="screen-loading">{S.loadingDots}</div>;
 
   useEffect(() => {
     void init();
   }, [init]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      void loadChatScreen().catch((err) => console.debug("chat screen background prefetch failed", err));
+    }, 800);
+    return () => clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const root = document.documentElement;
@@ -65,9 +96,13 @@ function App() {
         <main className="main">
           <div key={screen} className="screen">
             {screen === "sessions" && <HomeScreen />}
-            {(screen === "chat" || screen === "room") && <ChatScreen />}
-            {screen === "settings" && <SettingsScreen />}
-            {screen === "schedule" && <ScheduleScreen />}
+            <Suspense fallback={screenFallback}>
+              {(screen === "chat" || screen === "room") && <ChatScreen />}
+            </Suspense>
+            <Suspense fallback={screenFallback}>
+              {screen === "settings" && <SettingsScreen />}
+              {screen === "schedule" && <ScheduleScreen />}
+            </Suspense>
           </div>
         </main>
       </div>
@@ -92,7 +127,10 @@ export default function AppShell() {
         retry: S.retryAction,
         reload: S.reloadApp,
       }}
-      onReset={() => useHubStore.setState({ connectError: null, editRoomTarget: null, screen: "sessions" })}
+      onReset={() => {
+        resetLazyRetries();
+        useHubStore.setState({ connectError: null, editRoomTarget: null, screen: "sessions" });
+      }}
     >
       <App />
     </ErrorBoundary>

@@ -1,5 +1,7 @@
-import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { useShallow } from "zustand/react/shallow";
+import { invoke, isTauri } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   Activity,
   ArrowDown,
@@ -41,7 +43,11 @@ import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionSt
 import type { ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
-import { DRAFT_TEXT_LIMIT, drafts, type Draft } from "../hub/drafts";
+import {
+  ATTACHMENT_COUNT, ATTACHMENT_FILE_MIB, ATTACHMENT_TOTAL_MIB, DRAFT_TEXT_LIMIT,
+  attachmentBytes, attachmentSendBudget, drafts, encodeAttachmentImage, filesFromClipboard, hasTransparentPixels, isNativeDropInZone, readAttachmentBatch, readNativePasteFile, selectAttachmentFiles,
+  shouldReadNativePaste, type Draft,
+} from "../hub/drafts";
 import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
@@ -1059,6 +1065,33 @@ export function ChatScreen() {
 }
 
 const EMPTY_DRAFT: Draft = { text: "", start: 0, end: 0, attachments: [] };
+const ATTACH_MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp",
+};
+const EXTRA_TEXT_EXT = new Set(["mjs", "cjs", "cs", "scala", "ps1", "bat", "r", "m", "pl"]);
+
+function attachmentMime(file: File): string {
+  if (file.type.startsWith("image/") || file.type.startsWith("text/") || file.type === "application/pdf") return file.type;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  if (Object.prototype.hasOwnProperty.call(ATTACH_MIME_BY_EXT, ext)) return ATTACH_MIME_BY_EXT[ext]!;
+  if (ATTACH_TEXT_EXT.has(ext) || EXTRA_TEXT_EXT.has(ext)) return "text/plain";
+  return "";
+}
+
+function readAttachment(file: File, name: string, mimeType: string, signal: AbortSignal): Promise<Attachment> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) { reject(signal.reason); return; }
+    const reader = new FileReader();
+    const abort = () => reader.abort();
+    signal.addEventListener("abort", abort, { once: true });
+    reader.onloadend = () => signal.removeEventListener("abort", abort);
+    reader.onload = () => resolve({ mimeType, base64: String(reader.result ?? "").split(",")[1] ?? "", name });
+    reader.onerror = () => reject(reader.error);
+    reader.onabort = () => reject(signal.reason);
+    reader.readAsDataURL(file);
+  });
+}
 
 const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   scope: string;
@@ -1076,6 +1109,8 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
     addCommand: s.addCommand, removeCommand: s.removeCommand, skills: s.skills,
   })));
   const S = stringsFor(store.lang);
+  const attachmentLimits = S.attachmentLimitsFmt.replace("%count", String(ATTACHMENT_COUNT))
+    .replace("%file", String(ATTACHMENT_FILE_MIB)).replace("%total", String(ATTACHMENT_TOTAL_MIB));
   const isRoom = !!store.currentRoom;
   const flowActive = isRoom && !!store.flow &&
     store.flow.phase !== "done" && store.flow.phase !== "awaiting-retry";
@@ -1085,9 +1120,14 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   const [input, setText] = useState(initialDraft.text);
   const [attachments, setAttachments] = useState(initialDraft.attachments);
   const [readingFiles, setReadingFiles] = useState(0);
+  const [rejectedFiles, setRejectedFiles] = useState<string[]>([]);
+  const [oversizedFiles, setOversizedFiles] = useState<string[]>([]);
+  const [nativePasteFailed, setNativePasteFailed] = useState(false);
+  const draftStorageFailed = useSyncExternalStore(drafts.subscribeStorage, drafts.storageFailed);
   const pendingFiles = useRef(0);
   const fileQueue = useRef(Promise.resolve());
-  const mounted = useRef(false);
+  const fileReads = useRef<AbortController | null>(null);
+  const nativePastePending = useRef(false);
   const [cmdOpen, setCmdOpen] = useState(false);
   const [suggestOpen, setSuggestOpen] = useState(true);
   const [suggestIndex, setSuggestIndex] = useState(0);
@@ -1099,16 +1139,44 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   const [filePickerOpen, setFilePickerOpen] = useState(false);
   const [replyHelp, setReplyHelp] = useState<{ helpId: string; name: string; taskId: string; question: string } | null>(null);
   const [dropActive, setDropActive] = useState(false);
+  const dropZone = useRef<HTMLDivElement>(null);
+  const handleNativeDrop = useRef<(paths: string[]) => void>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useLayoutEffect(() => {
-    mounted.current = true;
+    const controller = new AbortController();
+    fileReads.current = controller;
     drafts.touch(scope);
     return () => {
-      mounted.current = false;
+      controller.abort();
+      fileReads.current = null;
       drafts.flush();
     };
+  }, [scope]);
+
+  useEffect(() => {
+    if (!isTauri() || !navigator.userAgent.includes("Linux")) return;
+    const nativeWindow = getCurrentWindow();
+    let disposed = false;
+    const unlisten: (() => void)[] = [];
+    const track = (listener: Promise<() => void>) => void listener.then((stop) => {
+      if (disposed) stop(); else unlisten.push(stop);
+    }, () => {});
+    void nativeWindow.scaleFactor().then((gtkScale) => {
+      if (disposed) return;
+      track(nativeWindow.onScaleChanged(({ payload }) => { gtkScale = payload.scaleFactor; }));
+      track(nativeWindow.onDragDropEvent(({ payload }) => {
+        if (disposed) return;
+        if (payload.type === "leave") { setDropActive(false); return; }
+        const bounds = dropZone.current?.getBoundingClientRect();
+        // Wry forwards GTK widget coordinates without converting them to physical pixels.
+        const inZone = !!bounds && isNativeDropInZone(payload.position, bounds, window.devicePixelRatio, gtkScale);
+        setDropActive(payload.type !== "drop" && inZone);
+        if (payload.type === "drop" && inZone) handleNativeDrop.current?.(payload.paths);
+      }));
+    }, () => {});
+    return () => { disposed = true; unlisten.forEach((stop) => stop()); };
   }, [scope]);
 
   const writeDraft = useCallback((next: Draft) => {
@@ -1341,9 +1409,11 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
     setText("");
     setAttachments(EMPTY_DRAFT.attachments);
     setReplyHelp(null);
+    setRejectedFiles([]);
+    setOversizedFiles([]);
   };
 
-  const onPickImage = () => fileInputRef.current?.click();
+  const onPickAttachments = () => fileInputRef.current?.click();
 
   const handleFileSelect = useCallback((path: string) => {
     if (draftScopeFor(useHubStore.getState()) !== scope) return;
@@ -1362,114 +1432,96 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
     },
   }), [actionsRef, cmdOpen, handleFileSelect, hasSuggestions, suggestOpen]);
 
-  const ATTACH_MAX_MB = 20;
-  const ATTACH_MAX_BYTES = ATTACH_MAX_MB * 1024 * 1024;
-  const ATTACH_TOTAL_BYTES = 32 * 1024 * 1024;
-  // 图片压缩（与 Android 对称）：长边 ≤2048 + webp q85；gif/svg 跳过；失败/无收益回退原图不阻塞发送
-  const compressImageIfUseful = (f: File): Promise<{ base64: string; mimeType: string; name: string } | null> => {
+  const compressImageIfUseful = (f: File, maxBytes: number, signal: AbortSignal): Promise<File | null> => {
     if (!f.type.startsWith("image/") || f.type === "image/gif" || f.type === "image/svg+xml") return Promise.resolve(null);
-    if (f.size <= 2 * 1024 * 1024) return Promise.resolve(null);
+    if (signal.aborted || maxBytes < 1 || f.size <= Math.min(2 * 1024 * 1024, maxBytes)) return Promise.resolve(null);
     return new Promise((resolve) => {
       const url = URL.createObjectURL(f);
       const img = new Image();
-      img.onload = () => {
-        try {
-          const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
-          if (!longEdge) { resolve(null); return; }
-          const scale = longEdge > 2048 ? 2048 / longEdge : 1;
-          const canvas = document.createElement("canvas");
-          canvas.width = Math.max(1, Math.round(img.naturalWidth * scale));
-          canvas.height = Math.max(1, Math.round(img.naturalHeight * scale));
-          const ctx = canvas.getContext("2d");
-          if (!ctx) { resolve(null); return; }
-          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-          canvas.toBlob((blob) => {
-            if (!blob || blob.size >= f.size) { resolve(null); return; }
-            const reader = new FileReader();
-            reader.onload = () => {
-              const base64 = String(reader.result ?? "").split(",")[1] ?? "";
-              resolve(base64 ? {
-                base64,
-                mimeType: "image/webp",
-                name: f.name.replace(/\.[^.]+$/, "") + ".webp",
-              } : null);
-            };
-            reader.onerror = reader.onabort = () => resolve(null);
-            reader.readAsDataURL(blob);
-          }, "image/webp", 0.85);
-        } catch { resolve(null); } finally { URL.revokeObjectURL(url); }
+      const finish = (result: File | null) => {
+        signal.removeEventListener("abort", abort);
+        URL.revokeObjectURL(url);
+        resolve(result);
       };
-      img.onerror = () => { URL.revokeObjectURL(url); resolve(null); };
+      const abort = () => {
+        img.onload = img.onerror = null;
+        img.removeAttribute("src");
+        finish(null);
+      };
+      signal.addEventListener("abort", abort, { once: true });
+      img.onload = () => {
+        const canvas = document.createElement("canvas");
+        const longEdge = Math.max(img.naturalWidth, img.naturalHeight);
+        const firstEdge = Math.min(2048, longEdge);
+        const probeWidth = Math.max(1, Math.round(img.naturalWidth * firstEdge / longEdge));
+        const probeHeight = Math.max(1, Math.round(img.naturalHeight * firstEdge / longEdge));
+        let preserveAlpha = true;
+        try {
+          canvas.width = probeWidth;
+          canvas.height = probeHeight;
+          const probe = canvas.getContext("2d", { willReadFrequently: true });
+          if (!probe) { finish(null); return; }
+          probe.drawImage(img, 0, 0, probeWidth, probeHeight);
+          preserveAlpha = hasTransparentPixels(probe.getImageData(0, 0, probeWidth, probeHeight).data);
+        } catch {}
+        void encodeAttachmentImage(img.naturalWidth, img.naturalHeight, maxBytes, signal,
+          (width, height, mime, quality) => new Promise((resolveBlob) => {
+            canvas.width = width;
+            canvas.height = height;
+            const ctx = canvas.getContext("2d");
+            if (!ctx) { resolveBlob(null); return; }
+            if (mime === "image/jpeg") {
+              ctx.fillStyle = "#fff";
+              ctx.fillRect(0, 0, width, height);
+            }
+            ctx.drawImage(img, 0, 0, width, height);
+            canvas.toBlob(resolveBlob, mime, quality);
+          }), preserveAlpha).then((blob) => {
+          if (!blob || blob.size >= f.size) { finish(null); return; }
+          const ext = blob.type === "image/jpeg" ? "jpg" : blob.type.slice("image/".length);
+          finish(new File([blob], `${f.name.replace(/\.[^.]+$/, "")}.${ext}`, { type: blob.type }));
+        }, () => finish(null));
+      };
+      img.onerror = () => finish(null);
       img.src = url;
     });
   };
 
-  // 附件白名单与限制（与 Android 对称）：图片/常见文档，≤20MB/个，≤32MB 总，≤5 个
-  const ATTACH_EXT_OK = new Set([...ATTACH_TEXT_EXT,
-    "pdf","png","jpg","jpeg","gif","webp","svg","bmp","mjs","cjs","cs","scala","ps1","bat","r","m","pl"]);
-  const ATTACH_OK = (t: string, name = "") => {
-    const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";
-    return t.startsWith("image/") || t.startsWith("text/") || t === "application/pdf" ||
-      ATTACH_EXT_OK.has(ext);
-  };
   // 统一附件入口：file input / 粘贴 / 拖拽共用同一校验+压缩+入列管线
   const ingestFiles = (files: Iterable<File>) => {
-    const rejected: string[] = [];
-    const accepted: File[] = [];
-    const canApply = () => mounted.current && draftScopeFor(useHubStore.getState()) === scope;
-    const notifyRejected = (names: string[]) => {
-      (useHubStore.getState() as { notify?: (m: string) => void }).notify?.(
-        S.attachRejectedFmt.replace("%s", names.join(", ")).replace("%d", String(ATTACH_MAX_MB)),
-      );
-    };
-    const bytes = (attachment: Attachment) => Math.ceil(attachment.base64.length * 3 / 4);
-    for (let f of files) {
-      // 粘贴截图等来源的 File 可能无 name——归一化避免压缩重命名产出裸 ".webp"
-      if (!f.name) {
-        const ext = f.type.split("/")[1]?.split(";")[0] || "bin";
-        f = new File([f], `pasted-${Date.now()}.${ext}`, { type: f.type });
-      }
-      // 图片放宽到 64MB 输入硬顶（压缩后执行正式上限）；非图片仍按 20MB 预拒
-      const isImage = f.type.startsWith("image/");
-      const preLimit = isImage ? 64 * 1024 * 1024 : ATTACH_MAX_BYTES;
-      if (!ATTACH_OK(f.type, f.name) || f.size > preLimit ||
-          currentDraft.current.attachments.length + pendingFiles.current + accepted.length >= 5) {
-        rejected.push(f.name);
-        continue;
-      }
-      accepted.push(f);
-    }
-    if (rejected.length) notifyRejected(rejected);
+    const signal = fileReads.current?.signal;
+    const isCurrent = () => draftScopeFor(useHubStore.getState()) === scope;
+    if (!signal || signal.aborted || !isCurrent()) return;
+    const { accepted, rejected } = selectAttachmentFiles(files,
+      currentDraft.current.attachments.length + pendingFiles.current, attachmentMime);
+    setRejectedFiles(rejected.slice(0, 8));
+    setOversizedFiles([]);
     if (!accepted.length) return;
     pendingFiles.current += accepted.length;
     setReadingFiles(pendingFiles.current);
     fileQueue.current = fileQueue.current.then(async () => {
-      for (const f of accepted) {
-        if (!canApply()) break;
-        try {
-          const compressed = await compressImageIfUseful(f);
-          if (!canApply()) break;
-          const finalSize = compressed ? bytes(compressed) : f.size;
-          const used = currentDraft.current.attachments.reduce((sum, a) => sum + bytes(a), 0);
-          if (finalSize > ATTACH_MAX_BYTES || used + finalSize > ATTACH_TOTAL_BYTES) {
-            notifyRejected([f.name]);
-            continue;
-          }
-          const attachment = compressed ?? await new Promise<Attachment>((resolve, reject) => {
-            const reader = new FileReader();
-            reader.onload = () => resolve({
-              mimeType: f.type, base64: String(reader.result ?? "").split(",")[1] ?? "", name: f.name,
-            });
-            reader.onerror = reader.onabort = reject;
-            reader.readAsDataURL(f);
-          });
-          if (canApply() && attachment.base64) changeAttachments([...currentDraft.current.attachments, attachment]);
-        } catch {
-          if (canApply()) notifyRejected([f.name]);
-        } finally {
+      let remaining = accepted.length;
+      const usedBytes = () => currentDraft.current.attachments.reduce((sum, attachment) => sum + attachmentBytes(attachment), 0);
+      const oversized = new Set<File>();
+      try {
+        await readAttachmentBatch(accepted, signal, async (file, readSignal) => {
+          const mimeType = attachmentMime(file);
+          const normalized = file.type === mimeType ? file : new File([file], file.name, { type: mimeType });
+          const budget = attachmentSendBudget(usedBytes());
+          const ready = await compressImageIfUseful(normalized, budget, readSignal) ?? normalized;
+          if (ready.size > budget) { oversized.add(file); return; }
+          return readAttachment(ready, ready.name, ready.type, readSignal);
+        }, (file, attachment) => {
           pendingFiles.current--;
-          if (canApply()) setReadingFiles(pendingFiles.current);
-        }
+          remaining--;
+          if (attachment) changeAttachments([...currentDraft.current.attachments, attachment]);
+          else if (oversized.has(file)) setOversizedFiles((prev) => [...prev, file.name].slice(0, 8));
+          else setRejectedFiles((prev) => [...prev, file.name].slice(0, 8));
+          setReadingFiles(pendingFiles.current);
+        }, usedBytes, isCurrent);
+      } finally {
+        pendingFiles.current -= remaining;
+        if (!signal.aborted && isCurrent()) setReadingFiles(pendingFiles.current);
       }
     });
   };
@@ -1479,25 +1531,72 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
     e.target.value = "";
   };
 
-  // 粘贴附件：clipboardData 含文件项时接管（纯文本粘贴不受影响走默认行为）
-  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const files: File[] = [];
-    for (const item of Array.from(e.clipboardData.items)) {
-      if (item.kind === "file") {
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
+  handleNativeDrop.current = (paths) => {
+    const signal = fileReads.current?.signal;
+    const isCurrent = () => !signal?.aborted && draftScopeFor(useHubStore.getState()) === scope;
+    if (!signal || !isCurrent()) return;
+    const available = Math.max(0, ATTACHMENT_COUNT - currentDraft.current.attachments.length - pendingFiles.current);
+    const rejected: string[] = [];
+    const candidates: { path: string; name: string; mime: string }[] = [];
+    for (const path of paths) {
+      const name = path.split("/").pop() ?? path;
+      const mime = attachmentMime(new File([], name));
+      if (candidates.length < available && mime) candidates.push({ path, name, mime });
+      else if (rejected.length < 8) rejected.push(name);
     }
-    if (!files.length) return;
-    e.preventDefault();
-    ingestFiles(files);
+    pendingFiles.current += candidates.length;
+    setReadingFiles(pendingFiles.current);
+    void (async () => {
+      const files: File[] = [];
+      for (const { path, name, mime } of candidates) {
+        if (!isCurrent()) break;
+        try {
+          const bytes = await invoke<ArrayBuffer>("read_dropped_attachment", { path, image: mime.startsWith("image/") });
+          files.push(new File([bytes], name, { type: mime }));
+        } catch { rejected.push(name); }
+      }
+      pendingFiles.current -= candidates.length;
+      if (!isCurrent()) return;
+      setReadingFiles(pendingFiles.current);
+      ingestFiles(files);
+      if (rejected.length) setRejectedFiles((prev) => [...prev, ...rejected].slice(0, 8));
+    })();
   };
 
-  // 拖拽附件：文件拖入输入区时接管
+  // 粘贴附件：clipboardData 含文件项时接管（纯文本粘贴不受影响走默认行为）
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = filesFromClipboard(e.clipboardData ?? {});
+    setNativePasteFailed(false);
+    if (files.length) {
+      e.preventDefault();
+      ingestFiles(files);
+      return;
+    }
+    if (!shouldReadNativePaste(e.isTrusted, isTauri(), files.length, e.clipboardData?.getData("text/plain") ?? "")) return;
+    const signal = fileReads.current?.signal;
+    const isCurrent = () => !signal?.aborted && draftScopeFor(useHubStore.getState()) === scope;
+    if (!signal || !isCurrent() || nativePastePending.current) return;
+    nativePastePending.current = true;
+    pendingFiles.current++;
+    setReadingFiles(pendingFiles.current);
+    const release = () => {
+      nativePastePending.current = false;
+      pendingFiles.current--;
+      if (isCurrent()) setReadingFiles(pendingFiles.current);
+    };
+    void readNativePasteFile(() => invoke<ArrayBuffer>("read_clipboard_png"), signal).then((file) => {
+      release();
+      if (file && isCurrent()) ingestFiles([file]);
+    }, () => {
+      release();
+      if (isCurrent()) setNativePasteFailed(true);
+    });
+  };
+
   const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    setDropActive(false);
     if (!e.dataTransfer.files.length) return;
     e.preventDefault();
-    setDropActive(false);
     ingestFiles(e.dataTransfer.files);
   };
   const onDragOver = (e: React.DragEvent<HTMLDivElement>) => {
@@ -1717,20 +1816,30 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
                 <div className="attachments-bar">
                   {attachments.map((a, i) => (
                     <span key={i} className="attachment-chip">
-                      <img
+                      {a.mimeType.startsWith("image/") ? <img
                         src={`data:${a.mimeType};base64,${a.base64}`}
                         alt=""
                         onClick={() => onImageClick(`data:${a.mimeType};base64,${a.base64}`, a.name)}
-                      />
+                      /> : <FileCode size={13} />}
                       {a.name}
                       <button className="icon-btn" style={{ width: "1.3rem", height: "1.3rem" }} onClick={() =>
                         changeAttachments(currentDraft.current.attachments.filter((attachment) => attachment !== a))
-                      }>
+                      } aria-label={`${S.deleteLabel}: ${a.name}`}>
                         <X size={11} />
                       </button>
                     </span>
                   ))}
                 </div>
+              )}
+              {draftStorageFailed && <p className="outbox-error" role="status">{S.draftStorageFailed ?? `${S.saveLabel}: ${S.errorLabel}`}</p>}
+              {nativePasteFailed && <p className="outbox-error" role="status">{S.readFailedFmt.replace("%s", S.addImageTitle)}</p>}
+              {rejectedFiles.length > 0 && (
+                <p className="outbox-error" role="status">
+                  {S.attachRejectedFmt.replace("%dMB", `${ATTACHMENT_FILE_MIB} MiB`).replace("%s", () => rejectedFiles.join(", "))}
+                </p>
+              )}
+              {oversizedFiles.length > 0 && (
+                <p className="outbox-error" role="status">{oversizedFiles.join(", ")} — {attachmentLimits}</p>
               )}
 
               {(() => {
@@ -1760,6 +1869,7 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
               })()}
               <div className="compose-row">
           <div
+            ref={dropZone}
             className={`input-wrap${dropActive ? " drop-active" : ""}`}
             onDragOver={onDragOver}
             onDragLeave={onDragLeave}
@@ -1983,18 +2093,22 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
                 <button className="icon-btn" onClick={() => setFilePickerOpen(true)} title={S.pickFileRefTitle}>
                   <FileCode size={14} />
                 </button>
-                <button className="icon-btn" onClick={onPickImage} title={S.addImageTitle}>
+                <button className="icon-btn" onClick={onPickAttachments} title={S.addImageTitle}>
                   <ImagePlus size={14} />
                 </button>
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept="image/*,text/*,.pdf,.json,.md"
+                  accept={["image/*", "text/*", ...Object.keys(ATTACH_MIME_BY_EXT).map((ext) => `.${ext}`),
+                    ...[...ATTACH_TEXT_EXT, ...EXTRA_TEXT_EXT].map((ext) => `.${ext}`)].join(",")}
                   multiple
                   style={{ display: "none" }}
                   onChange={onFileChange}
                 />
                 <span className="spacer" />
+                <span className="subtitle">
+                  {readingFiles ? S.loadingDots : attachmentLimits}
+                </span>
               </div>
             </div>
           </div>

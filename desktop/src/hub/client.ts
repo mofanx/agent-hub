@@ -2,9 +2,16 @@ import type { ConnectionState } from "./types";
 
 type EventListener = (obj: Record<string, unknown>) => void;
 type OpenListener = () => void;
-type CloseListener = () => void;
+type CloseListener = (code?: number, reason?: string) => void;
 type ErrorListener = (msg: string) => void;
 type StateListener = (state: ConnectionState) => void;
+
+export class HubRpcCancelledError extends Error {
+  constructor(message = "rpc cancelled") {
+    super(message);
+    this.name = "HubRpcCancelledError";
+  }
+}
 
 export class HubRpcError extends Error {
   readonly serverError: unknown;
@@ -103,7 +110,7 @@ export class HubClient {
 
     this.ws.onopen = () => this._onOpen();
     this.ws.onmessage = (ev) => this._onMessage(ev.data);
-    this.ws.onclose = () => this._onClose();
+    this.ws.onclose = (ev) => this._onClose(ev?.code, ev?.reason);
     this.ws.onerror = () => this._onFailure("websocket error");
   }
 
@@ -153,15 +160,15 @@ export class HubClient {
     }
   }
 
-  private _onClose() {
+  private _onClose(code?: number, reason?: string) {
     this.isConnected = false;
     this._stopHeartbeat();
     this.setConnectionState(!this.closed && this.shouldReconnect ? "reconnecting" : "offline");
     if (this.hadError) {
-      this.closeListeners.forEach((l) => l());
+      this.closeListeners.forEach((l) => l(code, reason));
     } else {
-      this._failPending(new Error("connection closed"));
-      this.closeListeners.forEach((l) => l());
+      this._failPending(new HubRpcCancelledError("connection closed"));
+      this.closeListeners.forEach((l) => l(code, reason));
       this.callbacks?.onFailure("connection closed");
     }
     if (!this.closed && this.shouldReconnect) {
@@ -237,7 +244,7 @@ export class HubClient {
   call(method: string, params: Record<string, unknown> = {}, timeoutMs = 0): Promise<Record<string, unknown>> {
     const ws = this.ws;
     if (!ws || !this.isConnected) {
-      return Promise.reject(new Error("not connected"));
+      return Promise.reject(new HubRpcCancelledError("not connected"));
     }
     const id = this.nextId++;
     const msg = { id, method, params };
@@ -280,7 +287,7 @@ export class HubClient {
     }
     this.isConnected = false;
     this.setConnectionState("offline");
-    this._failPending(new Error("disconnected"));
+    this._failPending(new HubRpcCancelledError("disconnected"));
   }
 
   addEventListener(type: "event", listener: EventListener): () => void;

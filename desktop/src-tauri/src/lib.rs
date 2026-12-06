@@ -2,6 +2,39 @@ use std::{fs, path::PathBuf};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
+#[cfg(target_os = "linux")]
+type DroppedFiles = std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>;
+
+#[cfg(target_os = "linux")]
+#[derive(serde::Deserialize)]
+struct AttachmentLimits {
+    #[serde(rename = "fileMiB")]
+    file_mib: u64,
+    #[serde(rename = "imageReadMiB")]
+    image_read_mib: u64,
+}
+
+#[cfg(target_os = "linux")]
+impl AttachmentLimits {
+    fn read_bytes(image: bool) -> Result<u64, serde_json::Error> {
+        let limits: Self = serde_json::from_str(include_str!("../attachment-limits.json"))?;
+        let mib = if image {
+            limits.image_read_mib
+        } else {
+            limits.file_mib
+        };
+        Ok(mib * 1024 * 1024)
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn attachment_limits_use_shared_configuration() {
+    let file = AttachmentLimits::read_bytes(false).unwrap();
+    let image = AttachmentLimits::read_bytes(true).unwrap();
+    assert!(file > 0 && image > file);
+}
+
 fn config_path(app: &tauri::AppHandle) -> Result<PathBuf, String> {
     let dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
@@ -22,6 +55,133 @@ fn load_config(app: tauri::AppHandle) -> Result<String, String> {
 fn save_config(app: tauri::AppHandle, config: String) -> Result<(), String> {
     let path = config_path(&app)?;
     fs::write(path, config).map_err(|e| e.to_string())
+}
+
+const CLIPBOARD_IMAGE_LIMIT: usize = 32 * 1024 * 1024;
+
+fn check_clipboard_dimensions(width: usize, height: usize) -> Result<(), String> {
+    match width.checked_mul(height) {
+        Some(pixels) if pixels > 0 && pixels <= CLIPBOARD_IMAGE_LIMIT => Ok(()),
+        _ => Err("clipboard image exceeds pixel limit".into()),
+    }
+}
+
+#[cfg(target_os = "linux")]
+async fn clipboard_png(app: &tauri::AppHandle) -> Result<Vec<u8>, String> {
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    app.run_on_main_thread(move || {
+        let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+        clipboard.request_image(move |_, pixbuf| {
+            let result = pixbuf.map_or_else(
+                || Ok(Vec::new()),
+                |image| {
+                    check_clipboard_dimensions(image.width() as usize, image.height() as usize)?;
+                    image
+                        .save_to_bufferv("png", &[])
+                        .map_err(|err| err.to_string())
+                },
+            );
+            let _ = tx.try_send(result);
+        });
+    })
+    .map_err(|err| err.to_string())?;
+    rx.recv()
+        .await
+        .ok_or_else(|| "clipboard read cancelled".to_string())?
+}
+
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+async fn clipboard_png(_: &tauri::AppHandle) -> Result<Vec<u8>, String> {
+    use image::{codecs::png::PngEncoder, ExtendedColorType, ImageEncoder};
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|err| err.to_string())?;
+        let image = match clipboard.get_image() {
+            Ok(image) => image,
+            Err(arboard::Error::ContentNotAvailable) => return Ok(Vec::new()),
+            Err(err) => return Err(err.to_string()),
+        };
+        check_clipboard_dimensions(image.width, image.height)?;
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                &image.bytes,
+                image.width as u32,
+                image.height as u32,
+                ExtendedColorType::Rgba8,
+            )
+            .map_err(|err| err.to_string())?;
+        Ok(png)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+#[tauri::command]
+async fn read_clipboard_png(window: tauri::WebviewWindow) -> Result<tauri::ipc::Response, String> {
+    if window.label() != "main" || !window.is_focused().map_err(|err| err.to_string())? {
+        return Err("clipboard is only available in the focused main window".into());
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let png: Vec<u8> = Vec::new();
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+    let png = clipboard_png(window.app_handle()).await?;
+    if png.len() > CLIPBOARD_IMAGE_LIMIT {
+        return Err("clipboard PNG exceeds size limit".into());
+    }
+    Ok(tauri::ipc::Response::new(png))
+}
+
+#[tauri::command]
+async fn read_dropped_attachment(
+    window: tauri::WebviewWindow,
+    path: PathBuf,
+    image: bool,
+) -> Result<tauri::ipc::Response, String> {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (window, path, image);
+        Err("native drop unavailable".into())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        if window.label() != "main" {
+            return Err("native drop only available in main".into());
+        }
+        {
+            let state = window.state::<DroppedFiles>();
+            let mut guard = state.lock().map_err(|err| err.to_string())?;
+            let (_, paths) = guard
+                .as_mut()
+                .filter(|(at, _)| at.elapsed().as_secs() < 15)
+                .ok_or("no recent native drop")?;
+            let index = paths
+                .iter()
+                .position(|candidate| *candidate == path)
+                .ok_or("file was not dropped")?;
+            paths.swap_remove(index);
+        }
+        let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
+            let max_file_bytes =
+                AttachmentLimits::read_bytes(image).map_err(|err| err.to_string())?;
+            let file_type = fs::symlink_metadata(&path).map_err(|err| err.to_string())?;
+            if !file_type.is_file() || file_type.len() > max_file_bytes {
+                return Err("invalid dropped file".into());
+            }
+            let file = fs::File::open(path).map_err(|err| err.to_string())?;
+            let mut bytes = Vec::new();
+            file.take(max_file_bytes + 1)
+                .read_to_end(&mut bytes)
+                .map_err(|err| err.to_string())?;
+            if bytes.len() as u64 > max_file_bytes {
+                return Err("dropped file exceeds size limit".into());
+            }
+            Ok(bytes)
+        })
+        .await
+        .map_err(|err| err.to_string())??;
+        Ok(tauri::ipc::Response::new(bytes))
+    }
 }
 
 #[tauri::command]
@@ -125,6 +285,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_config,
             save_config,
+            read_clipboard_png,
+            read_dropped_attachment,
             show_notification,
             is_notification_permission_granted,
             request_notification_permission,
@@ -136,6 +298,8 @@ pub fn run() {
             set_tray_menu
         ])
         .setup(|app| {
+            #[cfg(target_os = "linux")]
+            app.manage(DroppedFiles::default());
             #[cfg(desktop)]
             {
                 let menu = tauri::menu::MenuBuilder::new(app)
@@ -187,6 +351,14 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            #[cfg(target_os = "linux")]
+            if window.label() == "main" {
+                if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
+                    if let Ok(mut pending) = window.state::<DroppedFiles>().lock() {
+                        *pending = Some((std::time::Instant::now(), paths.clone()));
+                    }
+                }
+            }
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let _ = window.hide();
                 api.prevent_close();

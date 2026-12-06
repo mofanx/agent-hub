@@ -170,3 +170,36 @@ test("adversarial: oversized draft is capped with caret clamped and survives reo
   assert.deepEqual(restarted.read(B), draft("small companion", 5));
   assert.ok((storage.getItem(DRAFT_STORAGE_KEY) ?? "").length < DRAFT_TEXT_LIMIT + 4096);
 });
+
+test("quota failure leaves the last durable snapshot and rolls back staged LRU eviction", () => {
+  const disk = mockLocalStorage();
+  let blocked = false;
+  const storage = {
+    getItem: disk.getItem,
+    setItem(key: string, value: string) {
+      if (blocked) throw new Error("QuotaExceededError");
+      disk.setItem(key, value);
+    },
+  };
+  const active = createDraftStore({ storage, maxEntries: 2 });
+  const failures: boolean[] = [];
+  const unsubscribe = active.subscribeStorage(() => failures.push(active.storageFailed()));
+  active.write(A, draft("previous"));
+  active.write(B, draft("room"));
+  active.flush();
+  blocked = true;
+  active.write(C, draft("new draft", 2));
+  active.flush();
+  assert.deepEqual(failures, [true]);
+  assert.deepEqual(active.read(A), draft("previous"));
+  assert.deepEqual(active.read(C), draft("new draft", 2));
+  assert.equal(createDraftStore({ storage }).read(C), undefined);
+  assert.deepEqual(createDraftStore({ storage }).read(A), draft("previous"));
+
+  blocked = false;
+  active.flush();
+  assert.deepEqual(failures, [true, false]);
+  assert.equal(active.read(A), undefined);
+  assert.deepEqual(createDraftStore({ storage }).read(C), draft("new draft", 2));
+  unsubscribe();
+});

@@ -25,6 +25,8 @@ export interface Strings {
   recoveryInProgress: string;
   recoveryFailedRetry: string;
   attachmentOffline: string;
+  draftStorageFailed: string;
+  attachmentLimitsFmt: string;
   outboxFull: string;
   offlineUnsupported: string;
   outboxUnavailable: string;
@@ -803,6 +805,8 @@ const zh: Strings = {
   recoveryInProgress: "正在恢复连接状态…",
   recoveryFailedRetry: "恢复失败，重试恢复",
   attachmentOffline: "附件消息离线不可用，请连接后发送",
+  draftStorageFailed: "草稿保存失败，发送前请复制备份",
+  attachmentLimitsFmt: "最多 %count 个附件，单个 ≤%file MiB，合计 ≤%total MiB",
   outboxFull: "待发送队列已满，请先清理或缩短消息",
   offlineUnsupported: "当前 Hub 不支持离线自动送达",
   outboxUnavailable: "送达服务不可用",
@@ -1579,6 +1583,8 @@ const en: Strings = {
   recoveryInProgress: "Restoring connection state…",
   recoveryFailedRetry: "Recovery failed, retry",
   attachmentOffline: "Attachments cannot be sent offline; connect and retry",
+  draftStorageFailed: "Draft saving failed; copy your text before sending",
+  attachmentLimitsFmt: "Up to %count attachments, ≤%file MiB each, ≤%total MiB total",
   outboxFull: "Pending queue full — clean up or shorten the message",
   offlineUnsupported: "This Hub does not support offline auto-delivery",
   outboxUnavailable: "Delivery unavailable",

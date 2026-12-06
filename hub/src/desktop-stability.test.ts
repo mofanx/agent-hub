@@ -141,6 +141,46 @@ function scanFixture(source: string): ScanViolation[] {
   return scanTsxSource("fixture.tsx", source);
 }
 
+function declaredStringKeys(): Set<string> {
+  const file = path.join(desktopSrc, "hub", "strings.ts");
+  const source = readFileSync(file, "utf8");
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  const keys = new Set<string>();
+  const visit = (node: ts.Node) => {
+    if (ts.isInterfaceDeclaration(node) && node.name.text === "Strings") {
+      for (const member of node.members) {
+        if (ts.isPropertySignature(member) && (ts.isIdentifier(member.name) || ts.isStringLiteral(member.name))) {
+          keys.add(member.name.text);
+        }
+      }
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return keys;
+}
+
+function undeclaredStringReferences(file: string, source: string, declared: ReadonlySet<string>): string[] {
+  const sf = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const missing = new Set<string>();
+  const visit = (node: ts.Node) => {
+    if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) && node.expression.text === "S" && !declared.has(node.name.text)) {
+      missing.add(node.name.text);
+    }
+    ts.forEachChild(node, visit);
+  };
+  visit(sf);
+  return [...missing].sort();
+}
+
+function listSources(dir: string): string[] {
+  return readdirSync(dir, { withFileTypes: true }).flatMap((entry) => {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) return listSources(full);
+    return /\.tsx?$/.test(entry.name) ? [full] : [];
+  });
+}
+
 test("zh/en dictionaries expose exactly the same nested keys and non-empty string leaves", () => {
   const zh = stringsFor("zh") as unknown as Record<string, unknown>;
   const en = stringsFor("en") as unknown as Record<string, unknown>;
@@ -192,6 +232,32 @@ test("adversarial i18n: expression strings and one-word button labels must not b
   assert.deepEqual(bad.map((v) => v.text).sort(), [
     "Dismiss", "Dismiss this error", "Open settings", "RETRY", "Retry connection",
   ]);
+});
+
+test("adversarial i18n: ad-hoc optional string keys cannot bypass the central Strings contract", () => {
+  const missing = undeclaredStringReferences("fixture.tsx", `
+    const S: Strings & { draftStorageFailed?: string } = stringsFor(lang);
+    export const Fixture = () => <p>{S.draftStorageFailed ?? "Draft save failed"}</p>;
+  `, new Set(["loadingDots"]));
+  assert.deepEqual(missing, ["draftStorageFailed"]);
+});
+
+test("desktop S copy references are declared in the central Strings interface", () => {
+  const declared = declaredStringKeys();
+  const violations = listSources(desktopSrc).flatMap((file) =>
+    undeclaredStringReferences(file, readFileSync(file, "utf8"), declared)
+      .map((key) => `${path.relative(desktopSrc, file)}: S.${key}`));
+  assert.deepEqual(violations, []);
+});
+
+test("lazy routes recreate rejected imports per mount and background chat prefetch stays silent", () => {
+  const source = readFileSync(path.join(desktopSrc, "App.tsx"), "utf8");
+  assert.match(source, /function lazyWithRetry/);
+  assert.match(source, /let Lazy = lazy\(loader\)/, "an in-flight generation must stay stable across suspense retries");
+  assert.match(source, /resetLazyRetries[\s\S]*Lazy = lazy\(loader\)/, "ErrorBoundary retry must replace the rejected React.lazy generation");
+  assert.match(source, /onReset=\{\(\) => \{[\s\S]*resetLazyRetries\(\)/, "ErrorBoundary reset must recreate rejected lazy imports before rendering the home screen");
+  assert.match(source, /loadChatScreen\(\)\.catch\(\(err\) => console\.debug/, "background prefetch failure must be caught and debug-only");
+  assert.doesNotMatch(source, /void import\(["']\.\/screens\/ChatScreen["']\)/, "background prefetch must not leave an unhandled dynamic-import rejection");
 });
 
 test("desktop tsx files do not hardcode user-visible copy in JSX text or labelling attributes", () => {

@@ -44,7 +44,7 @@ import type {
   OutboxSummary,
 } from "./types";
 import { KNOWN_AGENT_TYPES } from "./types";
-import { HubClient, HubRpcError } from "./client";
+import { HubClient, HubRpcCancelledError, HubRpcError } from "./client";
 import {
   loadConfig,
   saveConfig,
@@ -57,6 +57,15 @@ import {
 import { stringsFor } from "./strings";
 
 type SelectedIds = { sessions: string[]; rooms: string[] };
+
+const isRpcCancellation = (error: unknown) =>
+  error instanceof HubRpcCancelledError || (error as { name?: string })?.name === "HubRpcCancelledError";
+const isRecoveryStale = (error: unknown) => (error as { message?: string })?.message === "recovery_stale";
+const ignoreRpcCancellation = (error: unknown) => {
+  if (isRpcCancellation(error) || isRecoveryStale(error)) return;
+  throw error;
+};
+
 
 type ScopeSeen = {
   artifacts?: Set<string>;
@@ -392,6 +401,8 @@ let anchorHistoryLoadSeq = 0;
 let historyRecovery: { client: HubClient; epoch: number; promise: Promise<void> } | null = null;
 const scopeDrafts = new Map<string, Map<number, number>>();
 const scopeRevisions = new Map<string, number>();
+const scopeCatchUpNeeded = new Set<string>();
+const scopeHistoryHasMore = new Map<string, boolean>();
 const advanceWatermark = (scope: string, id: string, histId: number) => {
   const k = `${scope}:${id}`;
   if (histId > (scopeWatermarks.get(k) ?? 0)) scopeWatermarks.set(k, histId);
@@ -472,6 +483,94 @@ const attachTextLike = (mime: string) =>
 
 export const useHubStore = create<State & Actions>((set, get) => {
   let deliveryProfile: { address: string; token: string } | null = null;
+  const captureProfileRuntime = () => {
+    const profile = get().currentProfile;
+    if (!profile) return null;
+    return {
+      sessions: get().sessions,
+      rooms: get().rooms,
+      currentSession: get().currentSession,
+      currentRoom: get().currentRoom,
+      currentArtifacts: get().currentArtifacts,
+      currentEvents: get().currentEvents,
+      blackboard: get().blackboard,
+      chatItems: get().chatItems,
+      flow: get().flow,
+      screen: get().screen,
+      newCounts: { ...get().newCounts },
+      busyIds: [...get().busyIds],
+      memberStatus: { ...get().memberStatus },
+      deliveryProtocol: get().deliveryProtocol,
+      deliveryHubId: get().deliveryHubId,
+      deliveryMaxAge: get().deliveryMaxAge,
+      deliveryOrigin: get().deliveryOrigin,
+      historyCache: { ...get().historyCache },
+      historyCacheKeys: [...get().historyCacheKeys],
+      seenCache: { ...get().seenCache },
+      scopeWatermarks: new Map(scopeWatermarks),
+      scopePageCursors: new Map(scopePageCursors),
+      scopeDrafts: new Map([...scopeDrafts].map(([k, v]) => [k, new Map(v)])),
+      scopeRevisions: new Map(scopeRevisions),
+      scopeCatchUpNeeded: new Set(scopeCatchUpNeeded),
+      scopeHistoryHasMore: new Map(scopeHistoryHasMore),
+      flowCache: new Map(flowCache),
+      panelsCache: new Map(panelsCache),
+    };
+  };
+  const profileRuntimeSnapshots = new Map<string, ReturnType<typeof captureProfileRuntime>>();
+  const captureCurrentProfileRuntime = () => {
+    const profile = get().currentProfile;
+    const snapshot = captureProfileRuntime();
+    if (profile && snapshot) profileRuntimeSnapshots.set(profile.address, snapshot);
+  };
+  const restoreMap = <K, V>(target: Map<K, V>, source: Map<K, V>) => {
+    target.clear();
+    for (const [k, v] of source) target.set(k, v);
+  };
+  const restoreProfileRuntime = (address: string, token: string) => {
+    const profile = get().profiles.find((p) => p.address === address);
+    if (profile?.token !== token) return;
+    const snapshot = profileRuntimeSnapshots.get(address);
+    if (!snapshot) return;
+    restoreMap(scopeWatermarks, snapshot.scopeWatermarks);
+    restoreMap(scopePageCursors, snapshot.scopePageCursors);
+    scopeDrafts.clear();
+    for (const [k, v] of snapshot.scopeDrafts) scopeDrafts.set(k, new Map(v));
+    restoreMap(scopeRevisions, snapshot.scopeRevisions);
+    scopeCatchUpNeeded.clear();
+    for (const key of snapshot.scopeCatchUpNeeded) scopeCatchUpNeeded.add(key);
+    restoreMap(scopeHistoryHasMore, snapshot.scopeHistoryHasMore);
+    restoreMap(flowCache, snapshot.flowCache);
+    restoreMap(panelsCache, snapshot.panelsCache);
+    set({
+      currentProfile: profile,
+      sessions: snapshot.sessions,
+      rooms: snapshot.rooms,
+      currentSession: snapshot.currentSession,
+      currentRoom: snapshot.currentRoom,
+      currentArtifacts: snapshot.currentArtifacts,
+      currentEvents: snapshot.currentEvents,
+      blackboard: snapshot.blackboard,
+      chatItems: snapshot.chatItems,
+      flow: snapshot.flow,
+      screen: snapshot.screen === "connect" ? "sessions" : snapshot.screen,
+      newCounts: { ...snapshot.newCounts },
+      busyIds: [...snapshot.busyIds],
+      memberStatus: { ...snapshot.memberStatus },
+      deliveryProtocol: snapshot.deliveryProtocol,
+      deliveryHubId: snapshot.deliveryHubId,
+      deliveryMaxAge: snapshot.deliveryMaxAge,
+      deliveryOrigin: snapshot.deliveryOrigin,
+      historyCache: { ...snapshot.historyCache },
+      historyCacheKeys: [...snapshot.historyCacheKeys],
+      seenCache: { ...snapshot.seenCache },
+    });
+  };
+  const markCatchUpForDisconnectedScopes = () => {
+    for (const [key, watermark] of scopeWatermarks) {
+      if (watermark > 0) scopeCatchUpNeeded.add(key);
+    }
+  };
   const ensurePermission = async () => {
     try {
       const granted = await isNotificationPermissionGranted();
@@ -896,6 +995,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (!cursorRows.length) return;
       const first = cursorRows[0]!;
       scopePageCursors.set(key, { at: first.at!, id: first.historyId! });
+      if (overflow) scopeHistoryHasMore.set(key, true);
       if (overflow && scopeKeyNow() === key && !get().historySearchContext) {
         set({ historyHasMore: true });
       }
@@ -924,6 +1024,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
       await refreshKnownHistory(scope, id, client, stale, { cardIds: [...cardIds] });
       updateIncrementalWindow();
+      scopeCatchUpNeeded.delete(key);
     };
 
     const resetTail = async () => {
@@ -944,13 +1045,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const cursor = pageCursorOf(rows);
       if (cursor) scopePageCursors.set(key, cursor);
       else scopePageCursors.delete(key);
+      scopeHistoryHasMore.set(key, res.hasMore === true);
       if (scopeKeyNow() === key && !get().historySearchContext) set({ historyHasMore: res.hasMore === true });
       await refreshKnownHistory(scope, id, client, stale, { cardIds: cardIdsOf(rows) });
+      scopeCatchUpNeeded.delete(key);
     };
 
     try {
       let caughtUp = false;
-      if (get().linkDown && (scopeWatermarks.get(key) ?? 0) > 0) {
+      if ((get().linkDown || scopeCatchUpNeeded.has(key)) && (scopeWatermarks.get(key) ?? 0) > 0) {
         try {
           await catchUpAfterId();
           caughtUp = true;
@@ -959,6 +1062,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
         }
       }
       if (!caughtUp) await resetTail();
+    } catch (error) {
+      if (isRpcCancellation(error) || isRecoveryStale(error)) return;
+      throw error;
     } finally {
       if (!stale() && scopeKeyNow() === key && !get().historySearchContext) set({ historyLoading: false });
     }
@@ -1262,7 +1368,10 @@ export const useHubStore = create<State & Actions>((set, get) => {
     const nextKeys = [key, ...historyCacheKeys.filter((k) => k !== key)];
     while (nextKeys.length > MAX_HISTORY_CACHE) {
       const removed = nextKeys.pop();
-      if (removed) delete next[removed];
+      if (removed) {
+        delete next[removed];
+        scopeHistoryHasMore.delete(removed);
+      }
     }
     set({ historyCache: next, historyCacheKeys: nextKeys });
   };
@@ -1314,6 +1423,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     panelsCache.delete(key);
     scopePageCursors.delete(key);
     scopePageCursors.delete(`anchor:${key}`);
+    scopeHistoryHasMore.delete(key);
     set({
       historyCache,
       historyCacheKeys: get().historyCacheKeys.filter((k) => k !== key),
@@ -2883,6 +2993,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (current && profileKey(current) === profileKey(p)) {
         get().disconnect();
       }
+      profileRuntimeSnapshots.delete(p.address);
       set({ profiles: get().profiles.filter((it) => profileKey(it) !== profileKey(p)) });
       persist();
     },
@@ -2921,6 +3032,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
 
     connect: (address: string, token: string, name?: string) => {
       get().disconnect();
+      restoreProfileRuntime(address, token);
       deliveryProfile = { address, token };
       set({ connecting: true, connectError: null, connectionState: "connecting" });
       const url = buildWsUrl(address, token);
@@ -2942,16 +3054,18 @@ export const useHubStore = create<State & Actions>((set, get) => {
         handleEvent(obj);
         if (["prompt.done", "prompt.error", "session.cancelled"].includes(String(obj.method))) replayOutbox();
       });
-      client.addEventListener("close", () => {
+      client.addEventListener("close", (code, reason) => {
         if (get().client !== client) return;
         connectionEpoch++;
         // 断连后在途回合的终止事件不会到达——清账本防残留计数误伤后续 promote 界桩
         pendingTurns.clear();
         activeTurns.clear();
         settledTurns.clear();
+        markCatchUpForDisconnectedScopes();
         parkOutbox();
         const authenticatedProfile = get().profiles.some((p) => p.address === address && p.token === token);
-        if (!authenticatedProfile) client.disconnect();
+        const authRejected = code == null || code === 4001 || /unauthorized|auth(?:entication|orization)? failed/i.test(reason ?? "");
+        if (!authenticatedProfile && authRejected) client.disconnect();
         set({ agentStatus: stringsFor(get().lang).agentDisconnected, linkDown: true, deliveryReady: false });
         updateTray();
       });
@@ -2977,12 +3091,16 @@ export const useHubStore = create<State & Actions>((set, get) => {
         },
         (msg) => {
           if (get().client !== client) return;
+          if (msg === "connection closed" && client.connectionState === "reconnecting") return;
           set({ connecting: false, connectError: msg });
         },
       );
     },
 
     disconnect: () => {
+      markCatchUpForDisconnectedScopes();
+      parkOutbox();
+      captureCurrentProfileRuntime();
       connectionEpoch++;
       pendingTurns.clear();
       activeTurns.clear();
@@ -2991,6 +3109,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       scopePageCursors.clear();
       scopeDrafts.clear();
       scopeRevisions.clear();
+      scopeCatchUpNeeded.clear();
+      scopeHistoryHasMore.clear();
       deliveryProfile = null;
       missionListSeq++;
       decisionListSeq++;
@@ -3091,12 +3211,12 @@ export const useHubStore = create<State & Actions>((set, get) => {
         client.call("session.list", {}, 30000),
         client.call("room.list", {}, 30000),
       ]);
-      if (stale()) throw new Error("recovery_stale");
+      if (stale()) return;
       if (!deliveryProfile) throw new Error("recovery_profile_missing");
       const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(
         JSON.stringify([deliveryProfile.address.trim(), deliveryProfile.token]),
       ));
-      if (stale()) throw new Error("recovery_stale");
+      if (stale()) return;
       const origin = [...new Uint8Array(digest)].map((n) => n.toString(16).padStart(2, "0")).join("");
       if (!Array.isArray(sList.sessions) || !Array.isArray(rList.rooms)) throw new Error("recovery_snapshot_invalid");
       const sessions = (sList.sessions as Record<string, unknown>[]).map(parseSession);
@@ -3108,6 +3228,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
         scopeWatermarks.clear();
         scopeDrafts.clear();
         scopeRevisions.clear();
+        scopeCatchUpNeeded.clear();
+        scopeHistoryHasMore.clear();
         scopePageCursors.clear();
         flowCache.clear();
         panelsCache.clear();
@@ -3132,8 +3254,30 @@ export const useHubStore = create<State & Actions>((set, get) => {
       syncOutboxPending();
       get().syncBusyIdsFromList(sessions);
       await Promise.all([get().refreshMissions(), get().refreshDecisions()]);
-      if (stale()) throw new Error("recovery_stale");
+      if (stale()) return;
       if (get().missionError) throw new Error("recovery_snapshot_failed");
+      const dropMissingRecoveredScope = (scope: "room" | "session", id: string) => {
+        const key = `${scope}:${id}`;
+        scopeWatermarks.delete(key);
+        scopeDrafts.delete(key);
+        scopeRevisions.delete(key);
+        scopeCatchUpNeeded.delete(key);
+        dropScopeCache(scope, id);
+        roomOpenSeq++;
+        if (scope === "room") {
+          set({
+            currentRoom: null, chatItems: [], flow: null, blackboard: null,
+            currentArtifacts: null, currentEvents: null,
+            screen: get().screen === "room" ? "sessions" : get().screen,
+          });
+        } else {
+          set({
+            currentSession: null, chatItems: [], flow: null, blackboard: null,
+            currentArtifacts: null, currentEvents: null,
+            screen: get().screen === "chat" ? "sessions" : get().screen,
+          });
+        }
+      };
       for (;;) {
         const seq = roomOpenSeq;
         const room = get().currentRoom;
@@ -3145,10 +3289,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
         try {
           if (room) {
             const latest = rooms.find((r) => r.roomId === room.roomId);
-            if (!latest) throw new Error("recovery_scope_missing");
+            if (!latest) {
+              dropMissingRecoveredScope("room", room.roomId);
+              continue;
+            }
             const rev = scopeRevisions.get(`room:${room.roomId}`) ?? 0;
             const sync = await client.call(get().deliveryProtocol === 1 ? "room.sync" : "room.flow", { roomId: room.roomId, ifcAuthorized: true }, 30000);
-            if (stale()) throw new Error("recovery_stale");
+            if (stale()) return;
             if (seq !== roomOpenSeq) continue;
             if (rev === (scopeRevisions.get(`room:${room.roomId}`) ?? 0)) {
               const flow = (sync.flow ?? null) as FlowInfo | null;
@@ -3168,20 +3315,28 @@ export const useHubStore = create<State & Actions>((set, get) => {
             await incrementalCatchUp("room", "roomId", room.roomId, client, seq);
           } else if (session) {
             const latest = sessions.find((s) => s.sessionId === session.sessionId);
-            if (!latest) throw new Error("recovery_scope_missing");
+            if (!latest) {
+              dropMissingRecoveredScope("session", session.sessionId);
+              continue;
+            }
             set({ currentSession: latest });
             await incrementalCatchUp("session", "sessionId", session.sessionId, client, seq);
           }
         } catch (error) {
-          if (!stale() && seq !== roomOpenSeq) continue;
+          if (stale()) return;
+          if (seq !== roomOpenSeq) continue;
           throw error;
         }
-        if (stale()) throw new Error("recovery_stale");
+        if (stale()) return;
         if (seq === roomOpenSeq) break;
       }
       set({ deliveryReady: true, connectError: null, linkDown: false });
       replayOutbox();
-      void get().refreshAll();
+      void get().refreshAll().catch(ignoreRpcCancellation);
+      }).catch((error) => {
+        if ((epoch !== connectionEpoch || get().client !== client || !client.isConnected) &&
+            (isRpcCancellation(error) || isRecoveryStale(error))) return;
+        throw error;
       });
       historyRecovery = job;
       try {
@@ -3456,7 +3611,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
         historySearchContext: anchorAt != null,
       });
       subscribeScope("detail", { sessionId: session.sessionId });
-      get().loadHistory("session.history", "sessionId", session.sessionId, anchorAt);
+      void Promise.resolve(get().loadHistory("session.history", "sessionId", session.sessionId, anchorAt)).catch((error) => {
+        if ((error as { name?: string })?.name !== "HubRpcCancelledError") throw error;
+      });
       get().refreshArtifacts({ sessionId: session.sessionId });
       void get().refreshMemberStatus();
       void get().refreshSessionUsage(session.sessionId);
@@ -3490,7 +3647,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
         historyLoading: false,
         historySearchContext: anchorAt != null,
       });
-      get().loadHistory("room.history", "roomId", updatedRoom.roomId, anchorAt);
+      void Promise.resolve(get().loadHistory("room.history", "roomId", updatedRoom.roomId, anchorAt)).catch((error) => {
+        if ((error as { name?: string })?.name !== "HubRpcCancelledError") throw error;
+      });
       get().syncBusyIdsFromList(get().sessions);
       get().refreshFlow(updatedRoom.roomId);
       subscribeScope("detail", { roomId: updatedRoom.roomId });
@@ -4405,12 +4564,16 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if (get().client !== client || epoch !== connectionEpoch || seq !== roomOpenSeq) return;
       }
       const anchor = anchorAt != null;
+      if (!anchor && scopeCatchUpNeeded.has(revKey) && (scopeWatermarks.get(revKey) ?? 0) > 0 && (getHistoryCache(scope, id)?.length ?? 0) > 0) {
+        await incrementalCatchUp(scope, idKey as "roomId" | "sessionId", id, client, seq);
+        return;
+      }
       const loadSeq = anchor ? ++anchorHistoryLoadSeq : ++historyLoadSeq;
       const stale = () => get().client !== client || epoch !== connectionEpoch || seq !== roomOpenSeq ||
         loadSeq !== (anchor ? anchorHistoryLoadSeq : historyLoadSeq) ||
         (scopeKeyNow() === revKey && anchor !== get().historySearchContext);
       if (!anchor && get().historySearchContext && scopeKeyNow() === revKey) {
-        set({ chatItems: getHistoryCache(scope, id) ?? [], historySearchContext: false, historyHasMore: false });
+        set({ chatItems: getHistoryCache(scope, id) ?? [], historySearchContext: false, historyHasMore: scopeHistoryHasMore.get(revKey) ?? false });
       }
       const beforeItems = anchorAt == null ? new Set(scopeItems(scope, id)) : null;
       if (scopeKeyNow() === revKey) set({ historyLoading: true, historySearchContext: anchor });
@@ -4421,6 +4584,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const result = await client.call(method, params, 30000);
         if (stale()) return;
         const entries = historyRows(result);
+        if (!anchor) scopeHistoryHasMore.set(revKey, result.hasMore === true);
         const currentId =
           scope === "session" ? get().currentSession?.sessionId : get().currentRoom?.roomId;
         if (!anchor) scopeWatermarks.set(revKey, 0);
@@ -4450,6 +4614,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
             historyHasMore: result.hasMore === true,
             historySearchContext: anchorAt != null,
           });
+          if (!anchor) scopeCatchUpNeeded.delete(revKey);
         }
         const cursorKey = anchorAt == null ? revKey : `anchor:${revKey}`;
         const cursor = pageCursorOf(entries);
@@ -4528,6 +4693,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
           requestItems,
           cache: !get().historySearchContext,
         });
+        if (!anchor) scopeHistoryHasMore.set(revKey, result.hasMore === true);
         if (currentId === id) {
           set({ historyHasMore: result.hasMore === true });
         }

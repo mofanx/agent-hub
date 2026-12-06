@@ -9,6 +9,7 @@
  */
 import * as fs from "node:fs";
 import * as readline from "node:readline";
+import { createHash } from "node:crypto";
 
 const logPath = process.env.FAKE_LOG ?? `${process.cwd()}/fake-agent.ndjson`;
 const append = (rec: Record<string, unknown>) => {
@@ -128,18 +129,70 @@ rl.on("line", (line) => {
         setTimeout(() => step(0), 50);
         return;
       }
-      if (text.includes("主持人") || text.includes("指挥家") || text.includes("拆分")) {
-        const reply =
-          "```json\n{\"tasks\":[" +
-          "{\"id\":\"t1\",\"to\":\"w1\",\"task\":\"执行 OUTWARD 任务\"}," +
-          "{\"id\":\"t2\",\"to\":\"w2\",\"task\":\"执行 SILENT 任务\"}" +
-          "]}\n```";
-        notify(sid, {
-          sessionUpdate: "agent_message_chunk",
-          content: { type: "text", text: reply },
-        });
+      const promptText = Array.isArray(p.prompt)
+        ? p.prompt.map((it) => typeof it === "object" && it !== null ? String((it as Record<string, unknown>).text ?? "") : "").join("\n")
+        : text;
+      if (promptText.includes("你是群聊") && promptText.includes("指挥家")) {
+        if (promptText.includes('"decision"') || promptText.includes("decision")) {
+          const reply = "```json\n{\"decision\":\"complete\",\"reason\":\"成员已完成各自一句话任务\"}\n```";
+          notify(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+        if (promptText.includes("汇总") && !promptText.includes("输出格式要求")) {
+          notify(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "小甲和小乙均已按要求各用一句话完成回答，指挥家编排验证通过。" } });
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
+        const members = [...promptText.matchAll(/([^\s、，,]+) \(id: ([^)]+)\)/g)]
+          .map((m) => ({ name: (m[1]!.split(/[:：]/).pop() ?? m[1]!), sessionId: m[2]! }));
+        const tasks: { id: string; to: string; task: string; dependsOn?: string[] }[] = members.slice(0, 2).map((m, i) => ({
+          id: `t${i + 1}`,
+          to: m.sessionId,
+          task: i === 0 ? `${m.name}说一种水果，用一句话回答` : `${m.name}说一种动物，用一句话回答`,
+        }));
+        if (members[2]) {
+          tasks.push({
+            id: "t3",
+            to: members[2].sessionId,
+            task: `${members[2].name}独立复核 t1/t2 的确定性输出并提交 verify pass`,
+            dependsOn: ["t1", "t2"],
+          });
+        }
+        const plan = {
+          goal: "让指定成员各自用一句话完成用户要求的回答",
+          acceptanceCriteria: ["每个被指派的成员都产出一句符合要求的回答", "指挥家流程完成规划、派发、验收和汇总"],
+          tasks,
+        };
+        const reply = `\`\`\`json\n${JSON.stringify(plan)}\n\`\`\``;
+        notify(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
         send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
         return;
+      }
+      if (!process.env.FAKE_GENERIC_WORKER) {
+        const assigned = promptText.match(/子任务（id: (t\d+)）：([^\n]+)/);
+        if (assigned) {
+          const taskId = assigned[1]!;
+          const brief = assigned[2]!.trim();
+          const digest = createHash("sha256").update(brief).digest("hex").slice(0, 12);
+          const doneText = `${taskId} 完成：result=${digest}`;
+          if (brief.includes("独立复核")) {
+            const payload = {
+              text: doneText,
+              verify: ["t1", "t2"].map((target) => ({
+                task: target,
+                verdict: "pass",
+                evidence: { summary: `${taskId} 复核记录：${target} 的确定性输出已核对` },
+              })),
+            };
+            const reply = `${doneText}\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\``;
+            notify(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: reply } });
+          } else {
+            notify(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: doneText } });
+          }
+          send({ jsonrpc: "2.0", id: msg.id, result: { stopReason: "end_turn" } });
+          return;
+        }
       }
       notify(sid, {
         sessionUpdate: "agent_message_chunk",
