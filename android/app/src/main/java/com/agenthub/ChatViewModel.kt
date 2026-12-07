@@ -1245,9 +1245,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun noteCanonicalRecentModel(backend: String, uid: String) {
-        val level = sessionConfigOptions.firstOrNull { it.id == "thought_level" }?.currentValue
-        val speed = sessionConfigOptions.firstOrNull { it.id == "speed" }?.currentValue
-        val row = modelList.firstOrNull { quickModelMatches(it.uid, uid, level, speed) }
+        val row = resolveRecentModel(uid, modelList)
         noteRecentModel(backend, row?.uid ?: uid)
     }
 
@@ -1661,65 +1659,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return result
     }
 
-    private fun handleModelSlash(arg: String?) {
-        viewModelScope.launch {
-            val S = stringsFor(lang)
-            try {
-                if (arg.isNullOrBlank()) {
-                    loadModelList()
-                } else {
-                    val room = currentRoom
-                    if (room != null) {
-                        // 群聊模式：需要 @成员名 前缀
-                        val mentionMatch = Regex("^@(\\S+)\\s+(.+)$").find(arg)
-                        if (mentionMatch == null) {
-                            chatItems.add(ChatItem.Error(++itemSeq, S.roomModelHint))
-                            return@launch
-                        }
-                        val memberName = mentionMatch.groupValues[1]
-                        val modelName = mentionMatch.groupValues[2]
-                        val member = room.members.find { it.second == memberName }
-                        if (member == null) {
-                            chatItems.add(ChatItem.Error(++itemSeq, S.memberNotFoundFmt.format(memberName)))
-                            return@launch
-                        }
-                        val result = requestModelSwitch(buildJsonObject {
-                            put("model", modelName)
-                            put("sessionId", member.first)
-                        })
-                        val model = result["model"]?.jsonObject
-                        if (model != null) {
-                            val uid = model["uid"]?.jsonPrimitive?.content ?: modelName
-                            val label = model["label"]?.jsonPrimitive?.content ?: ""
-                            chatItems.add(ChatItem.System(++itemSeq, S.modelSwitchedForFmt.format(memberName, label.ifBlank { uid })))
-                            noteCanonicalRecentModel(roomMemberModels[member.first]?.second ?: sessions.find { it.sessionId == member.first }?.agent ?: "devin", uid)
-                            refreshCurrentModel()
-                        } else {
-                            chatItems.add(ChatItem.Error(++itemSeq, S.modelUnknown.format(modelName)))
-                        }
-                    } else {
-                        // 单聊模式
-                        val sid = currentSession?.sessionId
-                        val result = requestModelSwitch(buildJsonObject {
-                            put("model", arg)
-                            if (!sid.isNullOrBlank()) put("sessionId", sid)
-                        })
-                        val model = result["model"]?.jsonObject
-                        if (model != null) {
-                            val uid = model["uid"]?.jsonPrimitive?.content ?: arg
-                            val label = model["label"]?.jsonPrimitive?.content ?: ""
-                            val cost = formatModelCost(S, model)
-                            chatItems.add(ChatItem.System(++itemSeq, S.modelSwitched.format(uid, "$label $cost").trim()))
-                            noteCanonicalRecentModel(currentSession?.agent ?: "devin", uid)
-                            refreshCurrentModel()
-                        } else {
-                            chatItems.add(ChatItem.Error(++itemSeq, S.modelUnknown.format(arg)))
-                        }
-                    }
-                }
-            } catch (e: Exception) {
-                chatItems.add(ChatItem.Error(++itemSeq, S.modelSwitchError.format(e.message ?: "")))
-            }
+    private fun noteModelSlashRecents(room: RoomInfo?, result: JsonObject) {
+        if ((result["action"] as? JsonPrimitive)?.contentOrNull != "set") return
+        if (room == null) {
+            val uid = (result["model"] as? JsonPrimitive)?.contentOrNull
+            if (!uid.isNullOrBlank()) noteRecentModel(currentSession?.agent ?: "devin", uid)
+            return
+        }
+        val models = result["models"] as? JsonObject ?: return
+        val applied = result["applied"]?.jsonArray.orEmpty().mapNotNull { (it as? JsonPrimitive)?.contentOrNull }
+        for (sid in applied) {
+            val uid = (models[sid] as? JsonPrimitive)?.contentOrNull ?: continue
+            val backend = roomMemberModels[sid]?.second ?: sessions.find { it.sessionId == sid }?.agent ?: "devin"
+            noteRecentModel(backend, uid)
         }
     }
 
@@ -1780,6 +1732,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     put("configId", configId)
                     when (value) {
                         is Boolean -> put("value", value)
+                        is Number -> put("value", value)
                         else -> put("value", value.toString())
                     }
                 })
@@ -2037,6 +1990,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return composed
     }
 
+    private fun resolveRecentModel(uid: String, rows: List<ModelInfo>): ModelInfo? {
+        rows.firstOrNull { it.uid == uid }?.let { return it }
+        val levels = listOf("low", "medium", "high", "xhigh", "max")
+        return rows.firstOrNull { row ->
+            levels.any { level ->
+                composeQuickModelUid(row.uid, level, null) == uid ||
+                    composeQuickModelUid(row.uid, level, "ultrafast") == uid
+            }
+        }
+    }
+
     private fun quickModelMatches(rowUid: String, currentUid: String, level: String?, speed: String?): Boolean {
         if (rowUid == currentUid) return true
         if (level.isNullOrBlank()) return false
@@ -2076,7 +2040,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 fetchModelChoices(backend, targetSid)
                 val rows = modelList.filter { it.backend == backend }
                 val recents = recentUidsFor(backend)
-                    .mapNotNull { uid -> rows.firstOrNull { it.uid == uid } }
+                    .mapNotNull { uid -> resolveRecentModel(uid, rows) }
                     .distinctBy { it.uid }
                 if (recents.size < 2) {
                     loadModelList()
@@ -2256,7 +2220,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             "stop" -> stopCurrent()
             "fusion" -> loadModelList("fusion")
             "new" -> newChat()
-            "model", "models" -> handleModelSlash(arg)
+            "model", "models" -> if (arg.isNullOrBlank()) loadModelList() else return false
             else -> return false // 不匹配本地命令，透传给 agent（可能是 agent skill）
         }
         return true
@@ -4986,9 +4950,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         return if (deliveryReady) null else "busy"
     }
 
-    private suspend fun deliveryRpc(method: String, params: JsonObject): JsonObject {
+    private suspend fun deliveryRpc(method: String, params: JsonObject, trackBusy: Boolean = true): JsonObject {
         val sid = (params["sessionId"] as? JsonPrimitive)?.contentOrNull
-        if (method == "prompt.send" && sid != null && !busyIds.contains(sid)) busyIds.add(sid)
+        if (trackBusy && method == "prompt.send" && sid != null && !busyIds.contains(sid)) busyIds.add(sid)
         return try { hubCall(method, params) }
         catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -6380,15 +6344,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (!deliveryReady || !currentConnection(profileEpoch, generation)) { deliveryError = "unsupported"; return@launch }
                     val bubble = ChatItem.User(++itemSeq, text, attachments, quoteAuthor = q?.first, quoteText = q?.second, sendStatus = "sending")
                     updateScopeItems(scope, scopeItems(scope) + bubble)
+                    val forwardedModelSlash = Regex("^/models?\\s", RegexOption.IGNORE_CASE).containsMatchIn(text.trimStart())
                     try {
-                        deliveryRpc(method, params)
+                        val result = deliveryRpc(method, params, trackBusy = !forwardedModelSlash)
                         if (origin != deliveryOrigin || hubId != deliveryHubId) return@launch
+                        if (forwardedModelSlash) {
+                            noteModelSlashRecents(room, result)
+                            refreshCurrentModel()
+                            prepareQuickModelState()
+                        }
                         updateScopeItems(scope, scopeItems(scope).map { if (it.id == bubble.id) bubble.copy(sendStatus = "sent") else it })
                     } catch (e: Exception) {
                         if (e is CancellationException) throw e
                         if (origin == deliveryOrigin && hubId == deliveryHubId) {
-                            updateScopeItems(scope, scopeItems(scope).map { if (it.id == bubble.id) bubble.copy(sendStatus = "uncertain") else it })
-                            deliveryError = "uncertain"
+                            val failed = forwardedModelSlash && e is HubRpcException
+                            updateScopeItems(scope, scopeItems(scope).map { if (it.id == bubble.id) bubble.copy(sendStatus = if (failed) "failed" else "uncertain") else it })
+                            if (failed) chatItems.add(ChatItem.Error(++itemSeq, stringsFor(lang).modelSwitchError.format(e.message ?: "")))
+                            else deliveryError = "uncertain"
                         }
                         return@launch
                     }

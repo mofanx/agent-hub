@@ -12,7 +12,8 @@ export function parseSlash(text: string): SlashCmd | null {
     .filter((p) => p.startsWith("@"))
     .map((p) => p.slice(1));
   const args = rest.filter((p) => !p.startsWith("@"));
-  return { command: head.toLowerCase(), mentions, args };
+  const command = head.toLowerCase();
+  return { command: command === "models" ? "model" : command, mentions, args };
 }
 
 export const SESSION_MODES = new Set(["accept-edits", "ask", "plan", "bypass", "smart", "autonomous"]);

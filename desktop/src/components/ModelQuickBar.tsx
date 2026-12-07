@@ -2,7 +2,7 @@ import { useEffect, useMemo } from "react";
 import { Cpu } from "lucide-react";
 import { useHubStore } from "../hub/store";
 import { stringsFor } from "../hub/strings";
-import { recentModelsFor } from "../hub/model-prefs";
+import { recentModelsFor, resolveRecentModel } from "../hub/model-prefs";
 import type { ModelInfo, SessionConfigOption } from "../hub/types";
 import { SessionConfigControl } from "./SessionConfigControl";
 
@@ -30,13 +30,16 @@ export function ModelQuickBar() {
     }
   }, [isRoom, targetSid, memberEntries.length]);
 
-  const quickModels = useMemo(() =>
-    recentModelsFor(store.modelRecents, backend)
-      .map((uid) => store.modelList.find((m) => m.uid === uid))
-      .filter((m): m is ModelInfo => !!m && !m.isCurrent)
-      .slice(0, 2),
-    [store.modelRecents, backend, store.modelList],
-  );
+  const quickModels = useMemo(() => {
+    const rows: ModelInfo[] = [];
+    for (const uid of recentModelsFor(store.modelRecents, backend)) {
+      const model = resolveRecentModel(uid, store.modelList);
+      if (!model || model.isCurrent || rows.some((it) => it.uid === model.uid)) continue;
+      rows.push(model);
+      if (rows.length >= 2) break;
+    }
+    return rows;
+  }, [store.modelRecents, backend, store.modelList]);
 
   if (!store.currentSession && !store.currentRoom) return null;
   const displayModel = isRoom

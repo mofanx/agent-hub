@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
-import { rememberRecentModel, recentModelsFor } from "../../desktop/src/hub/model-prefs.js";
+import { rememberRecentModel, recentModelsFor, resolveRecentModel } from "../../desktop/src/hub/model-prefs.js";
 import { stringsFor } from "../../desktop/src/hub/strings.js";
 
 const quickBar = readFileSync(new URL("../../desktop/src/components/ModelQuickBar.tsx", import.meta.url), "utf8");
@@ -21,6 +21,17 @@ test("recent model preference keeps newest first, deduplicates, caps length and 
   for (let i = 0; i < 8; i++) recents = rememberRecentModel(recents, "devin", `m${i}`);
   assert.equal(recentModelsFor(recents, "devin").length, 5);
   assert.equal(recentModelsFor(recents, "devin")[0], "m7");
+});
+
+test("composite recent model uid resolves back to the base model row", () => {
+  const models = [
+    { uid: "swe-2-1-medium", label: "SWE 2.1", family: "swe", vendor: "cognition", slug: "swe-2-1", aliases: [], costTier: "High cost", backend: "devin" as const },
+    { uid: "swe-2-high", label: "SWE 2", family: "swe", vendor: "cognition", slug: "swe-2", aliases: [], costTier: "High cost", backend: "devin" as const },
+  ];
+  assert.equal(resolveRecentModel("swe-2-1-high", models)?.uid, "swe-2-1-medium");
+  assert.equal(resolveRecentModel("swe-2-1-high-lightning", models)?.uid, "swe-2-1-medium");
+  assert.equal(resolveRecentModel("swe-2-high", models)?.uid, "swe-2-high", "exact model ids must win over composite decomposition");
+  assert.equal(resolveRecentModel("missing-model", models), undefined);
 });
 
 test("quick bar is rendered next to the composer and exposes one-click recent models", () => {
@@ -79,6 +90,33 @@ test("store accepts typed boolean and number values and retains no-option config
   assert.match(store, /const type = o\.type/);
   assert.match(store, /configId, value/);
   assert.match(hubIndex, /finite number/);
+});
+
+test("desktop picker uses an accessible two-pane desktop modal with keyboard navigation", () => {
+  assert.match(chatScreen, /role="dialog"/);
+  assert.match(chatScreen, /aria-modal="true"/);
+  assert.match(chatScreen, /useEscapeClose/);
+  assert.match(chatScreen, /ArrowDown/);
+  assert.match(chatScreen, /ArrowUp/);
+  assert.match(chatScreen, /Enter/);
+  assert.match(chatScreen, /autoFocus/);
+  assert.match(chatScreen, /model-picker-body/);
+  assert.match(chatScreen, /model-picker-main/);
+  assert.match(chatScreen, /model-picker-side/);
+});
+
+test("desktop picker keeps composite-aware recent models inside the redesigned picker", () => {
+  assert.match(chatScreen, /resolveRecentModel/);
+  assert.match(chatScreen, /recentModelsFor/);
+  assert.match(chatScreen, /model-picker-recents/);
+  assert.match(chatScreen, /model-picker-config/);
+});
+
+test("desktop picker keeps keyboard highlight and DOM focus in sync with roving focus", () => {
+  assert.match(chatScreen, /pendingFocusUid/);
+  assert.match(chatScreen, /pendingFocusUid\.current = next\.uid/);
+  assert.match(chatScreen, /row\?\.focus\(\)/);
+  assert.match(chatScreen, /tabIndex={keyboardActive \? 0 : -1}/);
 });
 
 test("quick model copy exists in both dictionaries", () => {

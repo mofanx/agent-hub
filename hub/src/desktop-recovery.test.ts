@@ -197,13 +197,43 @@ test("single-chat model slash command targets only its session", async (t) => {
   const e = await environment(t);
   await e.connect();
   e.set({ currentSession: session, currentRoom: null, chatItems: [] });
-  e.route(req => req.method === "model.set"
-    ? { set: true, model: { uid: "swe-2-high", label: "SWE-2" }, syncErrors: [] } : e.base(req));
+  e.route(req => {
+    if (req.method === "prompt.send") return { action: "set", sessionId: "s1", model: "swe-2-high", configOptions: [] };
+    if (req.method === "model.current") return { uid: "swe-2-high" };
+    if (req.method === "session.configOptions") return { configOptions: [] };
+    return e.base(req);
+  });
   assert.equal(e.get().handleSlashCommand("/model swe-2-high"), true);
   await until(() => e.get().modelCurrent === "swe-2-high");
-  const request = e.calls.find(req => req.method === "model.set");
+  const request = e.calls.find(req => req.method === "prompt.send");
   assert.equal(request?.params.sessionId, "s1");
-  assert.equal(e.get().chatItems.filter((item: Obj) => item.kind === "system").length, 1);
+  assert.equal(request?.params.content?.[0]?.text, "/model swe-2-high");
+  assert.equal(request?.params.clientMessageId, undefined);
+  assert.equal(e.calls.some(req => req.method === "model.set"), false);
+  assert.equal(e.get().chatItems.filter((item: Obj) => item.kind === "error").length, 0);
+});
+
+test("room model slash command forwards mention syntax to hub without clientMessageId", async (t) => {
+  const e = await environment(t);
+  await e.connect();
+  e.set({ currentRoom: room, currentSession: null, chatItems: [], roomMemberModels: { s1: { name: "Worker", backend: "devin", model: "swe-2-high" } } });
+  e.route(req => {
+    if (req.method === "room.message" && String(req.params?.text ?? "").startsWith("/model")) {
+      return { action: "set", requested: "swe-2-1-high", applied: ["s1"], failed: [], models: { s1: "swe-2-1-high" } };
+    }
+    if (req.method === "room.memberModels") return { members: [{ sessionId: "s1", name: "Worker", backend: "devin", model: "swe-2-1-high" }] };
+    if (req.method === "model.current") return { uid: "swe-2-1-high" };
+    if (req.method === "session.configOptions") return { configOptions: [] };
+    return e.base(req);
+  });
+  assert.equal(e.get().handleSlashCommand("/model @Worker swe-2-1-high"), true);
+  await until(() => e.get().roomMemberModels.s1?.model === "swe-2-1-high");
+  const request = e.calls.find(req => req.method === "room.message" && String(req.params?.text ?? "").startsWith("/model"));
+  assert.equal(request?.params.roomId, "r1");
+  assert.equal(request?.params.text, "/model @Worker swe-2-1-high");
+  assert.equal(request?.params.clientMessageId, undefined);
+  assert.equal(e.calls.some(req => req.method === "model.set"), false);
+  assert.equal(e.get().chatItems.filter((item: Obj) => item.kind === "error").length, 0);
 });
 
 test("first recovery failure never enables automatic delivery", async (t) => {

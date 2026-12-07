@@ -190,7 +190,12 @@ class DebugControl : BroadcastReceiver() {
                 val value = intent.getStringExtra("value") ?: ""
                 if (sid == null || configId.isBlank() || value.isBlank()) { Log.w(TAG, """{"error":"set_config_bad_params"}"""); return }
                 val opt = vm.sessionConfigOptions.find { it.id == configId }
-                val typedValue: Any = if (opt?.type == "boolean") value.equals("true", ignoreCase = true) else value
+                val typedValue: Any = when (opt?.type) {
+                    "boolean" -> value.equals("true", ignoreCase = true)
+                    "integer" -> value.toLongOrNull() ?: value
+                    "number" -> value.toDoubleOrNull() ?: value
+                    else -> value
+                }
                 vm.setSessionConfigOption(sid, configId, typedValue)
                 log(buildJsonObject { put("setConfig", configId); put("value", value); put("type", opt?.type ?: "") })
             }

@@ -2509,6 +2509,49 @@ export const useHubStore = create<State & Actions>((set, get) => {
   };
 
 
+  const forwardModelSlash = (text: string) => {
+    void (async () => {
+      const room = get().currentRoom;
+      const session = get().currentSession;
+      try {
+        const content = [{ type: "text", text }];
+        const result = room
+          ? await getOrCall<Record<string, unknown>>("room.message", { roomId: room.roomId, text, content }, 30000)
+          : session
+            ? await getOrCall<Record<string, unknown>>("prompt.send", { sessionId: session.sessionId, content }, 30000)
+            : null;
+        if (!result) return;
+        if (room) {
+          if (get().currentRoom?.roomId !== room.roomId) return;
+          const models = (result.models as Record<string, unknown> | undefined) ?? {};
+          const applied = ((result.applied as unknown[] | undefined) ?? []).map((it) => String(it));
+          for (const sid of applied) {
+            const uid = String(models[sid] ?? "");
+            const info = get().roomMemberModels[sid];
+            const backend = info?.backendType ?? info?.backend ??
+              get().sessions.find((it) => it.sessionId === sid)?.backendType ??
+              get().sessions.find((it) => it.sessionId === sid)?.agent ?? "devin";
+            rememberModelUse(backend, uid);
+          }
+          await get().refreshRoomMemberModels();
+          const target = applied[0];
+          if (target) {
+            await refreshModelCurrent(target);
+            await get().refreshSessionConfigOptions(target);
+          }
+        } else if (session) {
+          if (get().currentSession?.sessionId !== session.sessionId) return;
+          rememberModelUse(session.backendType ?? session.agent ?? "devin", String(result.model ?? ""));
+          await refreshModelCurrent(session.sessionId);
+          await get().refreshSessionConfigOptions(session.sessionId);
+        }
+      } catch (e) {
+        set({ chatItems: [...get().chatItems, { kind: "error", text: String(e instanceof Error ? e.message : e), author: "" }] });
+      }
+    })();
+  };
+
+
   const parseConnection = (o: Record<string, unknown>): ConnectionInfo => ({
     id: String(o.id ?? ""),
     name: String(o.name ?? ""),
@@ -4772,61 +4815,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
           return true;
         case "model":
         case "models": {
-          const room = get().currentRoom;
-          if (room && arg) {
-            // 群聊模式：需要 @成员名 前缀
-            const mentionMatch = arg.match(/^@(\S+)\s+(.+)$/);
-            if (!mentionMatch) {
-              set({ chatItems: [...get().chatItems, { kind: "error", text: S.roomModelHint, author: "" }] });
-              return true;
-            }
-            const memberName = mentionMatch[1];
-            const modelName = mentionMatch[2];
-            const member = room.members.find((m) => m[1] === memberName);
-            if (!member) {
-              set({ chatItems: [...get().chatItems, { kind: "error", text: S.memberNotFoundFmt.replace("%s", memberName), author: "" }] });
-              return true;
-            }
-            void requestModelSwitch({ model: modelName, sessionId: member[0] })
-              .then((res) => {
-                const model = (res as Record<string, unknown>).model as Record<string, unknown> | undefined;
-                if (model) {
-                  const uid = String(model.uid ?? modelName);
-                  const label = String(model.label ?? "");
-                  set({ chatItems: [...get().chatItems, { kind: "system", text: S.modelSwitchedForFmt.replace("%s", memberName).replace("%s", label || uid), author: "" }] });
-                  void get().refreshRoomMemberModels();
-                } else {
-                  set({ chatItems: [...get().chatItems, { kind: "error", text: S.modelUnknown.replace("%s", modelName), author: "" }] });
-                }
-              })
-              .catch((e) => {
-                set({ chatItems: [...get().chatItems, { kind: "error", text: String(e.message ?? e), author: "" }] });
-              });
-          } else if (arg) {
-            // 单聊模式：直接切
-            void requestModelSwitch({ model: arg, ...(get().currentSession ? { sessionId: get().currentSession!.sessionId } : {}) })
-              .then((res) => {
-                const model = (res as Record<string, unknown>).model as Record<string, unknown> | undefined;
-                if (model) {
-                  const uid = String(model.uid ?? arg);
-                  const label = String(model.label ?? "");
-                  const costTier = String(model.costTier ?? "");
-                  const costSummary = typeof model.costSummary === "string" ? model.costSummary : "";
-                  const cost = [costTier, costSummary].filter(Boolean).join(" · ");
-                  set({
-                    chatItems: [...get().chatItems, { kind: "system", text: S.modelSwitched.replace("%s", uid).replace("%s", `${label} ${cost}`.trim()), author: "" }],
-                    modelCurrent: uid,
-                  });
-                } else {
-                  set({ chatItems: [...get().chatItems, { kind: "error", text: S.modelUnknown.replace("%s", arg), author: "" }] });
-                }
-              })
-              .catch((e) => {
-                set({ chatItems: [...get().chatItems, { kind: "error", text: String(e.message ?? e), author: "" }] });
-              });
-          } else {
-            void get().showModelPickerDialog();
-          }
+          if (arg) forwardModelSlash(text);
+          else void get().showModelPickerDialog();
           return true;
         }
         default: {

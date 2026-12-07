@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { memo, useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import { useShallow } from "zustand/react/shallow";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -51,6 +51,8 @@ import {
 import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
+import { recentModelsFor, resolveRecentModel } from "../hub/model-prefs";
+import { useEscapeClose } from "./dialogs/useEscapeClose";
 import { ModelQuickBar } from "../components/ModelQuickBar";
 import { SessionConfigControl } from "../components/SessionConfigControl";
 import { modeLabel } from "./session-shared";
@@ -4917,10 +4919,23 @@ function ModelPicker() {
   const [selectedBackend, setSelectedBackend] = useState<string>("all");
   const [selectedTiers, setSelectedTiers] = useState<string[]>([]);
   const [selectedVendors, setSelectedVendors] = useState<string[]>([]);
+  const [activeUid, setActiveUid] = useState("");
+  const searchRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const pendingFocusUid = useRef<string | null>(null);
 
   const isRoom = !!store.currentRoom;
   const memberModels = store.roomMemberModels;
   const selectedMember = store.selectedMemberSession;
+  const memberEntries = Object.entries(memberModels);
+  const effectiveMember = isRoom
+    ? (selectedMember && memberModels[selectedMember] ? selectedMember : memberEntries[0]?.[0])
+    : undefined;
+  const pickerBackend = isRoom
+    ? (memberModels[effectiveMember ?? ""]?.backendType ?? memberModels[effectiveMember ?? ""]?.backend ?? "devin")
+    : (store.currentSession?.backendType ?? store.currentSession?.agent ?? "devin");
+
+  useEscapeClose(store.closeModelPicker);
 
   useEffect(() => {
     setFilter(store.modelFilter);
@@ -4932,7 +4947,7 @@ function ModelPicker() {
       setSelectedTiers([]);
       setSelectedVendors([]);
     }
-  }, [selectedMember, isRoom]);
+  }, [effectiveMember, isRoom]);
 
   const costOrder = ["Free", "Low cost", "Med cost", "High cost"];
   const availableVendors = useMemo(
@@ -4979,6 +4994,21 @@ function ModelPicker() {
     return models;
   }, [filter, store.modelList, selectedBackend, selectedTiers, selectedVendors, isRoom]);
 
+  const activeModel = filtered.find((m) => m.uid === activeUid)
+    ?? filtered.find((m) => m.isCurrent)
+    ?? filtered[0];
+
+  useEffect(() => {
+    if (!activeModel || !listRef.current) return;
+    const row = Array.from(listRef.current.querySelectorAll<HTMLElement>("[data-model-uid]"))
+      .find((el) => el.dataset.modelUid === activeModel.uid);
+    row?.scrollIntoView({ block: "nearest" });
+    if (pendingFocusUid.current === activeModel.uid) {
+      pendingFocusUid.current = null;
+      row?.focus();
+    }
+  }, [activeModel?.uid]);
+
   const hasFilters =
     filter.trim() !== "" || selectedBackend !== "all" || selectedTiers.length > 0 || selectedVendors.length > 0;
   const clearFilters = () => {
@@ -5011,24 +5041,112 @@ function ModelPicker() {
     custom: S.customOpt,
   };
 
+  const recentRows = useMemo(() => {
+    const rows: ModelInfo[] = [];
+    for (const uid of recentModelsFor(store.modelRecents, pickerBackend)) {
+      const model = resolveRecentModel(uid, store.modelList);
+      if (!model || model.isCurrent || rows.some((it) => it.uid === model.uid)) continue;
+      rows.push(model);
+      if (rows.length >= 4) break;
+    }
+    return rows;
+  }, [store.modelRecents, pickerBackend, store.modelList]);
+
   const handleSwitch = (m: ModelInfo) => {
-    if (isRoom && selectedMember) {
-      void store.switchModelForMember(selectedMember, m);
+    if (isRoom && effectiveMember) {
+      void store.switchModelForMember(effectiveMember, m);
     } else {
       void store.switchModel(m);
     }
   };
 
+  const handlePickerKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    const target = event.target as HTMLElement;
+    const navigatingModels = target === searchRef.current || !!target.closest(".model-option");
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && navigatingModels) {
+      if (filtered.length === 0) return;
+      event.preventDefault();
+      const currentIndex = activeModel ? filtered.findIndex((m) => m.uid === activeModel.uid) : -1;
+      const delta = event.key === "ArrowDown" ? 1 : -1;
+      const next = filtered[(Math.max(0, currentIndex) + delta + filtered.length) % filtered.length];
+      pendingFocusUid.current = next.uid;
+      setActiveUid(next.uid);
+      return;
+    }
+    if (event.key === "Enter" && event.target === searchRef.current && activeModel) {
+      event.preventDefault();
+      handleSwitch(activeModel);
+    }
+  };
+
+  const renderModelButton = (m: ModelInfo) => {
+    const description = [m.family, m.vendor, ...m.aliases].filter(Boolean).join(" · ");
+    const keyboardActive = activeModel?.uid === m.uid;
+    return (
+      <button
+        type="button"
+        key={m.uid}
+        data-model-uid={m.uid}
+        className={`model-option ${m.isCurrent ? "active" : ""} ${keyboardActive ? "keyboard-active" : ""}`}
+        tabIndex={keyboardActive ? 0 : -1}
+        onClick={() => handleSwitch(m)}
+        onFocus={() => setActiveUid(m.uid)}
+      >
+        <span className="model-option-text">
+          <span className="model-option-title">
+            <span className="model-option-name">
+              {m.label || m.uid}
+              {m.isCurrent && <span className="model-current-badge">{S.modelCurrentLabel}</span>}
+            </span>
+            <span className={`subtitle model-cost ${costTierClass(m.costTier)}`}>{m.costTier}</span>
+          </span>
+          <span className="model-option-uid">{m.uid}</span>
+          <span className="model-option-subtitle">{description}</span>
+          {m.costSummary && <span className="model-option-subtitle">{m.costSummary}</span>}
+        </span>
+        <span className="model-option-check" aria-hidden="true">{m.isCurrent && <Check size={16} />}</span>
+      </button>
+    );
+  };
+
+  const quota = store.backendQuota;
+  const pickerConn = isRoom
+    ? (memberModels[effectiveMember ?? ""]?.connectionId ?? store.currentRoom?.memberConns?.[effectiveMember ?? ""])
+    : undefined;
+  const pickerCaps = isRoom
+    ? store.sessions.find((s) => s.sessionId === effectiveMember && (!pickerConn || !s.connectionId || s.connectionId === pickerConn))?.caps
+    : store.currentSession?.caps;
+  const showQuota = (pickerCaps?.quota ?? (pickerBackend === "devin")) && quota?.available;
+  const configTargetSid = isRoom ? effectiveMember : store.currentSession?.sessionId;
+  const configOpts = store.sessionConfigOptions;
+  const hasSideContent = !!(showQuota || (configTargetSid && configOpts.length > 0));
+  const optLabel = (opt: SessionConfigOption) =>
+    opt.id === "mode" ? S.sessionOptionMode
+      : opt.id === "thought_level" ? S.sessionOptionThinking
+      : opt.id === "speed" ? S.sessionOptionSpeed
+      : opt.name;
+
   return (
     <div className="model-picker-backdrop" onClick={store.closeModelPicker}>
-      <div className="model-picker" onClick={(e) => e.stopPropagation()}>
-        <div className="model-picker-header" style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <span>{S.modelListTitle} · {store.modelCurrent}</span>
-          <span style={{ display: "flex", gap: "0.25rem" }}>
+      <div
+        className="model-picker"
+        role="dialog"
+        aria-modal="true"
+        aria-label={S.modelListTitle}
+        onClick={(e) => e.stopPropagation()}
+        onKeyDown={handlePickerKeyDown}
+      >
+        <div className="model-picker-header">
+          <div className="model-picker-heading">
+            <span className="model-picker-title">{S.modelListTitle}</span>
+            <span className="model-picker-current">{store.modelCurrent}</span>
+          </div>
+          <span className="model-picker-actions">
             <button
+              type="button"
               className="icon-btn"
               onClick={() => {
-                if (isRoom && selectedMember) void store.refreshModelListForMember(selectedMember);
+                if (isRoom && effectiveMember) void store.refreshModelListForMember(effectiveMember);
                 else void store.refreshModelList();
                 void store.refreshBackendQuota(true);
               }}
@@ -5036,195 +5154,172 @@ function ModelPicker() {
             >
               <RotateCcw size={14} />
             </button>
-            <button className="icon-btn" onClick={store.closeModelPicker} title={S.close}>
+            <button type="button" className="icon-btn" onClick={store.closeModelPicker} title={S.closeEscTitle}>
               <X size={15} />
             </button>
           </span>
         </div>
-        <div className="model-picker-search">
-          <input
-            value={filter}
-            onChange={(e) => setFilter(e.currentTarget.value)}
-            placeholder={S.modelFilterHint}
-          />
-        </div>
-        {isRoom ? (
-          // 群聊模式：成员标签栏
-          <div className="model-picker-backends">
-            {Object.entries(memberModels).map(([sid, info]) => (
-              <button
-                key={sid}
-                className={selectedMember === sid ? "active" : ""}
-                onClick={() => store.selectMemberForModel(sid)}
-                title={info.backend}
-              >
-                @{info.name}
-              </button>
-            ))}
-          </div>
-        ) : (
-          // 单聊模式：后端标签栏
-          <div className="model-picker-backends">
-            <button
-              className={selectedBackend === "all" ? "active" : ""}
-              onClick={() => setSelectedBackend("all")}
-            >
-              {S.allLabel}
-            </button>
-            {Object.entries(backendNames).map(([key, name]) => (
-              <button
-                key={key}
-                className={selectedBackend === key ? "active" : ""}
-                onClick={() => setSelectedBackend(key)}
-              >
-                {name}
-              </button>
-            ))}
-          </div>
-        )}
-        {(() => {
-          const q = store.backendQuota;
-          const pickerConn = isRoom
-            ? (memberModels[selectedMember ?? ""]?.connectionId ?? store.currentRoom?.memberConns?.[selectedMember ?? ""])
-            : undefined;
-          const pickerCaps = isRoom
-            ? store.sessions.find((s) => s.sessionId === selectedMember && (!pickerConn || !s.connectionId || s.connectionId === pickerConn))?.caps
-            : store.currentSession?.caps;
-          const pickerBackend = isRoom
-            ? (memberModels[selectedMember ?? ""]?.backendType ?? memberModels[selectedMember ?? ""]?.backend)
-            : (store.currentSession?.backendType ?? store.currentSession?.agent);
-          if (!(pickerCaps?.quota ?? (pickerBackend === "devin")) || !q?.available) return null;
-          const windows = [
-            [S.quotaToday, q.daily],
-            [S.quotaWeek, q.weekly],
-          ] as const;
-          return (
-            <div className="quota-card">
-              <div className="quota-card-title">
-                {S.devinQuotaLabel}{q.planName ? ` · ${q.planName}` : ""}
-              </div>
-              {windows.map(([label, w]) => w && (
-                <div className="quota-row" key={label}>
-                  <span className="quota-label">{label}</span>
-                  <span className="quota-bar"><span style={{ width: `${w.usedPercent}%` }} /></span>
-                  <span className="quota-pct">{w.usedPercent}%</span>
-                  {w.resetAtUnix && <span className="quota-reset">{S.quotaResetFmt.replace("%s", formatQuotaReset(w.resetAtUnix))}</span>}
-                </div>
-              ))}
+        <div className={`model-picker-body ${hasSideContent ? "" : "no-side"}`}>
+          <section className="model-picker-main" aria-label={S.modelListTitle}>
+            <div className="model-picker-search">
+              <Search size={15} aria-hidden="true" />
+              <input
+                ref={searchRef}
+                autoFocus
+                value={filter}
+                onChange={(e) => setFilter(e.currentTarget.value)}
+                placeholder={S.modelFilterHint}
+              />
             </div>
-          );
-        })()}
-        {(() => {
-          const targetSid = isRoom ? selectedMember : store.currentSession?.sessionId;
-          const opts = store.sessionConfigOptions;
-          if (!targetSid || opts.length === 0) return null;
-          // 已知配置项双语标签：模式档位/速度按能力呈现（agent 未上报则整行不出现）
-          const optLabel = (opt: SessionConfigOption) =>
-            opt.id === "mode" ? S.sessionOptionMode
-              : opt.id === "thought_level" ? S.sessionOptionThinking
-              : opt.id === "speed" ? S.sessionOptionSpeed
-              : opt.name;
-          return (
-            <div className="model-picker-filters">
-              <div className="model-picker-chip-row">
-                <span style={{ opacity: 0.6, fontSize: "0.8rem" }}>{S.modelSessionConfig}</span>
-              </div>
-              {opts.map((opt) => (
-                <div className="model-picker-chip-row" key={opt.id} style={{ alignItems: "center" }}>
-                  <span style={{ opacity: 0.6, fontSize: "0.8rem", marginRight: "0.25rem" }}>{optLabel(opt)}</span>
-                  <SessionConfigControl
-                    opt={opt}
-                    S={S}
-                    onChange={(value) => void store.setSessionConfigOption(targetSid, opt.id, value)}
-                  />
-                </div>
-              ))}
-            </div>
-          );
-        })()}
-        {(availableTiers.length > 1 || availableVendors.length > 1) && (
-          <div className="model-picker-filters">
-            {availableTiers.length > 1 && (
-              <div className="model-picker-chip-row">
-                {availableTiers.map((tier) => (
+            {recentRows.length > 0 && (
+              <div className="model-picker-recents" aria-label={S.modelRecentLabel}>
+                <span className="model-picker-section-label">{S.modelRecentLabel}</span>
+                {recentRows.map((model) => (
                   <button
-                    key={tier}
-                    className={`model-chip ${selectedTiers.includes(tier) ? "active" : ""}`}
-                    onClick={() => toggleIn(selectedTiers, tier, setSelectedTiers)}
+                    type="button"
+                    key={model.uid}
+                    className="model-chip"
+                    title={model.uid}
+                    onClick={() => handleSwitch(model)}
                   >
-                    {tier}
+                    {model.label || model.uid}
                   </button>
                 ))}
               </div>
             )}
-            {availableVendors.length > 1 && (
-              <div className="model-picker-chip-row">
-                {availableVendors.map((vendor) => (
+            {isRoom ? (
+              // 群聊模式：成员标签栏
+              <div className="model-picker-backends model-picker-tabs">
+                {memberEntries.map(([sid, info]) => (
                   <button
-                    key={vendor}
-                    className={`model-chip ${selectedVendors.includes(vendor) ? "active" : ""}`}
-                    onClick={() => toggleIn(selectedVendors, vendor, setSelectedVendors)}
+                    type="button"
+                    key={sid}
+                    className={effectiveMember === sid ? "active" : ""}
+                    onClick={() => store.selectMemberForModel(sid)}
+                    title={info.backend}
                   >
-                    {vendor}
+                    @{info.name}
+                  </button>
+                ))}
+              </div>
+            ) : (
+              // 单聊模式：后端标签栏
+              <div className="model-picker-backends model-picker-tabs">
+                <button
+                  type="button"
+                  className={selectedBackend === "all" ? "active" : ""}
+                  onClick={() => setSelectedBackend("all")}
+                >
+                  {S.allLabel}
+                </button>
+                {Object.entries(backendNames).map(([key, name]) => (
+                  <button
+                    type="button"
+                    key={key}
+                    className={selectedBackend === key ? "active" : ""}
+                    onClick={() => setSelectedBackend(key)}
+                  >
+                    {name}
                   </button>
                 ))}
               </div>
             )}
-            {hasFilters && (
-              <button className="model-picker-clear" onClick={clearFilters}>
-                {S.modelClearFilters}
-              </button>
-            )}
-          </div>
-        )}
-        <div className="model-picker-list">
-          {filtered.length === 0 && <div className="empty">{S.modelNoResults}</div>}
-          {isRoom ? (
-            // 群聊模式：直接列表（已按成员后端过滤）
-            filtered.map((m) => (
-              <div
-                key={m.uid}
-                className={`model-option ${m.isCurrent ? "active" : ""}`}
-                onClick={() => handleSwitch(m)}
-              >
-                <div className="model-option-title">
-                  <span>
-                    {m.label || m.uid} {m.isCurrent ? ` · ${S.modelCurrentLabel}` : ""}
-                  </span>
-                  <span className={`subtitle ${costTierClass(m.costTier)}`}>{m.costTier}</span>
-                </div>
-                <div className="model-option-subtitle">
-                  {m.uid} · {m.family} · {m.aliases.join(", ")}
-                </div>
-                {m.costSummary && <div className="model-option-subtitle">{m.costSummary}</div>}
+            {(availableTiers.length > 1 || availableVendors.length > 1 || hasFilters) && (
+              <div className="model-picker-filterbar">
+                {availableTiers.length > 1 && (
+                  <div className="model-picker-chip-row">
+                    {availableTiers.map((tier) => (
+                      <button
+                        type="button"
+                        key={tier}
+                        className={`model-chip ${selectedTiers.includes(tier) ? "active" : ""}`}
+                        onClick={() => toggleIn(selectedTiers, tier, setSelectedTiers)}
+                      >
+                        {tier}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {availableVendors.length > 1 && (
+                  <div className="model-picker-chip-row">
+                    {availableVendors.map((vendor) => (
+                      <button
+                        type="button"
+                        key={vendor}
+                        className={`model-chip ${selectedVendors.includes(vendor) ? "active" : ""}`}
+                        onClick={() => toggleIn(selectedVendors, vendor, setSelectedVendors)}
+                      >
+                        {vendor}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {hasFilters && (
+                  <button type="button" className="model-picker-clear" onClick={clearFilters}>
+                    {S.modelClearFilters}
+                  </button>
+                )}
               </div>
-            ))
-          ) : (
-            // 单聊模式：按后端分组
-            Object.entries(groupedByBackend).map(([backend, models]) => (
-              <div key={backend} className="model-backend-group">
-                <div className="model-backend-name">{backendNames[backend] || backend}</div>
-                {models.map((m) => (
-                  <div
-                    key={m.uid}
-                    className={`model-option ${m.isCurrent ? "active" : ""}`}
-                    onClick={() => handleSwitch(m)}
-                  >
-                    <div className="model-option-title">
-                      <span>
-                        {m.label || m.uid} {m.isCurrent ? ` · ${S.modelCurrentLabel}` : ""}
-                      </span>
-                      <span className={`subtitle ${costTierClass(m.costTier)}`}>{m.costTier}</span>
-                    </div>
-                    <div className="model-option-subtitle">
-                      {m.uid} · {m.family} · {m.aliases.join(", ")}
-                    </div>
-                    {m.costSummary && <div className="model-option-subtitle">{m.costSummary}</div>}
+            )}
+            <div className="model-picker-list" ref={listRef}>
+              {filtered.length === 0 && <div className="empty">{S.modelNoResults}</div>}
+              {isRoom ? (
+                // 群聊模式：直接列表（已按成员后端过滤）
+                filtered.map(renderModelButton)
+              ) : (
+                // 单聊模式：按后端分组
+                Object.entries(groupedByBackend).map(([backend, models]) => (
+                  <div key={backend} className="model-backend-group">
+                    <div className="model-backend-name">{backendNames[backend] || backend}</div>
+                    {models.map(renderModelButton)}
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+          {hasSideContent && <aside className="model-picker-side">
+            {showQuota && (
+              <section className="quota-card model-picker-quota">
+                <div className="quota-card-title">
+                  {S.devinQuotaLabel}{quota.planName ? ` · ${quota.planName}` : ""}
+                </div>
+                {([
+                  [S.quotaToday, quota.daily],
+                  [S.quotaWeek, quota.weekly],
+                ] as const).map(([label, w]) => w && (
+                  <div className="quota-row" key={label}>
+                    <span className="quota-label">{label}</span>
+                    <span className="quota-bar"><span style={{ width: `${w.usedPercent}%` }} /></span>
+                    <span className="quota-pct">{w.usedPercent}%</span>
+                    {w.resetAtUnix && <span className="quota-reset">{S.quotaResetFmt.replace("%s", formatQuotaReset(w.resetAtUnix))}</span>}
                   </div>
                 ))}
-              </div>
-            ))
-          )}
+              </section>
+            )}
+            {configTargetSid && configOpts.length > 0 && (
+              <section className="model-picker-config" aria-label={S.modelSessionConfig}>
+                <h3>{S.modelSessionConfig}</h3>
+                <div className="model-picker-config-rows">
+                  {configOpts.map((opt) => {
+                    const inferredType = opt.type || ((opt.options ?? []).length ? "select" : typeof opt.currentValue === "boolean" ? "boolean" : "string");
+                    const scalarInput = (opt.options ?? []).length === 0 && inferredType !== "boolean";
+                    return (
+                      <div className={`session-config-row ${scalarInput ? "scalar" : ""}`} key={opt.id}>
+                        <span className="session-config-label" title={opt.name}>{optLabel(opt)}</span>
+                        <span className="session-config-control">
+                          <SessionConfigControl
+                            opt={opt}
+                            S={S}
+                            onChange={(value) => void store.setSessionConfigOption(configTargetSid, opt.id, value)}
+                          />
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+          </aside>}
         </div>
       </div>
     </div>

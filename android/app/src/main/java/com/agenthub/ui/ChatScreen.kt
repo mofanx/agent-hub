@@ -949,11 +949,12 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                         ) {
                             Column(Modifier.weight(1f)) {
                                 if (vm.modelCurrent.isNotBlank()) {
+                                    val configSummary = vm.quickConfigSummary()
                                     Text(
-                                        vm.modelCurrent,
+                                        if (configSummary.isBlank()) vm.modelCurrent else "${vm.modelCurrent} · $configSummary",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.outline,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }

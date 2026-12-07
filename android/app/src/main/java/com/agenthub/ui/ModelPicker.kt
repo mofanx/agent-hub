@@ -4,11 +4,15 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -18,8 +22,10 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Bolt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
@@ -29,11 +35,17 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -48,13 +60,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Dialog
 import com.agenthub.ChatViewModel
 import com.agenthub.ModelInfo
 import com.agenthub.QuotaWindow
+import com.agenthub.SessionConfigOption
 import com.agenthub.quotaCapable
 import com.agenthub.sessionCapsFor
 import java.text.SimpleDateFormat
@@ -78,23 +92,25 @@ fun ModelQuickBar(vm: ChatViewModel) {
     val uid = vm.quickModelUid()
     val targetName = vm.quickModelTargetName()
     val configSummary = vm.quickConfigSummary()
-    Row(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 2.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    Surface(
+        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
     ) {
-        Surface(
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .combinedClickable(
-                    enabled = !vm.quickModelSwitching,
-                    onClick = { vm.quickSwitchModel() },
-                    onLongClick = { vm.loadModelList() },
-                ),
-            shape = RoundedCornerShape(16.dp),
-            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+        Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
             Row(
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(18.dp))
+                    .combinedClickable(
+                        enabled = !vm.quickModelSwitching,
+                        onClick = { vm.quickSwitchModel() },
+                        onLongClick = { vm.loadModelList() },
+                    )
+                    .padding(horizontal = 4.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
@@ -112,7 +128,7 @@ fun ModelQuickBar(vm: ChatViewModel) {
                             if (vm.quickModelSwitching) append(" …")
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        maxLines = 1,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis,
                     )
                     if (configSummary.isNotBlank()) {
@@ -126,13 +142,12 @@ fun ModelQuickBar(vm: ChatViewModel) {
                     }
                 }
             }
-        }
-        Spacer(Modifier.weight(1f))
-        TextButton(
-            onClick = { vm.loadModelList() },
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-        ) {
-            Text(S.modelQuickOpenPicker, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            TextButton(
+                onClick = { vm.loadModelList() },
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+            ) {
+                Text(S.modelQuickOpenPicker, style = MaterialTheme.typography.labelSmall, maxLines = 1)
+            }
         }
     }
 }
@@ -154,7 +169,7 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
 
     val filter = vm.modelFilter
     var filtersExpanded by remember { mutableStateOf(false) }
-    var configExpanded by remember { mutableStateOf(true) }
+    var configExpanded by remember { mutableStateOf(false) }
     // 切换成员时清空筛选（模型列表已换为成员后端）
     LaunchedEffect(selectedMember) {
         selectedTiers.clear()
@@ -213,30 +228,30 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
     val activeFilters = (if (isRoom) 0 else selectedBackends.size) +
         selectedTiers.size + selectedVendors.size
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            modifier = Modifier.fillMaxSize().padding(16.dp),
-            shape = RoundedCornerShape(24.dp),
-            color = MaterialTheme.colorScheme.surface,
-        ) {
-            Column(Modifier.fillMaxSize().padding(16.dp)) {
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+    ) {
+        Column(Modifier.fillMaxWidth().fillMaxHeight(0.94f).padding(horizontal = 16.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(onClick = onDismiss) {
-                        Icon(Icons.Filled.Close, contentDescription = S.back)
-                    }
                     Text(
-                        S.modelListTitle,
+                        S.modelPickerTitle,
                         style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f).padding(start = 4.dp),
                     )
                     IconButton(onClick = {
                         vm.refreshModelList()
                         vm.refreshBackendQuota(force = true)
                     }) {
                         Icon(Icons.Filled.Refresh, contentDescription = S.refresh)
+                    }
+                    IconButton(onClick = onDismiss) {
+                        Icon(Icons.Filled.Close, contentDescription = S.back)
                     }
                 }
 
@@ -342,106 +357,65 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                     }
                 }
 
-                // 用量与会话配置分区（默认折叠）：群聊作用于选中成员，单聊作用于当前会话
-                if (showQuota || hasConfig) {
-                    SectionHeader(
-                        title = S.modelSessionConfig,
-                        expanded = configExpanded,
-                        onToggle = { configExpanded = !configExpanded },
-                    )
-                    AnimatedVisibility(configExpanded) {
-                        Column {
-                            if (showQuota) {
-                                Card(
-                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                    shape = RoundedCornerShape(16.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                    ),
-                                ) {
-                                    Column(Modifier.fillMaxWidth().padding(12.dp)) {
-                                        Text(
-                                            "${S.devinUsage}${quota.planName?.let { " · $it" } ?: ""}",
-                                            style = MaterialTheme.typography.labelLarge,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                        Spacer(Modifier.height(6.dp))
-                                        listOfNotNull(
-                                            quota.daily?.let { S.dailyUsed to it },
-                                            quota.weekly?.let { S.weeklyUsed to it },
-                                        ).forEach { (label, w) ->
-                                            QuotaRow(S, label, w)
-                                            Spacer(Modifier.height(4.dp))
-                                        }
-                                    }
-                                }
-                            }
-                            if (hasConfig) {
-                                Card(
-                                    modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
-                                    shape = RoundedCornerShape(16.dp),
-                                    colors = CardDefaults.cardColors(
-                                        containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
-                                    ),
-                                ) {
-                                    Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-                                        vm.sessionConfigOptions.forEach { opt ->
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
+
+                LazyColumn(
+                    modifier = Modifier.fillMaxWidth().weight(1f),
+                    contentPadding = PaddingValues(bottom = 16.dp),
+                ) {
+                    // 用量与会话配置分区（默认折叠，随列表滚动）：群聊作用于选中成员，单聊作用于当前会话
+                    if (showQuota || hasConfig) {
+                        item(key = "config-section") {
+                            Column {
+                                SectionHeader(
+                                    title = S.modelSessionConfig,
+                                    expanded = configExpanded,
+                                    onToggle = { configExpanded = !configExpanded },
+                                )
+                                AnimatedVisibility(configExpanded) {
+                                    Column {
+                                        if (showQuota) {
+                                            Card(
+                                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                                shape = RoundedCornerShape(16.dp),
+                                                colors = CardDefaults.cardColors(
+                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                                ),
                                             ) {
-                                                Text(
-                                                    when (opt.id) {
-                                                        "mode" -> S.sessionOptionMode
-                                                        "thought_level" -> S.sessionOptionThinking
-                                                        "speed" -> S.sessionOptionSpeed
-                                                        else -> opt.name
-                                                    },
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis,
-                                                    modifier = Modifier.width(88.dp),
-                                                )
-                                                when {
-                                                    opt.type == "boolean" -> {
-                                                        Spacer(Modifier.weight(1f))
-                                                        Switch(
-                                                            checked = opt.currentValue == "true",
-                                                            onCheckedChange = { checked ->
-                                                                vm.setSessionConfigOption(configTargetSid, opt.id, checked)
-                                                            },
-                                                        )
+                                                Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                                                    Text(
+                                                        "${S.devinUsage}${quota.planName?.let { " · $it" } ?: ""}",
+                                                        style = MaterialTheme.typography.labelLarge,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                    )
+                                                    Spacer(Modifier.height(6.dp))
+                                                    listOfNotNull(
+                                                        quota.daily?.let { S.dailyUsed to it },
+                                                        quota.weekly?.let { S.weeklyUsed to it },
+                                                    ).forEach { (label, w) ->
+                                                        QuotaRow(S, label, w)
+                                                        Spacer(Modifier.height(4.dp))
                                                     }
-                                                    opt.options.isNotEmpty() -> LazyRow(Modifier.weight(1f)) {
-                                                        items(opt.options, key = { it.value }) { o ->
-                                                            FilterChip(
-                                                                selected = opt.currentValue == o.value,
-                                                                onClick = {
-                                                                    vm.setSessionConfigOption(configTargetSid, opt.id, o.value)
-                                                                },
-                                                                label = { Text(o.name) },
-                                                                modifier = Modifier.padding(end = 8.dp),
+                                                }
+                                            }
+                                        }
+                                        if (hasConfig) {
+                                            Card(
+                                                modifier = Modifier.fillMaxWidth().padding(bottom = 8.dp),
+                                                shape = RoundedCornerShape(16.dp),
+                                                colors = CardDefaults.cardColors(
+                                                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                                                ),
+                                            ) {
+                                                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 6.dp)) {
+                                                    vm.sessionConfigOptions.forEachIndexed { idx, opt ->
+                                                        ConfigOptionBlock(S, vm, configTargetSid, opt)
+                                                        if (idx < vm.sessionConfigOptions.lastIndex) {
+                                                            HorizontalDivider(
+                                                                modifier = Modifier.padding(vertical = 2.dp),
+                                                                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f),
                                                             )
                                                         }
-                                                    }
-                                                    else -> {
-                                                        var input by remember(opt.id, opt.currentValue) { mutableStateOf(opt.currentValue) }
-                                                        val numeric = opt.type == "number" || opt.type == "integer"
-                                                        val valid = !numeric || if (opt.type == "integer") input.matches(Regex("-?\\d+")) else input.toDoubleOrNull() != null
-                                                        OutlinedTextField(
-                                                            value = input,
-                                                            onValueChange = { input = it },
-                                                            singleLine = true,
-                                                            isError = !valid,
-                                                            textStyle = MaterialTheme.typography.labelSmall,
-                                                            modifier = Modifier.weight(1f).padding(vertical = 2.dp),
-                                                        )
-                                                        TextButton(
-                                                            enabled = valid && input != opt.currentValue,
-                                                            onClick = { vm.setSessionConfigOption(configTargetSid, opt.id, input) },
-                                                        ) { Text(S.configApply) }
                                                     }
                                                 }
                                             }
@@ -451,12 +425,6 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                             }
                         }
                     }
-                }
-
-                LazyColumn(
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(bottom = 16.dp),
-                ) {
                     grouped.forEach { (backend, models) ->
                         if (!isRoom) {
                             item(key = "header:$backend") {
@@ -483,6 +451,123 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                             )
                         }
                     }
+                }
+            }
+        }
+    }
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
+@Composable
+private fun ConfigOptionBlock(
+    S: Strings,
+    vm: ChatViewModel,
+    targetSid: String,
+    opt: SessionConfigOption,
+) {
+    val label = when (opt.id) {
+        "mode" -> S.sessionOptionMode
+        "thought_level" -> S.sessionOptionThinking
+        "speed" -> S.sessionOptionSpeed
+        else -> opt.name
+    }
+    Column(Modifier.fillMaxWidth().padding(vertical = 8.dp)) {
+        when {
+            opt.type == "boolean" -> {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .defaultMinSize(minHeight = 48.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable {
+                            vm.setSessionConfigOption(targetSid, opt.id, opt.currentValue != "true")
+                        },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        label,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Switch(
+                        checked = opt.currentValue == "true",
+                        onCheckedChange = { checked ->
+                            vm.setSessionConfigOption(targetSid, opt.id, checked)
+                        },
+                    )
+                }
+            }
+            opt.options.isNotEmpty() -> {
+                Text(
+                    label,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(6.dp))
+                if (opt.options.size <= 3) {
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+                        opt.options.forEachIndexed { i, o ->
+                            SegmentedButton(
+                                selected = opt.currentValue == o.value,
+                                onClick = { vm.setSessionConfigOption(targetSid, opt.id, o.value) },
+                                shape = SegmentedButtonDefaults.itemShape(index = i, count = opt.options.size),
+                            ) {
+                                Text(o.name, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        opt.options.forEach { o ->
+                            FilterChip(
+                                selected = opt.currentValue == o.value,
+                                onClick = { vm.setSessionConfigOption(targetSid, opt.id, o.value) },
+                                label = { Text(o.name) },
+                            )
+                        }
+                    }
+                }
+            }
+            else -> {
+                var input by remember(opt.id, opt.currentValue) { mutableStateOf(opt.currentValue) }
+                val numeric = opt.type == "number" || opt.type == "integer"
+                val integer = opt.type == "integer"
+                val valid = !numeric || if (integer) input.matches(Regex("-?\\d+")) else input.toDoubleOrNull() != null
+                Text(
+                    label,
+                    style = MaterialTheme.typography.titleSmall,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    OutlinedTextField(
+                        value = input,
+                        onValueChange = { input = it },
+                        singleLine = true,
+                        isError = !valid,
+                        textStyle = MaterialTheme.typography.bodyMedium,
+                        keyboardOptions = KeyboardOptions(
+                            keyboardType = if (numeric) KeyboardType.Number else KeyboardType.Text,
+                        ),
+                        modifier = Modifier.weight(1f).padding(vertical = 2.dp),
+                    )
+                    TextButton(
+                        enabled = valid && input != opt.currentValue,
+                        onClick = {
+                            val typed = if (!numeric) input else if (integer) input.toLongOrNull() else input.toDoubleOrNull()
+                            if (typed != null) vm.setSessionConfigOption(targetSid, opt.id, typed)
+                        },
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                    ) { Text(S.configApply) }
                 }
             }
         }
@@ -584,8 +669,8 @@ private fun ModelItem(S: Strings, m: ModelInfo, current: String, level: String?,
         (level != null && composeModelUidForMatch(m.uid, level, speed) == current)
     Card(
         onClick = onClick,
-        modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
-        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+        shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(
             containerColor = if (isCurrent) {
                 MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f)
@@ -594,49 +679,79 @@ private fun ModelItem(S: Strings, m: ModelInfo, current: String, level: String?,
             },
         ),
     ) {
-        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 72.dp)
+                .padding(horizontal = 14.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    m.label,
-                    style = MaterialTheme.typography.bodyLarge,
+                    m.label.ifBlank { m.uid },
+                    style = MaterialTheme.typography.titleMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
                 )
-                if (isCurrent) {
+                Text(
+                    m.uid,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        tierName(S, m.costTier),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = costColor(m.costTier),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.65f),
+                    ) {
+                        Text(
+                            backendDisplayName(S, m.backend),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp),
+                        )
+                    }
+                    val extras = listOfNotNull(
+                        m.costSummary?.takeIf { it.isNotBlank() },
+                        m.aliases.takeIf { it.isNotEmpty() }?.joinToString(", ") { "@$it" },
+                    ).joinToString(" · ")
+                    if (extras.isNotEmpty()) {
+                        Text(
+                            " · $extras",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                }
+            }
+            if (isCurrent) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.padding(start = 8.dp),
+                ) {
+                    Icon(
+                        Icons.Filled.Check,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary,
+                    )
                     Text(
                         S.modelCurrentLabel,
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.primary,
-                        modifier = Modifier.padding(start = 8.dp),
-                    )
-                }
-            }
-            Text(
-                m.uid,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    tierName(S, m.costTier),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = costColor(m.costTier),
-                )
-                val extras = listOfNotNull(
-                    m.costSummary?.takeIf { it.isNotBlank() },
-                    m.aliases.takeIf { it.isNotEmpty() }?.joinToString(", ") { "@$it" },
-                ).joinToString(" · ")
-                if (extras.isNotEmpty()) {
-                    Text(
-                        " · $extras",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false),
+                        modifier = Modifier.padding(start = 2.dp),
                     )
                 }
             }

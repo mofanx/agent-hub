@@ -63,6 +63,20 @@ test("room /model @成员 定向只切换被点名成员", async () => {
   assert.deepEqual(h.writes, [["s1", "swe-2-1-high"]]);
 });
 
+test("room /model mention 在模型名前同样定向生效", async () => {
+  const h = harness();
+  const r = await handleRoomModelSlash(h.room, slash("/model @devin swe-2-1-high"), h.deps) as any;
+  assert.deepEqual(r.applied, ["s1"]);
+  assert.deepEqual(h.writes, [["s1", "swe-2-1-high"]]);
+});
+
+test("session /model 中 mention 不进入模型名", async () => {
+  const h = harness();
+  const r = await handleSessionModelSlash("s1", slash("/model @devin swe-2-1-high"), h.deps) as any;
+  assert.equal(r.action, "set");
+  assert.deepEqual(h.writes, [["s1", "swe-2-1-high"]]);
+});
+
 test("room /model 无 mention 切换全体成员", async () => {
   const h = harness();
   const r = await handleRoomModelSlash(h.room, slash("/model swe-2-high"), h.deps) as any;

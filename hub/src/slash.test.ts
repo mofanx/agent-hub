@@ -62,6 +62,10 @@ describe("slash dispatch 白名单", () => {
       assert.equal(s.command, cmd);
       assert.equal(HUB_SLASH_COMMANDS.has(s.command), false, `/${cmd} 应透传`);
     }
+
+    const alias = slash("/models swe-2-1-high");
+    assert.equal(alias.command, "model");
+    assert.equal(HUB_SLASH_COMMANDS.has(alias.command), true, "/models 应作为 /model 别名进 handler");
   });
 });
 
