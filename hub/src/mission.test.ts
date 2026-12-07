@@ -354,7 +354,7 @@ describe("mission", () => {
     h.state.activeFlow = false;
     h.state.flow = undefined;
     // 另一 mission 占用房间
-    const occ = makeMission(h);
+    const occ = makeMission(h, { goal: "occupier" });
     await h.manager.start(occ.id);
     h.busy.clear();
     await assert.rejects(() => h.manager.start(m1.id), /occupied/);
@@ -1232,7 +1232,7 @@ describe("mission v3", () => {
     assert.equal(m.maxAutoRetries, 2);
     const d2 = makeMission(h);
     assert.equal(d2.maxAutoRetries, 0, "默认关闭");
-    h.manager.updateContract(d2.id, { goal: "g", acceptanceCriteria: ["a"], scope: "", constraints: [], maxAutoRetries: 3 });
+    h.manager.updateContract(d2.id, { goal: "retry-edit", acceptanceCriteria: ["a"], scope: "", constraints: [], maxAutoRetries: 3 });
     assert.equal(h.manager.get(d2.id)!.maxAutoRetries, 3);
     await h.manager.start(m.id);
     assert.throws(
@@ -1519,6 +1519,38 @@ describe("mission.delete 分级删除", () => {
     assert.equal(h.manager.list(undefined, "active").length, 0);
     assert.equal(h.manager.list(h.room.roomId, "draft").length, 2);
     assert.equal(h.manager.list("other-room", "draft").length, 0);
+  });
+
+  it("updateContract 拒绝把 draft 改成同房间既有非终态合同", () => {
+    const h = makeHarness();
+    const first = makeMission(h, { goal: "first" });
+    const second = makeMission(h, { goal: "second" });
+    assert.throws(
+      () => h.manager.updateContract(second.id, { goal: " FIRST ", acceptanceCriteria: first.acceptanceCriteria }),
+      /conflicts with existing mission/,
+    );
+    assert.equal(h.manager.get(second.id)?.goal, "second");
+  });
+
+  it("concurrent create+start 同合同归并，dispatch 失败不留下 orphan draft", async () => {
+    const h = makeHarness();
+    let release!: (err: Error) => void;
+    h.setDispatch(() => new Promise((_, reject) => { release = reject; }));
+    const input = { roomId: h.room.roomId, goal: "same", acceptanceCriteria: ["a"] };
+    const first = h.manager.create({ ...input, sourceId: "src-1" });
+    const startP = h.manager.start(first.id).catch((err) => err as Error);
+    await new Promise((resolve) => setImmediate(resolve));
+    const second = h.manager.create({ ...input, sourceId: "src-2" });
+    assert.equal(second.id, first.id);
+    assert.equal(second.alreadyExists, true);
+    assert.equal(h.manager.list().length, 1);
+    release(new Error("dispatch failed"));
+    const result = await startP;
+    assert.ok(result instanceof Error);
+    const cur = h.manager.get(first.id)!;
+    assert.equal(cur.status, "closed");
+    assert.equal(cur.reasonCode, "dispatch-failed");
+    assert.equal(h.manager.list(undefined, "draft").length, 0, "失败路径不得留下 orphan draft");
   });
 });
 

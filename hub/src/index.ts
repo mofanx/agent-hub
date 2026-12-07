@@ -833,6 +833,7 @@ function roomIdForSessionTurn(sessionId: string): string | undefined {
 }
 // 已绑活跃工单的会话不再注入 mission auto 引导——防同会话重复起草
 rooms.setMissionBoundChecker((sid) => missionManager.findBoundActive(sid) !== undefined);
+rooms.setRoomMissionChecker((roomId) => missionManager.list(roomId).some((m) => m.status !== "closed"));
 
 // 编排卡：flowUpdate 离散点同步房史 kind:"flow" 条目（append → hash 脏检查覆写 → 终态定稿），
 // 广播复用 room.process 信封，客户端按 historyId/flowId 配对原位更新
@@ -2108,14 +2109,18 @@ type RequestMessage = {
 const missionIdOf = (p: Record<string, unknown>) => String(p.id ?? p.missionId ?? "");
 const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Promise<unknown>> = {
   "mission.create": async (p) => {
-    const mission = missionManager.create({
+    const created = missionManager.create({
       roomId: p.roomId, goal: p.goal, acceptanceCriteria: p.acceptanceCriteria,
       scope: p.scope, constraints: p.constraints,
       ownerSessionId: p.ownerSessionId, maxAutoRetries: p.maxAutoRetries,
       boundSessionId: p.boundSessionId,
       sourceId: p.sourceId,
     });
-    return { mission: p.start === true && mission.status === "draft" ? await missionManager.start(mission.id) : mission };
+    const mission = p.start === true && created.status === "draft" ? await missionManager.start(created.id) : created;
+    return {
+      mission: created.alreadyExists ? { ...mission, alreadyExists: true } : mission,
+      ...(created.alreadyExists ? { alreadyExists: true } : {}),
+    };
   },
   "mission.list": (p) => {
     const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);

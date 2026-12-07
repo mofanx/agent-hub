@@ -38,7 +38,7 @@ function fixture(existing?: Record<string, unknown>) {
   };
   vm.createContext(sandbox);
   vm.runInContext(script, sandbox);
-  return { rpc: sandbox.module.exports, starts, creates };
+  return { rpc: sandbox.module.exports, starts, creates, missionManager };
 }
 
 for (const method of ["mission.create", "mission.promote"]) {
@@ -50,6 +50,16 @@ for (const method of ["mission.create", "mission.promote"]) {
     assert.equal(result.mission.status, "running");
   });
 }
+
+test("mission.create: 合同幂等命中时 RPC 保留 alreadyExists 语义且不重复 start", async () => {
+  const f = fixture();
+  f.missionManager.create = () => ({ id: "m-existing", roomId: "r1", status: "active", alreadyExists: true });
+  const result = await f.rpc["mission.create"]({ roomId: "r1", sourceId: "history:43:0", start: true });
+  assert.equal(result.alreadyExists, true);
+  assert.equal(result.mission.id, "m-existing");
+  assert.equal(result.mission.alreadyExists, true);
+  assert.deepEqual(f.starts, []);
+});
 
 for (const status of ["stopped", "failed", "accepted"]) {
   test(`mission.promote: 历史来源已 ${status} 时不重新建房或启动`, async () => {

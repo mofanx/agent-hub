@@ -69,6 +69,7 @@ type PromptOptions = {
   sessionNote?: ((sessionId: string) => string | undefined) | undefined;
   params?: Record<string, unknown> | undefined;
   artifactContext?: { taskId?: string; dependsOn?: string[]; refs?: string[] } | undefined;
+  missionGuidance?: "direct" | "none" | undefined;
   /** mission 等用户显式批准的派发：跳过相关性过滤 */
   bypassFilter?: boolean | undefined;
   /** 派发来源 mission id：由此创建的 flow 记录归属，mission 仅认领 missionId 匹配的 flow */
@@ -2517,9 +2518,10 @@ export class RoomModeManager {
     };
     this.parallelFlows.set(room.roomId, flow);
     this.setSubMode(room.roomId, "parallel", summarizer, undefined);
-    const memberNote = "本轮为独立观点收集，请只做只读分析，不修改共享工作区、不执行部署或其他外部写操作；需要实施时交由主执行者统一落地。请优先给出独有发现、证据与反例，避免复述其他成员。";
+    const memberNote = "本轮为独立观点收集，请只做只读分析，不修改共享工作区、不执行部署或其他外部写操作；需要实施时交由主执行者统一落地。请优先给出独有发现、证据与反例，避免复述其他成员。本轮不要输出 mission 草稿块。";
     const memberOptions: PromptOptions = {
       ...options,
+      missionGuidance: "none",
       note: options?.note ? `${memberNote}\n\n${options.note}` : memberNote,
     };
     for (const sid of sent) {
@@ -2573,7 +2575,7 @@ export class RoomModeManager {
       return `- @${this.nameFor(roomId, sid)} [roomId=${roomId} sessionId=${sid} flowId=${flow.id} outputLen=${out.length}]: ${out.trim().replace(/\s+/g, " ").slice(0, 400)}`;
     });
     const promptText = parallelSummarizerPrompt({ roomName: room.name, lines, extras: flow.extras });
-    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { artifactContext: flow.artifactContext });
+    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
     // 汇总期间保留活跃快照（summarizing），汇总者完成后才转 done
     flow.summarizing = true;
     this.emitFlowUpdate(roomId);
@@ -2678,7 +2680,7 @@ export class RoomModeManager {
       prevOutput,
       extras: flow.extras,
     });
-    return this.buildPromptContent(room, task, flow.order[stage]!, { quote, content: flow.content, artifactContext: flow.artifactContext });
+    return this.buildPromptContent(room, task, flow.order[stage]!, { quote, content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
   }
 
   private async handleDebate(
@@ -2813,7 +2815,7 @@ export class RoomModeManager {
       note: flow.note,
       extras: flow.extras,
     });
-    return this.buildPromptContent(room, task, flow.sides[sideIndex]!, { quote, content: flow.content, artifactContext: flow.artifactContext });
+    return this.buildPromptContent(room, task, flow.sides[sideIndex]!, { quote, content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
   }
 
   private buildJudgePrompt(room: Room, flow: DebateFlow): string | PromptContent {
@@ -2823,7 +2825,7 @@ export class RoomModeManager {
       return `- 第 ${o.round} 轮 ${side} [roomId=${room.roomId} sessionId=${osid ?? ""} flowId=${flow.id} outputLen=${o.text.length}]：${o.text.trim().replace(/\s+/g, " ").slice(0, 400)}`;
     });
     const text = debateJudgePrompt({ topic: flow.topic, lines, extras: flow.extras });
-    return this.buildPromptContent(room, text, flow.judge, { artifactContext: flow.artifactContext });
+    return this.buildPromptContent(room, text, flow.judge, { artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
   }
 
   private async handleSelf(
@@ -3202,7 +3204,10 @@ export class RoomModeManager {
       ? { ...(options?.artifactContext ?? {}), refs: uniqueRefs }
       : options?.artifactContext;
     const persona = room.memberRoles?.[sessionId];
-    const promptText = this.rooms.buildPrompt(room.roomId, baseText, sessionId, options?.quote, persona, artifactContext);
+    const suppressMissionGuide = options?.missionGuidance === "none" || options?.missionId !== undefined;
+    const promptText = this.rooms.buildPrompt(room.roomId, baseText, sessionId, options?.quote, persona, artifactContext, {
+      missionGuidance: suppressMissionGuide ? "none" : "direct",
+    });
     const content = options?.content;
     if (!content) return promptText;
     const imageBlocks = content.filter((b) => b.type !== "text");

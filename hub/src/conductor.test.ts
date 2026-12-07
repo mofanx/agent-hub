@@ -26,6 +26,15 @@ async function runCheck(cwd: string, command: string) {
 }
 
 describe("conductor", () => {
+  it("内部 worker/help/rework 派发 prompt 均关闭 mission 起草引导", () => {
+    const src = fs.readFileSync(new URL("./conductor.ts", import.meta.url), "utf8");
+    const calls = [...src.matchAll(/this\.rooms\.buildPrompt\(/g)];
+    assert.equal(calls.length, 3);
+    for (const call of calls) {
+      assert.ok(src.slice(call.index, (call.index ?? 0) + 500).includes('missionGuidance: "none"'));
+    }
+  });
+
   it("parseIsolatedChecks 边界：非法输入整体 fail closed，合法配置规范存储", () => {
     assert.deepEqual(parseIsolatedChecks(undefined), {});
     assert.deepEqual(parseIsolatedChecks(""), {});

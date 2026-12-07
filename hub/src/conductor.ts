@@ -1953,7 +1953,7 @@ export class ConductorOrchestrator {
       });
       const prompt = this.rooms.buildPrompt(room.roomId, body, e.to, undefined, undefined, {
         taskId: e.taskId,
-      });
+      }, { missionGuidance: "none" });
       this.sendPrompt(flow.roomId, e.to, prompt).catch((err: unknown) => {
         e.dispatched = false;
         logError("conductor help dispatch", err);
@@ -2003,7 +2003,7 @@ export class ConductorOrchestrator {
     const prompt = this.rooms.buildPrompt(room.roomId, taskBody, task.sessionId, undefined, undefined, {
       taskId: task.id,
       dependsOn: task.dependsOn,
-    });
+    }, { missionGuidance: "none" });
     this.sendPrompt(flow.roomId, task.sessionId, prompt)
       .then(() => {
         task.retries = 0;
@@ -2472,6 +2472,7 @@ export class ConductorOrchestrator {
         undefined,
         undefined,
         artifactContext,
+        { missionGuidance: "none" },
       );
       this.sendPrompt(flow.roomId, t.sessionId, prompt)
         .then(() => {

@@ -120,20 +120,24 @@ function draftsFrom(text: string): MissionDraft[] {
   return out;
 }
 
+export function hasMissionDraft(text: string): boolean {
+  return draftsFrom(text).length > 0;
+}
+
 const listField = (v: unknown): string =>
   Array.isArray(v) ? v.map((x) => String(x)).join("\n") : typeof v === "string" ? v : "";
 
-export function MissionDraftCards({ text, sourceId }: { text: string; sourceId?: string }) {
+export function MissionDraftCards({ text, sourceId, actionable = true }: { text: string; sourceId?: string; actionable?: boolean }) {
   const store = useHubStore();
   const S = stringsFor(store.lang);
   const room = store.currentRoom;
   const session = store.currentSession;
   const drafts = useMemo(() => draftsFrom(text), [text]);
   if (drafts.length === 0 || (!room && !session)) return null;
-  return <>{drafts.map((d, i) => <MissionDraftCard key={i} draft={d} room={room ?? undefined} sessionId={session?.sessionId} sourceId={sourceId ? `${sourceId}:${i}` : undefined} S={S} />)}</>;
+  return <>{drafts.map((d, i) => <MissionDraftCard key={i} draft={d} room={room ?? undefined} sessionId={session?.sessionId} sourceId={sourceId ? `${sourceId}:${i}` : undefined} actionable={actionable} S={S} />)}</>;
 }
 
-function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: MissionDraft; room?: { roomId: string; members: [string, string][] }; sessionId?: string; sourceId?: string; S: Strings }) {
+function MissionDraftCard({ draft, room, sessionId, sourceId, actionable = true, S }: { draft: MissionDraft; room?: { roomId: string; members: [string, string][] }; sessionId?: string; sourceId?: string; actionable?: boolean; S: Strings }) {
   const store = useHubStore();
   const roomId = room?.roomId;
   const [goal, setGoal] = useState(typeof draft.goal === "string" ? draft.goal : "");
@@ -149,6 +153,13 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
   const ownerSessionId = room?.members.find((m) => m[0] === ownerRaw || m[1] === ownerRaw)?.[0] ?? sessionId;
   const retries = typeof draft.maxAutoRetries === "number" ? Math.min(Math.max(draft.maxAutoRetries, 0), 3) : 0;
   const valid = goal.trim() !== "" && lines(criteria).length > 0;
+  const roomActiveMission = room
+    ? store.missions
+        .filter((m) => m.roomId === room.roomId && m.status !== "closed")
+        .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0]
+    : undefined;
+  const staleDraft = room != null && (!actionable || store.historySearchContext);
+  const canCreate = !staleDraft && !roomActiveMission;
   // auto:true + 会话上下文 + 无重试 + 未绑活跃工单 → 自动创建并启动；其余降级为普通确认卡
   const boundActive = sessionId != null && store.missions.some((m) =>
     m.boundSessionId === sessionId && m.status !== "closed");
@@ -193,7 +204,7 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
     );
   }
   const submit = (start: boolean) => {
-    if (!valid || busy) return;
+    if (!valid || busy || !canCreate) return;
     if (start && autoMode) { startApproved(); return; }
     setBusy(true);
     void (roomId
@@ -222,13 +233,25 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
   return (
     <div className="mission-draft-card">
       <div className="nav-sub">{S.missionDraftCard}</div>
-      <input value={goal} onChange={(e) => setGoal(e.target.value)} placeholder={S.missionGoal} />
-      <textarea value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={S.missionCriteria} rows={3} />
-      <input value={scopeText} onChange={(e) => setScopeText(e.target.value)} placeholder={S.missionScope} />
-      <textarea value={constraints} onChange={(e) => setConstraints(e.target.value)} placeholder={S.missionConstraints} rows={2} />
+      {!roomActiveMission && (
+        <>
+          <input value={goal} onChange={(e) => setGoal(e.target.value)} placeholder={S.missionGoal} disabled={!canCreate} />
+          <textarea value={criteria} onChange={(e) => setCriteria(e.target.value)} placeholder={S.missionCriteria} rows={3} disabled={!canCreate} />
+          <input value={scopeText} onChange={(e) => setScopeText(e.target.value)} placeholder={S.missionScope} disabled={!canCreate} />
+          <textarea value={constraints} onChange={(e) => setConstraints(e.target.value)} placeholder={S.missionConstraints} rows={2} disabled={!canCreate} />
+        </>
+      )}
       <div className="mission-draft-actions">
+        {(roomActiveMission || staleDraft) && (
+          <span className="nav-sub">{roomActiveMission ? S.missionDraftRoomActive : S.missionDraftStale}</span>
+        )}
         <button className="secondary" disabled={busy} onClick={() => setDismissed(true)}>{S.missionDismissDraft}</button>
-        <button disabled={!valid || busy} onClick={() => submit(true)}>{S.missionCreateAndStart}</button>
+        {roomActiveMission && (
+          <button className="secondary" onClick={() => store.openMission(roomActiveMission.id)}>{S.missionOpenTitle}</button>
+        )}
+        {!roomActiveMission && (
+          <button disabled={!valid || busy || !canCreate} onClick={() => submit(true)}>{S.missionCreateAndStart}</button>
+        )}
       </div>
     </div>
   );

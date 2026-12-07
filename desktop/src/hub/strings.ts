@@ -704,6 +704,8 @@ export interface Strings {
   missionFilterClosed: string;
   missionNew: string;
   missionDraftCard: string;
+  missionDraftRoomActive: string;
+  missionDraftStale: string;
   promoteToMission: string;
   promoteDraftPrompt: string;
   promoteBoundExisting: string;
@@ -1484,6 +1486,8 @@ const zh: Strings = {
   missionFilterClosed: "已结束",
   missionNew: "新建目标",
   missionDraftCard: "工单草稿（可编辑后确认）",
+  missionDraftRoomActive: "当前房间已有进行中的工单，请先查看或关闭该工单",
+  missionDraftStale: "这是历史草稿，已禁止创建；请以最新草稿为准",
   promoteToMission: "升级为目标",
   promoteDraftPrompt: "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。",
   promoteBoundExisting: "该会话已绑定进行中的目标工单",
@@ -2264,6 +2268,8 @@ const en: Strings = {
   missionFilterClosed: "Closed",
   missionNew: "New mission",
   missionDraftCard: "Mission draft (edit, then confirm)",
+  missionDraftRoomActive: "This room already has an open mission. Open or close it before creating another.",
+  missionDraftStale: "This is an older draft. Creation is disabled; use the latest draft.",
   promoteToMission: "Promote to goal",
   promoteDraftPrompt: "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3).",
   promoteBoundExisting: "This session already has an active mission",

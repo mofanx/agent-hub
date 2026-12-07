@@ -109,6 +109,9 @@ describe("mission schedule", () => {
     const drafts = h.manager.list().filter((x) => x.status === "draft" && x.id !== tpl.sourceMissionId);
     assert.equal(drafts.length, 1);
     assert.equal(drafts[0]!.parentMissionId, undefined);
+    const rRepeat = await runMissionTask(h.task({ missionTemplate: tpl }), h.deps);
+    assert.equal(rRepeat, "draft");
+    assert.equal(h.manager.list().filter((x) => x.status === "draft" && x.id !== tpl.sourceMissionId).length, 1, "重复触发应归并到首个派生 draft，不堆积同合同草稿");
     const h2 = makeMissionHarness();
     const tpl2 = missionTemplateFrom(h2.mission(), "room", h2.room.roomId);
     const r2 = await runMissionTask(h2.task({ missionTemplate: tpl2, missionAutoStart: true }), h2.deps);

@@ -304,6 +304,15 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
                 return@Column
             }
             Text(S.missionDraftCard, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            val existingRoomMission = room?.let { r ->
+                vm.missions.filter { it.roomId == r.roomId && it.status != "closed" && it.status != "failed" }
+                    .minByOrNull { it.createdAt }
+            }
+            if (existingRoomMission != null) {
+                Text(S.missionExistingActive, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                TextButton(onClick = { vm.openMission(existingRoomMission.id) }) { Text(S.missionOpenExisting) }
+                return@Column
+            }
             OutlinedTextField(value = goal, onValueChange = { goal = it }, label = { Text(S.missionGoal) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
             OutlinedTextField(value = criteria, onValueChange = { criteria = it }, label = { Text(S.missionCriteria) }, modifier = Modifier.fillMaxWidth())
             OutlinedTextField(value = scopeText, onValueChange = { scopeText = it }, label = { Text(S.missionScope) }, modifier = Modifier.fillMaxWidth(), singleLine = true)

@@ -1746,7 +1746,7 @@ describe("A/E 回归", () => {
       cancel: async (sid) => { busy.delete(sid); },
     };
     const manager = new RoomModeManager(agent, rooms, () => {});
-    await manager.handle(room, "评估方案", {});
+    await manager.handle(room, "评估方案", { missionId: "ms_parallel" });
     const longTail = "X".repeat(500) + "TAIL_MARKER_12345";
     busy.delete("s2");
     await manager.onPromptDone("s2", longTail);
@@ -1781,6 +1781,78 @@ describe("A/E 回归", () => {
     assert.ok(memberPrompt, "成员应收到 prompt");
     assert.ok(memberPrompt!.text.includes("只读分析"), "成员 prompt 应含只读约束");
     assert.ok(memberPrompt!.text.includes("用户补充NOTE_ABC"), "用户 note 不应丢失");
+  });
+
+  it("parallel worker/summarizer 与 pipeline/debate 内部 prompt 不注入 mission 起草引导", async () => {
+    const rooms = new RoomManager();
+    const room = rooms.create("par-no-mission", [
+      { sessionId: "s1", name: "sum" },
+      { sessionId: "s2", name: "w" },
+    ], "parallel", { parallelSummarizerId: "s1" });
+    const prompts: { sessionId: string; text: string }[] = [];
+    const busy = new Set<string>();
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { busy.add(sid); prompts.push({ sessionId: sid, text: String(content) }); },
+      isBusy: (sid) => busy.has(sid),
+      cancel: async (sid) => { busy.delete(sid); },
+    };
+    const manager = new RoomModeManager(agent, rooms, () => {});
+    await manager.handle(room, "评估方案", { missionId: "ms_parallel" });
+    assert.equal(prompts.length, 2);
+    for (const p of prompts) {
+      assert.ok(!p.text.includes("目标工单起草"), `worker ${p.sessionId} 不应收到起草引导`);
+      assert.ok(p.text.includes("本轮不要输出 mission 草稿块"), "parallel 只读轮应显式禁止 mission 草稿块");
+    }
+    for (const sid of ["s1", "s2"]) {
+      busy.delete(sid);
+      await manager.onPromptDone(sid, complete(sid, "done"));
+    }
+    const summary = prompts.at(-1);
+    assert.ok(summary);
+    assert.ok(!summary!.text.includes("目标工单起草"), "summarizer 不应收到起草引导");
+  });
+
+  it("mention direct prompt 保留 manual 起草引导且无 auto；pipeline/debate 内部 prompt 不注入", async () => {
+    const rooms = new RoomManager();
+    const directRoom = rooms.create("direct", [
+      { sessionId: "s1", name: "lead" },
+      { sessionId: "s2", name: "w" },
+    ], "mention", { conductorId: "s1" });
+    const prompts: { sessionId: string; text: string }[] = [];
+    const busy = new Set<string>();
+    const agent: AgentOps = {
+      prompt: async (sid, content) => { busy.add(sid); prompts.push({ sessionId: sid, text: String(content) }); },
+      isBusy: (sid) => busy.has(sid),
+      cancel: async (sid) => { busy.delete(sid); },
+    };
+    const manager = new RoomModeManager(agent, rooms, () => {});
+    await manager.handle(directRoom, "@w 请评估", {});
+    const direct = prompts.at(-1)!;
+    assert.ok(direct.text.includes("目标工单起草"));
+    assert.ok(!direct.text.includes('"auto": true'));
+
+    const orchestratedMembers = [
+      { sessionId: "s1", name: "lead" },
+      { sessionId: "s2", name: "w" },
+      { sessionId: "s3", name: "judge" },
+    ];
+    const pipeRoom = rooms.create("pipe", orchestratedMembers, "pipeline", { pipelineOrder: ["s1", "s2"], conductorId: "s1" });
+    prompts.length = 0;
+    busy.clear();
+    await manager.handle(pipeRoom, "流水线任务", { missionId: "ms_pipe" });
+    assert.ok(prompts[0]);
+    assert.ok(!prompts[0]!.text.includes("目标工单起草"), "pipeline 首阶段不应收到起草引导");
+    busy.delete("s1");
+    await manager.onPromptDone("s1", complete("s1", "stage1"));
+    assert.ok(prompts[1]);
+    assert.ok(!prompts[1]!.text.includes("目标工单起草"), "pipeline 后续阶段不应收到起草引导");
+
+    const debateRoom = rooms.create("deb", orchestratedMembers, "debate", { debateSides: ["s1", "s2"], debateJudge: "s3" });
+    prompts.length = 0;
+    busy.clear();
+    await manager.handle(debateRoom, "辩论任务", { missionId: "ms_debate" });
+    assert.ok(prompts[0]);
+    assert.ok(!prompts[0]!.text.includes("目标工单起草"), "debate 发言方不应收到起草引导");
   });
 });
 

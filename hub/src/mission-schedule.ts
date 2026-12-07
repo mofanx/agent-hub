@@ -132,6 +132,7 @@ export type MissionTaskDeps = {
     constraints: string[];
     ownerSessionId: string;
     maxAutoRetries: number;
+    contractDedupeExcludeMissionId?: string;
   }): MissionSnapshot;
   startMission(id: string): Promise<MissionSnapshot>;
 };
@@ -182,6 +183,7 @@ export async function runMissionTask(
     constraints: tpl.constraints,
     ownerSessionId: tpl.ownerSessionId,
     maxAutoRetries: tpl.maxAutoRetries,
+    contractDedupeExcludeMissionId: tpl.sourceMissionId,
   });
   if (task.missionAutoStart) {
     await deps.startMission(draft.id);

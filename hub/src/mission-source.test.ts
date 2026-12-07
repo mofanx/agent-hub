@@ -51,9 +51,46 @@ test("mission source: 删除工单后来源仍已消费，不能由旧卡重建"
   assert.throws(() => restored.create(), /source.*consumed/i);
 });
 
-test("mission source: 相同内容的新来源可以显式创建新工单", () => {
+test("mission contract: 相同合同的新来源归并到既有非终态工单", () => {
   const f = fixture();
-  assert.notEqual(f.create().id, f.create("session:s1:43:0").id);
+  const first = f.create();
+  const second = f.create("session:s1:43:0");
+  assert.equal(second.id, first.id);
+  assert.equal(second.alreadyExists, true);
+  assert.equal(f.manager.list().length, 1);
+  assert.equal(f.create("session:s1:43:0").id, first.id, "归并卡片的 sourceId 也应消费，不能留存待日后重建");
+  const restored = fixture(f.meta);
+  assert.equal(restored.create("session:s1:43:0").id, first.id, "归并 source 账本应持久化");
+});
+
+test("mission contract: goal/验收按大小写与空白归一，goal 同但验收不同不误并", () => {
+  const f = fixture();
+  const first = f.create();
+  const normalized = f.manager.create({
+    roomId: "r1", goal: " G ", acceptanceCriteria: [" A "], sourceId: "session:s1:44:0",
+  });
+  assert.equal(normalized.id, first.id, "goal/criteria 空白与大小写归一后应归并");
+  const different = f.manager.create({
+    roomId: "r1", goal: "g", acceptanceCriteria: ["different"], sourceId: "session:s1:45:0",
+  });
+  assert.notEqual(different.id, first.id);
+  assert.equal(different.alreadyExists, undefined);
+});
+
+test("mission contract: 验收标准顺序不同不误并", () => {
+  const f = fixture();
+  const first = f.manager.create({ roomId: "r1", goal: "ordered", acceptanceCriteria: ["a", "b"] });
+  const second = f.manager.create({ roomId: "r1", goal: "ordered", acceptanceCriteria: ["b", "a"] });
+  assert.notEqual(second.id, first.id);
+});
+
+test("mission contract: 终态工单不参与归并，允许同合同重建", async () => {
+  const f = fixture();
+  const first = f.create();
+  await f.manager.stop(first.id);
+  const rebuilt = f.create("session:s1:46:0");
+  assert.notEqual(rebuilt.id, first.id);
+  assert.equal(rebuilt.alreadyExists, undefined);
 });
 
 for (const sourceId of ["", "x".repeat(513), 42, "bad\nsource"]) {

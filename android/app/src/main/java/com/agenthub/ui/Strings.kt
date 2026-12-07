@@ -624,6 +624,8 @@ interface Strings {
     val missionCreateAndStart: String
     val missionDismissDraft: String
     val missionCreatedOk: String
+    val missionExistingActive: String
+    val missionOpenExisting: String
     val missionAutoCreating: String
     val missionAutoStarted: String
     val missionExpand: String
@@ -1351,6 +1353,8 @@ object ZhStrings : Strings {
     override val missionCreateAndStart = "创建并启动"
     override val missionDismissDraft = "忽略"
     override val missionCreatedOk = "工单已创建"
+    override val missionExistingActive = "当前房间已有进行中的目标工单，不能重复创建"
+    override val missionOpenExisting = "查看现有工单"
     override val missionAutoCreating = "正在自动创建并启动工单…"
     override val missionAutoStarted = "工单已自动创建并启动"
     override val missionExpand = "展开"
@@ -2078,6 +2082,8 @@ object EnStrings : Strings {
     override val missionCreateAndStart = "Create & start"
     override val missionDismissDraft = "Dismiss"
     override val missionCreatedOk = "Mission created"
+    override val missionExistingActive = "This room already has an active mission; duplicate creation is disabled"
+    override val missionOpenExisting = "Open existing mission"
     override val missionAutoCreating = "Auto-creating and starting mission…"
     override val missionAutoStarted = "Mission auto-created and started"
     override val missionExpand = "Expand"

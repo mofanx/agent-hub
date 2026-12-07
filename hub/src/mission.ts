@@ -73,7 +73,7 @@ export type Mission = {
   reasonCode?: string | undefined;
 };
 
-export type MissionSnapshot = Mission;
+export type MissionSnapshot = Mission & { alreadyExists?: boolean };
 
 type MissionRecord = Omit<Mission, "flow"> & {
   /** flow 窄化视图（透传快照全部字段，tasks 保证为对象数组） */
@@ -162,6 +162,16 @@ function optString(v: unknown, field: string): string {
   if (v === undefined || v === null) return "";
   if (typeof v !== "string") throw new Error(`${field} must be a string`);
   return v.trim();
+}
+
+
+function normalizeContractText(v: string): string {
+  return v.trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+function contractFingerprint(goal: string, acceptanceCriteria: string[]): string {
+  const criteria = acceptanceCriteria.map(normalizeContractText).filter(Boolean);
+  return JSON.stringify({ goal: normalizeContractText(goal), criteria });
 }
 
 function missionSourceId(v: unknown): string | undefined {
@@ -576,6 +586,7 @@ export class MissionManager {
     reworkReason?: unknown;
     boundSessionId?: unknown;
     sourceId?: unknown;
+    contractDedupeExcludeMissionId?: unknown;
   }): MissionSnapshot {
     const roomId = optString(input.roomId, "roomId");
     if (!roomId) throw new Error("roomId required");
@@ -586,11 +597,26 @@ export class MissionManager {
       const previous = this.findBySource(sourceId);
       if (previous) {
         if (previous.roomId !== roomId) throw new Error("sourceId belongs to another room");
-        return previous;
+        return { ...previous, alreadyExists: true };
       }
       if (this.sources.size >= 10000) throw new Error("mission source ledger is full");
     }
     const c = this.validateContract(input, room);
+    const fingerprint = contractFingerprint(c.goal, c.acceptanceCriteria);
+    const explicitRework = optString(input.parentMissionId, "parentMissionId") !== "";
+    const excludeMissionId = optString(input.contractDedupeExcludeMissionId, "contractDedupeExcludeMissionId");
+    const duplicate = explicitRework ? undefined : [...this.missions.values()].find((x) =>
+      x.id !== excludeMissionId && x.roomId === roomId && !TERMINAL.has(x.status) &&
+      contractFingerprint(x.goal, x.acceptanceCriteria) === fingerprint,
+    );
+    if (duplicate) {
+      if (sourceId) {
+        this.sources.set(sourceId, duplicate.id);
+        this.sourcesDirty = true;
+        this.persist();
+      }
+      return { ...snapshot(duplicate), alreadyExists: true };
+    }
     const maxAutoRetries = optMaxRetries(input.maxAutoRetries);
     const now = Date.now();
     const m: MissionRecord = {
@@ -657,6 +683,12 @@ export class MissionManager {
     const room = this.deps.getRoom(m.roomId);
     if (!room) throw new Error(`unknown room: ${m.roomId}`);
     const c = this.validateContract({ ...input, roomId: m.roomId }, room);
+    const fingerprint = contractFingerprint(c.goal, c.acceptanceCriteria);
+    const duplicate = [...this.missions.values()].find((x) =>
+      x.id !== m.id && x.roomId === m.roomId && !TERMINAL.has(x.status) &&
+      contractFingerprint(x.goal, x.acceptanceCriteria) === fingerprint,
+    );
+    if (duplicate) throw new Error(`mission contract conflicts with existing mission: ${duplicate.id}`);
     const retries = input.maxAutoRetries === undefined ? m.maxAutoRetries : optMaxRetries(input.maxAutoRetries);
     m.goal = c.goal;
     m.acceptanceCriteria = c.acceptanceCriteria;

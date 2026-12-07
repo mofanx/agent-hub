@@ -452,6 +452,7 @@ export class RoomManager {
   private store?: Store;
   /** 会话已绑活跃工单判定：命中时 prompt 不注入 mission auto 引导（防重复起草） */
   private hasBoundMission?: (sessionId: string) => boolean;
+  private hasRoomMission?: (roomId: string) => boolean;
 
   /** mission 起草引导文案：已绑活跃工单的会话摘除 auto 子句。房路径与单会话路径共用 */
   missionDraftGuidanceFor(sessionId: string): string {
@@ -464,6 +465,14 @@ export class RoomManager {
 
   setMissionBoundChecker(fn: (sessionId: string) => boolean): void {
     this.hasBoundMission = fn;
+  }
+
+  setRoomMissionChecker(fn: (roomId: string) => boolean): void {
+    this.hasRoomMission = fn;
+  }
+
+  roomMissionDraftGuidanceFor(roomId: string): string {
+    return this.hasRoomMission?.(roomId) ? "" : MISSION_DRAFT_GUIDE;
   }
 
   setCwdResolver(getCwd: (sessionId: string) => string | undefined): void {
@@ -1852,6 +1861,7 @@ export class RoomManager {
     quote?: { author: string; text: string },
     persona?: string | PersonaCard,
     artifactContext?: { taskId?: string; dependsOn?: string[]; refs?: string[] },
+    promptOptions?: { missionGuidance?: "direct" | "none" },
   ): string {
     const room = this.rooms.get(roomId)!;
     const roleValue = room.memberRoles?.[excludeSessionId];
@@ -1892,7 +1902,8 @@ export class RoomManager {
       "",
       "检索工具：需要更早的房史时调用 RPC `room.history.search`，参数 roomId(必填)、query(关键词≤100字)、author、fromAt/toAt(毫秒时间窗)、beforeId(分页游标)、limit(≤50)——返回 {entries, hasMore}，beforeId 取上一页最旧 entry.id 继续翻页。",
     );
-    lines.push("", this.missionDraftGuidanceFor(excludeSessionId));
+    const missionGuidance = promptOptions?.missionGuidance === "none" ? "" : this.roomMissionDraftGuidanceFor(roomId);
+    if (missionGuidance) lines.push("", missionGuidance);
     if (artifacts.length > 0) {
       lines.push("", "最近产物（文件）：");
       for (const a of artifacts) {
