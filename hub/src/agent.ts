@@ -893,20 +893,9 @@ export class AcpAgent {
     this.supportsSteering = (init._meta?.steering as { supported?: unknown } | undefined)?.supported === true;
     this.authMethods = init.authMethods ?? [];
 
-    if (
-      this.localDevinAuth &&
-      this.authMethods.some((m) => ((m as { type?: string }).type ?? "agent") === "agent")
-    ) {
-      this.authInFlight = this.authenticateOnDemand()
-        .then(() => {
-          this.authEpoch++;
-        })
-        .catch((err) => {
-          this.authEpoch++;
-          logWarn("auth", `eager devin auth failed: ${String(err)}`);
-          this.authInFlight = null;
-        });
-    }
+    // 不做 eager authenticate：devin CLI 自身复用持久化登录态，凭证有效时
+    // 任何 authenticate 调用都会无意义地弹出浏览器登录页。统一走懒认证——
+    // 仅当请求真实返回 auth_required 才按需认证并重试一次（requestWithAuth）。
 
     this.ready = true;
     this.emit({

@@ -2480,26 +2480,28 @@ describe("AcpAgent integration (in-memory stream)", () => {
     }
   });
 
-  it("localDevinAuth + agent authMethod → initialize 后立即 authenticate，无 session 请求", async () => {
+  it("localDevinAuth + agent authMethod → initialize 后不 eager authenticate（复用 CLI 持久登录态）", async () => {
     const { hub, agentConn, order, authCalls } = setup({
       localDevinAuth: true,
       authMethods: [{ id: "m1", name: "devin", type: "agent" } as acp.AuthMethod],
     });
     try {
       await hub.ensureStarted();
-      await waitFor(() => (order.includes("authenticate") ? true : undefined));
-      assert.equal(order.filter((m) => m === "session.new" || m === "session.load" || m === "session.resume").length, 0, "eager auth 不应伴随 session 请求");
-      assert.equal(authCalls.length, 1);
+      await new Promise((r) => setTimeout(r, 40));
+      // devin CLI 自身复用持久化登录态；eager authenticate 会在凭证有效时也弹出浏览器登录页，
+      // 统一走懒认证（auth_required 按需触发，见上文 authGated 系列测试）
+      assert.equal(authCalls.length, 0, "initialize 后不应触发 authenticate");
+      assert.equal(order.includes("authenticate"), false);
     } finally {
       hub.close();
       agentConn.close();
     }
   });
 
-  it("eager auth 进行中 session/load 等待且不触发 auth-required 重试", async () => {
+  it("懒认证协调：auth 进行中的并发 session/load 等待且不重复 authenticate", async () => {
     let release!: () => void;
     const gate = new Promise<void>((r) => { release = r; });
-    const { hub, agentConn, order, authCalls, loadCalls, resumeCalls } = setup({
+    const { hub, agentConn, authCalls, loadCalls } = setup({
       localDevinAuth: true,
       authGate: gate,
       authMethods: [{ id: "m1", name: "devin", type: "agent" } as acp.AuthMethod],
@@ -2507,16 +2509,15 @@ describe("AcpAgent integration (in-memory stream)", () => {
       resumeError: new Error("resume unsupported"),
     });
     try {
-      const started = hub.ensureStarted();
-      await waitFor(() => (order.includes("authenticate") ? true : undefined));
+      await hub.ensureStarted();
+      // 懒路径：load 首试即遇 auth_required → 触发 authenticate（被 gate 挂起）
       const loadP = hub.resumeSession("sX", "/tmp", "sx").catch((e) => e);
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(loadCalls.length + resumeCalls.length, 0, "auth 未完成前 session 请求不应发出");
+      await waitFor(() => (authCalls.length >= 1 ? true : undefined));
+      const midCount = authCalls.length;
       release();
-      await started;
       await loadP;
-      assert.equal(loadCalls.length, 1);
-      assert.equal(authCalls.length, 1, "等待 eager auth 后首试即成功，不应二次 authenticate");
+      assert.equal(authCalls.length, midCount, "并发/重试不重复 authenticate");
+      assert.ok(loadCalls.length >= 2, "auth 完成后重试原 load 请求");
     } finally {
       hub.close();
       agentConn.close();
