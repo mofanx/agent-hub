@@ -355,6 +355,16 @@ export interface ContextUsage {
   costCurrency?: string;
 }
 
+export interface CompactionLiveState {
+  compactionId: string;
+  status: string;
+  source: string;
+  inferred?: boolean;
+  error?: string;
+  at: number;
+  expiresAt?: number;
+}
+
 export interface Attachment {
   mimeType: string;
   base64: string;
@@ -467,6 +477,11 @@ export type ChatItem =
       flowId?: string;
       missionId?: string;
       goal?: string;
+      /** Hub canonical 压缩边界卡（meta.type=compaction）；普通执行过程卡缺省 */
+      processType?: string;
+      compactionId?: string;
+      compactionSource?: string;
+      processError?: string;
     }
   | {
       kind: "permission";

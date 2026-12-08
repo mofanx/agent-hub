@@ -176,10 +176,12 @@ import com.agenthub.ChatItem
 import com.agenthub.ChatListItem
 import com.agenthub.ChatViewModel
 import com.agenthub.DownloadRequest
+import com.agenthub.HistoryExportRequest
 import com.agenthub.FileTreeNode
 import com.agenthub.FileTreeRoot
 import com.agenthub.Screen
 import com.agenthub.ContextUsage
+import com.agenthub.CompactionLiveState
 import com.agenthub.ElicitationField
 import com.agenthub.FlowTask
 import com.agenthub.TokenUsage
@@ -316,6 +318,79 @@ private fun ContextUsage.format(S: Strings): String = buildString {
 private fun ContextUsage.formatCompact(S: Strings): String {
     val max = if (size > 0) " / ${formatNumber(size)}" else ""
     return "${S.context} ${formatNumber(used)}$max"
+}
+
+private data class ContextPressureRow(
+    val sid: String,
+    val name: String,
+    val usage: ContextUsage?,
+    val ratio: Float?,
+)
+
+private fun contextPressureRatio(u: ContextUsage?): Float? =
+    if (u == null || u.size <= 0) null else u.used.toFloat() / u.size.toFloat()
+
+private fun contextPressureLevel(ratio: Float?): String = when {
+    ratio == null -> "unknown"
+    ratio >= 0.9f -> "critical"
+    ratio >= 0.75f -> "warn"
+    else -> "ok"
+}
+
+private fun contextPressureForMember(u: ContextUsage?, S: Strings): String {
+    if (u == null) return S.contextPressureUnknown
+    val raw = if (u.size > 0) "${formatNumber(u.used)} / ${formatNumber(u.size)}" else formatNumber(u.used)
+    val ratio = contextPressureRatio(u) ?: return raw
+    return "$raw · ${(ratio * 100 + 0.5f).toInt()}%"
+}
+
+private fun compactionStateLabel(compaction: CompactionLiveState, S: Strings): String = when {
+    compaction.status == "in_progress" -> S.compactionInProgress
+    compaction.inferred -> S.compactionInferred
+    else -> ""
+}
+
+private fun liveCompactionText(name: String, compaction: CompactionLiveState?, S: Strings): String {
+    val label = compaction?.let { compactionStateLabel(it, S) }.orEmpty()
+    return if (label.isEmpty()) "" else "$name · $label"
+}
+
+@Composable
+private fun ContextPressureDetailsDialog(
+    rows: List<ContextPressureRow>,
+    vm: ChatViewModel,
+    onDismiss: () -> Unit,
+) {
+    val S = LocalStrings.current
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(S.contextPressureLabel) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                rows.forEach { row ->
+                    val compaction = vm.sessionCompactions[row.sid]
+                    val live = compaction?.let { compactionStateLabel(it, S) }.orEmpty()
+                    Text(
+                        "${row.name} · ${contextPressureForMember(row.usage, S)}" + if (live.isNotEmpty()) " · $live" else "",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = when (contextPressureLevel(row.ratio)) {
+                            "critical" -> MaterialTheme.colorScheme.error
+                            "warn" -> MaterialTheme.colorScheme.tertiary
+                            else -> MaterialTheme.colorScheme.onSurfaceVariant
+                        },
+                        modifier = Modifier.padding(vertical = 3.dp),
+                    )
+                }
+                Text(
+                    S.contextPressureHeuristic,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                    modifier = Modifier.padding(top = 8.dp),
+                )
+            }
+        },
+        confirmButton = { TextButton(onClick = onDismiss) { Text(S.ok) } },
+    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
@@ -491,6 +566,42 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
         }
         activeDownload = null
     }
+    var showExportOptions by remember { mutableStateOf(false) }
+    var exportIncludeThought by rememberSaveable(sessionKey) { mutableStateOf(true) }
+    var exportIncludeTool by rememberSaveable(sessionKey) { mutableStateOf(true) }
+    var exportIncludeProcess by rememberSaveable(sessionKey) { mutableStateOf(true) }
+    var exportIncludeSystem by rememberSaveable(sessionKey) { mutableStateOf(true) }
+    var exportRedact by rememberSaveable(sessionKey) { mutableStateOf(false) }
+    var pendingExportRequest by remember { mutableStateOf<HistoryExportRequest?>(null) }
+    val exportLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-ndjson")) { uri ->
+        val request = pendingExportRequest
+        if (uri != null && request != null) vm.startHistoryExport(uri, request)
+        pendingExportRequest = null
+    }
+    fun beginHistoryExport() {
+        val room = vm.currentRoom
+        val session = vm.currentSession
+        val scope = if (room != null) "room" else "session"
+        val targetId = room?.roomId ?: session?.sessionId ?: return
+        val base = (room?.name ?: session?.name ?: targetId)
+            .replace(Regex("[^\\p{L}\\p{N}._-]+"), "-")
+            .trim('-')
+            .take(40)
+            .ifBlank { "history" }
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
+        val request = HistoryExportRequest(
+            scope = scope,
+            targetId = targetId,
+            fileName = "$base-$stamp.jsonl",
+            includeThought = exportIncludeThought,
+            includeTool = exportIncludeTool,
+            includeProcess = exportIncludeProcess,
+            includeSystem = exportIncludeSystem,
+            redact = exportRedact,
+        )
+        pendingExportRequest = request
+        exportLauncher.launch(request.fileName)
+    }
     LaunchedEffect(vm.pendingDownload) {
         val request = vm.pendingDownload ?: return@LaunchedEffect
         vm.pendingDownload = null
@@ -524,6 +635,34 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     }
     var listBounds by remember { mutableStateOf<Rect?>(null) }
     val isRoom = vm.currentRoom != null
+    var showPressureDetails by remember(sessionKey) { mutableStateOf(false) }
+    val pressureRows = vm.currentRoom?.members?.map { (sid, name) ->
+        val usage = vm.sessionUsage[sid]
+        ContextPressureRow(
+            sid = sid,
+            name = vm.currentRoom?.memberDisplay?.get(sid) ?: name,
+            usage = usage,
+            ratio = contextPressureRatio(usage),
+        )
+    }.orEmpty()
+    val highestPressure = pressureRows.filter { it.ratio != null }.maxByOrNull { it.ratio!! }
+    val roomPressureLevel = contextPressureLevel(highestPressure?.ratio)
+    val roomPressureText = highestPressure?.let {
+        S.contextPressureHighestFmt.format(it.name, contextPressureForMember(it.usage, S))
+    } ?: "${S.contextPressureLabel}: ${S.contextPressureUnknown}"
+    val roomPressureWarning = when (roomPressureLevel) {
+        "critical" -> S.contextPressureCritical
+        "warn" -> S.contextPressureWarn
+        else -> ""
+    }
+    val liveCompactionRows = if (isRoom) {
+        pressureRows.map { it.name to vm.sessionCompactions[it.sid] }
+    } else {
+        activeSessionId?.let { listOf((vm.sessionName(it)) to vm.sessionCompactions[it]) }.orEmpty()
+    }
+    val liveCompaction = liveCompactionRows.firstOrNull { it.second?.status == "in_progress" }
+        ?: liveCompactionRows.firstOrNull { it.second?.inferred == true }
+    val compactionLiveText = liveCompaction?.let { liveCompactionText(it.first, it.second, S) }.orEmpty()
     val flowAbsorbing = isRoom &&
         vm.flow?.phase in setOf("planning", "awaiting-input", "working", "reviewing", "summarizing")
     val title = (if (vm.currentRoom?.sensitivity == "private") "🔒 " else "") +
@@ -658,10 +797,75 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     }
 
     ModelPickerDialog(vm)
+    if (showPressureDetails && isRoom && pressureRows.isNotEmpty()) {
+        ContextPressureDetailsDialog(pressureRows, vm) { showPressureDetails = false }
+    }
     if (editingRoom) {
         vm.currentRoom?.let {
             RoomEditorDialog(it, vm, S) { editingRoom = false }
         }
+    }
+
+    if (showExportOptions) {
+        AlertDialog(
+            onDismissRequest = { showExportOptions = false },
+            title = { Text(S.exportHistory) },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
+                    Text(S.exportJsonlDesc, style = MaterialTheme.typography.bodySmall)
+                    listOf(
+                        Triple(S.exportIncludeThought, exportIncludeThought) { v: Boolean -> exportIncludeThought = v },
+                        Triple(S.exportIncludeTool, exportIncludeTool) { v: Boolean -> exportIncludeTool = v },
+                        Triple(S.exportIncludeProcess, exportIncludeProcess) { v: Boolean -> exportIncludeProcess = v },
+                        Triple(S.exportIncludeSystem, exportIncludeSystem) { v: Boolean -> exportIncludeSystem = v },
+                        Triple(S.exportRedact, exportRedact) { v: Boolean -> exportRedact = v },
+                    ).forEach { (label, checked, set) ->
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth().clickable { set(!checked) },
+                        ) {
+                            Checkbox(checked = checked, onCheckedChange = set)
+                            Text(label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    showExportOptions = false
+                    beginHistoryExport()
+                }) { Text(S.exportStart) }
+            },
+            dismissButton = { TextButton(onClick = { showExportOptions = false }) { Text(S.cancel) } },
+        )
+    }
+
+    vm.historyExport?.let { export ->
+        AlertDialog(
+            onDismissRequest = { if (export.status != "running") vm.dismissHistoryExport() },
+            title = { Text(S.exportHistory) },
+            text = {
+                Column {
+                    if (export.status == "running") {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Spacer(Modifier.height(8.dp))
+                    }
+                    when (export.status) {
+                        "running" -> Text(S.exportProgressFmt.format(export.entries, export.pages))
+                        "done" -> Text(S.exportDoneFmt.format(export.fileName, export.entries))
+                        "cancelled" -> Text(S.exportCancelled)
+                        else -> Text(S.exportFailedFmt.format(export.error ?: ""))
+                    }
+                }
+            },
+            confirmButton = {
+                if (export.status == "running") {
+                    TextButton(onClick = { vm.cancelHistoryExport() }) { Text(S.cancel) }
+                } else {
+                    TextButton(onClick = { vm.dismissHistoryExport() }) { Text(S.ok) }
+                }
+            },
+        )
     }
 
     Scaffold(
@@ -758,7 +962,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                             Text(S.fileLabel, style = MaterialTheme.typography.labelMedium)
                         }
                     }
-                    if (!isRoom && vm.currentSession != null && vm.missionSupported) {
+                    if (!isRoom && vm.currentSession != null) {
                         var sessionMenu by remember { mutableStateOf(false) }
                         Box {
                             IconButton(onClick = { sessionMenu = true }) {
@@ -766,9 +970,15 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                             }
                             DropdownMenu(expanded = sessionMenu, onDismissRequest = { sessionMenu = false }) {
                                 DropdownMenuItem(
-                                    text = { Text(S.promoteToMission) },
-                                    onClick = { vm.promoteToMission(); sessionMenu = false },
+                                    text = { Text(S.exportHistory) },
+                                    onClick = { showExportOptions = true; sessionMenu = false },
                                 )
+                                if (vm.missionSupported) {
+                                    DropdownMenuItem(
+                                        text = { Text(S.promoteToMission) },
+                                        onClick = { vm.promoteToMission(); sessionMenu = false },
+                                    )
+                                }
                             }
                         }
                     }
@@ -789,6 +999,10 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 }
                             }
                             DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(S.exportHistory) },
+                                    onClick = { showExportOptions = true; moreMenu = false },
+                                )
                                 DropdownMenuItem(
                                     text = { Text(S.editRoom) },
                                     onClick = { editingRoom = true; moreMenu = false },
@@ -940,6 +1154,27 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 )
                             }
                         }
+                        Text(
+                            roomPressureText + if (roomPressureWarning.isNotEmpty()) " · $roomPressureWarning" else "",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = when (roomPressureLevel) {
+                                "critical" -> MaterialTheme.colorScheme.error
+                                "warn" -> MaterialTheme.colorScheme.tertiary
+                                else -> MaterialTheme.colorScheme.outline
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.clickable { showPressureDetails = true },
+                        )
+                        if (compactionLiveText.isNotEmpty()) {
+                            Text(
+                                compactionLiveText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (liveCompaction?.second?.inferred == true) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                     if (!isRoom) {
                         Row(
@@ -963,6 +1198,15 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                         it.formatCompact(S),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.outline,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                if (compactionLiveText.isNotEmpty()) {
+                                    Text(
+                                        compactionLiveText,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (liveCompaction?.second?.inferred == true) MaterialTheme.colorScheme.outline else MaterialTheme.colorScheme.primary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -2336,6 +2580,65 @@ private fun ProcessCardBlock(
     val textColor = MaterialTheme.colorScheme.onSurfaceVariant
     val bgColor = if (isCurrentMatch) MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.4f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f)
     val keywordCallback = if (isCurrentMatch) onMatchKeywordY else null
+    if (item.cardType == "compaction") {
+        val label = when (item.status) {
+            "done" -> S.compactionBoundaryCompleted
+            "failed" -> S.compactionBoundaryFailed
+            else -> S.compactionBoundaryCancelled
+        }
+        val color = when (item.status) {
+            "done" -> MaterialTheme.colorScheme.tertiary
+            "failed" -> MaterialTheme.colorScheme.error
+            else -> MaterialTheme.colorScheme.outline
+        }
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = if (grouped) 1.dp else 4.dp, bottom = if (grouped) 1.dp else 4.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            if (showAuthor) AuthorLabel(item.author)
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(1.dp)
+                        .background(color.copy(alpha = 0.35f)),
+                )
+                Text(
+                    label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = color,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                    maxLines = 1,
+                )
+                Box(
+                    Modifier
+                        .weight(1f)
+                        .height(1.dp)
+                        .background(color.copy(alpha = 0.35f)),
+                )
+            }
+            item.compactionSource?.takeIf { it.isNotBlank() }?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.outline,
+                    maxLines = 1,
+                )
+            }
+            item.processError?.takeIf { it.isNotBlank() }?.let {
+                Text(
+                    it,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.error,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        return
+    }
     Column(Modifier.padding(top = if (grouped) 1.dp else 4.dp, bottom = if (grouped) 1.dp else 4.dp)) {
         if (showAuthor) AuthorLabel(item.author)
         Card(

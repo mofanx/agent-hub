@@ -87,6 +87,17 @@ export interface Strings {
   tokenTotal: string;
   context: string;
   contextMax: string;
+  contextPressureLabel: string;
+  contextPressureUnknown: string;
+  contextPressureHighestFmt: string;
+  contextPressureHeuristic: string;
+  contextPressureWarn: string;
+  contextPressureCritical: string;
+  compactionInProgress: string;
+  compactionInferred: string;
+  compactionBoundaryCompleted: string;
+  compactionBoundaryFailed: string;
+  compactionBoundaryCancelled: string;
   quotaDaily: string;
   quotaWeekly: string;
   modeCurrent: string;
@@ -506,6 +517,21 @@ export interface Strings {
   searchChatTitle: string;
   filesPanelTitle: string;
   contextPanelTitle: string;
+  exportTitle: string;
+  exportJsonlHint: string;
+  exportAttachmentNote: string;
+  exportScopeSession: string;
+  exportScopeRoom: string;
+  exportIncludeLegend: string;
+  exportIncludeThought: string;
+  exportIncludeTool: string;
+  exportIncludeProcess: string;
+  exportIncludeSystem: string;
+  exportProgressFmt: string;
+  exportFailedFmt: string;
+  exportStart: string;
+  exportingLabel: string;
+  exportCancelling: string;
   switchModelTitle: string;
   memberModelsLabel: string;
   modelFallback: string;
@@ -871,6 +897,17 @@ const zh: Strings = {
   tokenTotal: "总计",
   context: "上下文",
   contextMax: "上限",
+  contextPressureLabel: "上下文压力",
+  contextPressureUnknown: "未知",
+  contextPressureHighestFmt: "上下文压力最高 %s：%s",
+  contextPressureHeuristic: "Hub 启发式，非后端阈值",
+  contextPressureWarn: "接近上限（Hub 启发式）",
+  contextPressureCritical: "压力很高（Hub 启发式）",
+  compactionInProgress: "正在压缩上下文…",
+  compactionInferred: "可能发生过上下文压缩（推断）",
+  compactionBoundaryCompleted: "上下文压缩完成",
+  compactionBoundaryFailed: "上下文压缩失败",
+  compactionBoundaryCancelled: "上下文压缩已取消",
   quotaDaily: "日已用 %s%",
   quotaWeekly: "周已用 %s%",
   modeCurrent: "当前：%s",
@@ -1288,6 +1325,21 @@ const zh: Strings = {
   searchChatTitle: "搜索聊天内容 (Ctrl+F)",
   filesPanelTitle: "项目文件 (Ctrl+Shift+F)",
   contextPanelTitle: "任务 / 产物 / 事件面板",
+  exportTitle: "导出历史",
+  exportJsonlHint: "导出为 canonical JSONL 归档，保留 Hub 记录的完整时间线，可用于审阅或跨后端交接。",
+  exportAttachmentNote: "图片与文件内容不会嵌入导出文件，仅保留占位符与元数据。",
+  exportScopeSession: "会话",
+  exportScopeRoom: "群聊",
+  exportIncludeLegend: "包含的过程信息",
+  exportIncludeThought: "思考过程",
+  exportIncludeTool: "工具调用",
+  exportIncludeProcess: "聚合过程卡",
+  exportIncludeSystem: "系统消息",
+  exportProgressFmt: "已导出 %d 条",
+  exportFailedFmt: "导出失败：%s",
+  exportStart: "开始导出",
+  exportingLabel: "导出中…",
+  exportCancelling: "正在取消…",
   switchModelTitle: "切换模型",
   memberModelsLabel: "成员模型",
   modelFallback: "模型",
@@ -1653,6 +1705,17 @@ const en: Strings = {
   tokenTotal: "Total",
   context: "Context",
   contextMax: "max",
+  contextPressureLabel: "Context pressure",
+  contextPressureUnknown: "unknown",
+  contextPressureHighestFmt: "Highest context pressure %s: %s",
+  contextPressureHeuristic: "Hub heuristic, not a backend threshold",
+  contextPressureWarn: "Near the limit (Hub heuristic)",
+  contextPressureCritical: "Very high pressure (Hub heuristic)",
+  compactionInProgress: "Compacting context…",
+  compactionInferred: "Context compaction may have happened (inferred)",
+  compactionBoundaryCompleted: "Context compaction completed",
+  compactionBoundaryFailed: "Context compaction failed",
+  compactionBoundaryCancelled: "Context compaction cancelled",
   quotaDaily: "Day %s% used",
   modeCurrent: "Now: %s",
   quotaWeekly: "Week %s% used",
@@ -2070,6 +2133,21 @@ const en: Strings = {
   searchChatTitle: "Search in chat (Ctrl+F)",
   filesPanelTitle: "Project files (Ctrl+Shift+F)",
   contextPanelTitle: "Tasks / artifacts / events panel",
+  exportTitle: "Export history",
+  exportJsonlHint: "Export a canonical JSONL archive of the full timeline recorded by Hub, suitable for review or cross-backend handoff.",
+  exportAttachmentNote: "Image and file contents are not embedded; only placeholders and metadata are included.",
+  exportScopeSession: "Session",
+  exportScopeRoom: "Room",
+  exportIncludeLegend: "Process details to include",
+  exportIncludeThought: "Thoughts",
+  exportIncludeTool: "Tool calls",
+  exportIncludeProcess: "Aggregated process cards",
+  exportIncludeSystem: "System messages",
+  exportProgressFmt: "%d entries exported",
+  exportFailedFmt: "Export failed: %s",
+  exportStart: "Start export",
+  exportingLabel: "Exporting…",
+  exportCancelling: "Cancelling…",
   switchModelTitle: "Switch model",
   memberModelsLabel: "Member models",
   modelFallback: "Model",

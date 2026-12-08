@@ -9,6 +9,7 @@ import type {
   ConnectionInfo,
   ConnectionState,
   ContextUsage,
+  CompactionLiveState,
   ElicitationField,
   DecisionMeta,
   PersonaCard,
@@ -136,6 +137,8 @@ interface State {
   historyLoading: boolean;
   historySearchContext: boolean;
   sessionUsage: Record<string, ContextUsage>;
+  /** live 压缩状态：只保留状态和元数据，绝不保留 ephemeral summary 正文 */
+  sessionCompactions: Record<string, CompactionLiveState>;
   modelList: ModelInfo[];
   modelCurrent: string;
   modelFilter: string;
@@ -319,6 +322,7 @@ interface Actions {
   setFlow(flow: FlowInfo | null): void;
   refreshArtifacts(scope: { roomId: string } | { sessionId: string }): Promise<void>;
   refreshSessionUsage(sessionId: string): Promise<void>;
+  refreshRoomSessionUsage(): Promise<void>;
   removeBlackboard(roomId: string, id: string): Promise<void>;
   clearBlackboard(roomId: string): Promise<void>;
   removeArtifact(roomId: string, artifactId: string): Promise<void>;
@@ -413,6 +417,7 @@ let decisionListSeq = 0;
 let missionRev = 0;
 let decisionRev = 0;
 let usageRefreshGeneration = 0;
+let roomUsageRefreshGeneration = 0;
 const flowCache = new Map<string, FlowInfo | null>();
 const clientMessageFlowState = (flow: FlowInfo | null | undefined, subMode?: string | null) => {
   if (subMode === "deciding") return "deciding";
@@ -858,6 +863,10 @@ export const useHubStore = create<State & Actions>((set, get) => {
       flowId: typeof m.flowId === "string" ? m.flowId : undefined,
       missionId: typeof m.missionId === "string" ? m.missionId : undefined,
       goal: typeof m.goal === "string" ? m.goal : undefined,
+      processType: typeof m.type === "string" ? m.type : undefined,
+      compactionId: typeof m.compactionId === "string" ? m.compactionId : undefined,
+      compactionSource: typeof m.source === "string" ? m.source : undefined,
+      processError: typeof m.error === "string" ? m.error : undefined,
       status: String(m.status ?? "done"),
       dispatchCount:
         m.type === "dispatch" || m.card === "dispatch" || typeof m.count === "number"
@@ -1598,6 +1607,47 @@ export const useHubStore = create<State & Actions>((set, get) => {
           const body = String(params.output).slice(0, 300);
           showNotification(title, body).catch(() => {});
         }
+        break;
+      }
+      case "session.compaction": {
+        const sid = String(params.sessionId ?? "");
+        if (!sid) break;
+        const status = String(params.status ?? "");
+        const compactionId = String(params.compactionId ?? "");
+        const source = String(params.source ?? "");
+        const terminal = params.terminal === true;
+        const inferred = params.inferred === true;
+        const next = { ...get().sessionCompactions };
+        if (status === "in_progress" && !terminal) {
+          next[sid] = {
+            compactionId,
+            status,
+            source,
+            ...(typeof params.error === "string" ? { error: params.error } : {}),
+            at: Date.now(),
+          };
+        } else if (inferred) {
+          const live: CompactionLiveState = {
+            compactionId,
+            status,
+            source,
+            inferred: true,
+            ...(typeof params.error === "string" ? { error: params.error } : {}),
+            at: Date.now(),
+            expiresAt: Date.now() + 60_000,
+          };
+          next[sid] = live;
+          setTimeout(() => {
+            if (get().sessionCompactions[sid] === live) {
+              const cur = { ...get().sessionCompactions };
+              delete cur[sid];
+              set({ sessionCompactions: cur });
+            }
+          }, 60_000);
+        } else if (terminal || status === "completed" || status === "failed" || status === "cancelled") {
+          delete next[sid];
+        }
+        set({ sessionCompactions: next });
         break;
       }
       case "session.usage": {
@@ -2921,6 +2971,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     historyLoading: false,
     historySearchContext: false,
     sessionUsage: {},
+    sessionCompactions: {},
     modelList: [],
     modelCurrent: "",
     modelFilter: "",
@@ -3214,6 +3265,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         currentProfile: null,
         flow: null,
         sessionUsage: {},
+        sessionCompactions: {},
         modelList: [],
         modelCurrent: "",
         modelFilter: "",
@@ -3706,7 +3758,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       subscribeScope("detail", { roomId: updatedRoom.roomId });
       get().refreshArtifacts({ roomId: updatedRoom.roomId });
       void get().refreshMemberStatus();
-      if (updatedRoom.activeSpeaker) void get().refreshSessionUsage(updatedRoom.activeSpeaker);
+      void get().refreshRoomSessionUsage();
       void get().refreshRoomMemberModels();
       if (!stale() && options?.missionTarget && options.missionTarget.roomId === updatedRoom.roomId) {
         set({ missionExecutionTarget: options.missionTarget });
@@ -4955,6 +5007,37 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const next = { ...get().sessionUsage };
         if (result.usage) next[sessionId] = parseContextUsage(result.usage);
         else delete next[sessionId];
+        set({ sessionUsage: next });
+      } catch {
+        /* ignore */
+      }
+    },
+
+    refreshRoomSessionUsage: async () => {
+      const client = get().client;
+      const room = get().currentRoom;
+      if (!client || !room) return;
+      const generation = ++roomUsageRefreshGeneration;
+      try {
+        const rows = await Promise.all(room.members.map(async ([sid]) => {
+          try {
+            const result = (await client.call("session.contextUsage", { sessionId: sid })) as {
+              usage?: Record<string, unknown> | null;
+            };
+            return { sid, usage: result.usage ?? null, error: false };
+          } catch {
+            return { sid, usage: null, error: true };
+          }
+        }));
+        const currentRoom = get().currentRoom;
+        if (generation !== roomUsageRefreshGeneration || currentRoom?.roomId !== room.roomId) return;
+        const memberIds = new Set(currentRoom.members.map(([sid]) => sid));
+        const next = { ...get().sessionUsage };
+        for (const row of rows) {
+          if (row.error || !memberIds.has(row.sid)) continue;
+          if (row.usage) next[row.sid] = parseContextUsage(row.usage);
+          else delete next[row.sid];
+        }
         set({ sessionUsage: next });
       } catch {
         /* ignore */

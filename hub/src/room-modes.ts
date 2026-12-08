@@ -21,9 +21,13 @@ import { clientMessageFlowState } from "./client-messages.js";
 
 export type PromptContent = Array<Record<string, unknown>>;
 
+export type CompactSupport = "advertised" | "backend" | "unknown";
+
 export interface AgentOps {
   prompt(sessionId: string, content: string | PromptContent, opts?: PromptOpts): Promise<void>;
   isBusy(sessionId: string): boolean;
+  /** /compact 能力诚实：advertised=后端命令表显式声明；backend=已知支持后端；unknown=不发送 */
+  compactSupport?(sessionId: string): CompactSupport;
   /** 会话是否仍存在（被删除的会话返回 false），用于编排恢复时识别失效成员 */
   has?(sessionId: string): boolean;
   cancel(sessionId: string): Promise<void>;
@@ -660,6 +664,7 @@ export class RoomModeManager {
 
   /** steer-queue：busy 会话的房侧待发送队列（外发时才登记 turnGuard/promptRooms） */
   private followUps = new Map<string, Array<{ roomId: string; content: string | PromptContent; opts?: PromptOpts; budgetId?: string; flowId?: string }>>();
+  private controlTurns = new Map<string, { roomId: string; kind: "compact" }>();
   private promptTickets = new Map<string, symbol>();
   private fencedSessions = new Set<string>();
   private static readonly FOLLOW_UP_LIMIT = 5;
@@ -924,6 +929,27 @@ export class RoomModeManager {
     this.promptRooms.delete(sessionId);
     this.turnFlowCtx.delete(sessionId);
     this.promptTickets.delete(sessionId);
+  }
+
+  private async sendControlPrompt(
+    roomId: string,
+    sessionId: string,
+    content: string,
+  ): Promise<void> {
+    const room = this.rooms.get(roomId);
+    if (!room?.members.some((m) => m.sessionId === sessionId) || this.agent.has?.(sessionId) === false) {
+      throw new Error("room prompt is no longer valid");
+    }
+    if (this.fencedSessions.has(sessionId) || this.agent.isBusy(sessionId)) {
+      throw new Error(`session busy: ${sessionId}`);
+    }
+    this.controlTurns.set(sessionId, { roomId, kind: "compact" });
+    try {
+      return await this.agent.prompt(sessionId, content, { queueIfBusy: false, control: "compact" });
+    } catch (err) {
+      this.controlTurns.delete(sessionId);
+      throw err;
+    }
   }
 
   private async sendPrompt(
@@ -1692,6 +1718,7 @@ export class RoomModeManager {
   }
 
   private async finishPromptDone(sessionId: string, output: string, ticket?: symbol, turnRoomId?: string): Promise<boolean> {
+    if (this.controlTurns.delete(sessionId)) return true;
     // turn 提交不变量：上下文游标推进的输出作废重跑（≤1 次）
     if (this.handleStaleTurn(sessionId)) return true;
     // auto 决策完成
@@ -1836,6 +1863,11 @@ export class RoomModeManager {
     return false;
   }
 
+  /** 手动 compact 防撞窗口释放：房侧正规队列补一次 drain（中心 Agent 层无法感知房间 guard 队列） */
+  onCompactionHoldReleased(sessionId: string): void {
+    this.drainFollowUps(sessionId);
+  }
+
   /**
    * 房间删除/解散：收敛该房间全部编排与回合状态（flow、游标、in-flight 派发登记）。
    * 不清理 promptRooms/turnGuards 中指向其他房间的条目；在途 prompt 后续 done/error 仍会走正常路径。
@@ -1867,6 +1899,9 @@ export class RoomModeManager {
     for (const [sid, g] of this.turnGuards) {
       if (g.roomId === roomId) this.turnGuards.delete(sid);
     }
+    for (const [sid, ctl] of this.controlTurns) {
+      if (ctl.roomId === roomId) this.controlTurns.delete(sid);
+    }
     this.parallelFlows.delete(roomId);
     this.pipelineFlows.delete(roomId);
     this.debateFlows.delete(roomId);
@@ -1883,6 +1918,7 @@ export class RoomModeManager {
     const ticket = this.promptTickets.get(sessionId);
     const turnRoomId = this.promptRooms.get(sessionId);
     try {
+      if (this.controlTurns.delete(sessionId)) return;
       if (this.turnTicketCurrent(sessionId, ticket)) {
         this.turnGuards.delete(sessionId);
         this.decidingTurnLatches.delete(sessionId);
@@ -1928,6 +1964,7 @@ export class RoomModeManager {
   }
 
   private finishPromptError(sessionId: string, message?: string, ticket?: symbol, turnRoomId?: string): boolean {
+    if (this.controlTurns.delete(sessionId)) return true;
     message = message?.trim() || "turn error";
     if (this.turnTicketCurrent(sessionId, ticket)) this.turnGuards.delete(sessionId);
     const autoCtx = turnRoomId === undefined ? undefined : this.autoDecisions.get(turnRoomId);
@@ -2068,6 +2105,7 @@ export class RoomModeManager {
 
   /** 用于 onTurnEnd：某 session 的输出是否需要写入房间历史 */
   isHiddenTurn(sessionId: string, roomId: string): boolean {
+    if (this.controlTurns.has(sessionId)) return true;
     if (this.isDecidingTurn(sessionId, roomId)) return true;
     const latched = this.turnFlowCtx.get(sessionId);
     if (latched?.roomId === roomId && latched.hidden) return true;
@@ -2080,6 +2118,7 @@ export class RoomModeManager {
   }
 
   roomIdForTurn(sessionId: string): string | undefined {
+    if (this.controlTurns.has(sessionId)) return undefined;
     const direct = this.promptRooms.get(sessionId);
     if (direct) return direct;
     const conductorRoom = this.conductor.getFlowForSession(sessionId)?.roomId;
@@ -2330,6 +2369,23 @@ export class RoomModeManager {
           continue;
         }
         const cmd = `/${segSlash.command}${segSlash.args.length ? ` ${segSlash.args.join(" ")}` : ""}`;
+        if (segSlash.command === "compact") {
+          const support = this.agent.compactSupport?.(sid) ?? "unknown";
+          if (support === "unknown") {
+            const member = this.nameFor(room.roomId, sid);
+            this.notice({
+              roomId: room.roomId,
+              message: `⚠️ @${member} 的后端未声明 /compact 能力，命令未发送`,
+              meta: { type: "slash", reasonCode: "compact-unknown", member, command: "compact" },
+            });
+            continue;
+          }
+          this.sendControlPrompt(room.roomId, sid, cmd).catch((err) => {
+            logError("room-modes compact control", err);
+          });
+          sent.push(sid);
+          continue;
+        }
         this.sendPrompt(room.roomId, sid, cmd).catch((err) => {
           logError("room-modes mention prompt", err);
         });

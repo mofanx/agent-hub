@@ -7,6 +7,7 @@ import { homedir } from "node:os";
 import path from "node:path";
 import { StringDecoder } from "node:string_decoder";
 import { logWarn } from "./logger.js";
+import { CompactionTracker, type CompactionEvent } from "./compaction.js";
 import {
   ALLOW_OPTION_RE,
   ALWAYS_OPTION_RE,
@@ -31,6 +32,8 @@ export type PromptOpts = {
   ackTimeoutAction?: "kill" | "extend";
   /** mid-turn 静默预算 per-call 覆盖（如 auto 决策回合放宽）：未设走全局 turnStallTimeoutMs */
   stallMs?: number;
+  /** 编排控制回合标记（compact）：房间层据此隔离 stale/flow/blackboard 语义 */
+  control?: "compact";
 };
 
 export function isSessionBusyError(err: unknown): boolean {
@@ -77,6 +80,20 @@ export type HubEvent =
   | { method: "session.update"; params: { sessionId: string; update: unknown } }
   | { method: "session.generating"; params: { sessionId: string; stoppable: boolean } }
   | { method: "session.usage"; params: { sessionId: string; usage: ContextUsage } }
+  | {
+      method: "session.compaction";
+      params: {
+        sessionId: string;
+        compactionId: string;
+        status: string;
+        source: string;
+        terminal: boolean;
+        inferred?: boolean;
+        summary?: string;
+        error?: string;
+      };
+    }
+  | { method: "session.compactionHold"; params: { sessionId: string; active: boolean } }
   | {
       method: "prompt.done";
       params: PromptDoneParams;
@@ -240,7 +257,7 @@ type SessionEntry = {
   busy: boolean;
   stoppable: boolean;
   turnText: string;
-  loading?: boolean;
+  loading?: boolean | undefined;
   turnGotUpdate?: boolean;
   /** 回合内最后一次活跃时点（update/agent→hub 请求），静默看门狗据此计时 */
   lastActivityAt?: number;
@@ -269,6 +286,16 @@ type SessionEntry = {
   /** 最近一次成功 steer 响应的 stopReason（主回合出错时兜底定稿用） */
   lastSteerStopReason?: string | undefined;
 };
+
+type CompactionHold = {
+  phase: "awaiting_turn" | "awaiting_notice" | "in_progress";
+  noticeTimer?: ReturnType<typeof setTimeout> | undefined;
+  fallbackTimer?: ReturnType<typeof setTimeout> | undefined;
+};
+
+function isRawCompactPrompt(prompt: Array<Record<string, unknown>>): boolean {
+  return prompt.length === 1 && prompt[0]?.type === "text" && String(prompt[0].text ?? "").trim() === "/compact";
+}
 
 export function stripLoneSurrogates(s: string): string {
   return s.replace(
@@ -315,14 +342,34 @@ let turnSettleGraceMs = Number(process.env.HUB_TURN_SETTLE_GRACE_MS ?? 100);
 export function setTurnSettleGraceMs(v: number): void {
   turnSettleGraceMs = v;
 }
+/** 手动 /compact end_turn 后等待首个压缩 notice 的宽限：无 notice 说明后端未异步压缩或不支持事件 */
+let compactionNoticeGraceMs = Number(process.env.HUB_COMPACT_NOTICE_GRACE_MS ?? 2000);
+
+export function setCompactionNoticeGraceMs(v: number): void {
+  compactionNoticeGraceMs = v;
+}
+/** 手动 /compact 防撞窗口硬兜底：terminal 丢失时不得永久阻塞会话 */
+let compactionHoldTimeoutMs = Number(process.env.HUB_COMPACT_HOLD_TIMEOUT_MS ?? 600_000);
+
+export function setCompactionHoldTimeoutMs(v: number): void {
+  compactionHoldTimeoutMs = v;
+}
 const ELICITATION_TIMEOUT_MS = 600_000;
-const TURN_UPDATE_KINDS = new Set([
+/** 内容型 update：非 busy 到达视为僵尸残片丢弃；busy 到达同时是"首输出"证据 */
+const TURN_CONTENT_KINDS = new Set([
   "agent_message_chunk",
   "agent_message",
   "agent_thought_chunk",
   "tool_call",
   "tool_call_update",
   "plan",
+]);
+/** 活动型 update：非 busy 不丢弃（会话级状态，非回合残片）；busy 到达刷新活跃防 stall 误判，
+ *  但不作"首输出"证据（压缩事件不是回合内容输出） */
+const TURN_ACTIVITY_KINDS = new Set([
+  "compaction_update",
+  "compaction_summary_chunk",
+  "session_info_update",
 ]);
 const OUTPUT_CAPTURE_LEN = 800;
 const AUTH_REQUIRED_CODE = acp.RequestError.authRequired().code;
@@ -581,6 +628,9 @@ export class AcpAgent {
   private ctx: acp.ClientContext | null = null;
   private sessions = new Map<string, SessionEntry>();
   private readonly contextUsage = new Map<string, ContextUsage>();
+  private readonly compactions = new CompactionTracker();
+  private readonly compactionHolds = new Map<string, CompactionHold>();
+  private readonly sessionAvailableCommands = new Map<string, Set<string>>();
   private supportsSteering = false;
   /** goal 快照缓存（纯观测）：重启即空——天然满足重启降级为 unknown */
   private nativeGoals = new Map<string, GoalSnapshot | null>();
@@ -597,6 +647,79 @@ export class AcpAgent {
     this.nativeGoals.set(sessionId, normalized);
     if (JSON.stringify(previous) !== JSON.stringify(normalized))
       this.emit({ method: "session.goal", params: { sessionId, goal: normalized } });
+  }
+
+  /** 压缩进行中（权威信号跟踪，非推断）：防撞窗口/派发避让的查询面 */
+  isCompactionActive(sessionId: string): boolean {
+    return this.compactions.isCompactionActive(sessionId);
+  }
+
+  hasAvailableCommand(sessionId: string, command: string): boolean {
+    return this.sessionAvailableCommands.get(sessionId)?.has(command) ?? false;
+  }
+
+  private recordAvailableCommands(sessionId: string, commands: unknown[]): void {
+    const names = new Set<string>();
+    for (const raw of commands) {
+      const name = typeof raw === "object" && raw !== null
+        ? String((raw as Record<string, unknown>).name ?? "").trim().replace(/^\//, "").toLowerCase()
+        : "";
+      if (name) names.add(name);
+    }
+    this.sessionAvailableCommands.set(sessionId, names);
+  }
+
+  private clearCompactionHoldTimers(hold: CompactionHold): void {
+    if (hold.noticeTimer) clearTimeout(hold.noticeTimer);
+    if (hold.fallbackTimer) clearTimeout(hold.fallbackTimer);
+    hold.noticeTimer = undefined;
+    hold.fallbackTimer = undefined;
+  }
+
+  private releaseCompactionHold(sessionId: string, drain = true): boolean {
+    const hold = this.compactionHolds.get(sessionId);
+    if (!hold) return false;
+    this.clearCompactionHoldTimers(hold);
+    this.compactionHolds.delete(sessionId);
+    if (drain) this.drainFollowUps(sessionId);
+    this.emit({ method: "session.compactionHold", params: { sessionId, active: false } });
+    return true;
+  }
+
+  private armCompactionHold(sessionId: string): void {
+    this.releaseCompactionHold(sessionId, false);
+    const hold: CompactionHold = { phase: "awaiting_turn" };
+    if (compactionHoldTimeoutMs > 0) {
+      hold.fallbackTimer = setTimeout(() => {
+        this.releaseCompactionHold(sessionId);
+      }, compactionHoldTimeoutMs);
+      hold.fallbackTimer.unref?.();
+    }
+    this.compactionHolds.set(sessionId, hold);
+    this.emit({ method: "session.compactionHold", params: { sessionId, active: true } });
+  }
+
+  private noteCompactionHoldProgress(sessionId: string): void {
+    const hold = this.compactionHolds.get(sessionId);
+    if (!hold) return;
+    hold.phase = "in_progress";
+    if (hold.noticeTimer) {
+      clearTimeout(hold.noticeTimer);
+      hold.noticeTimer = undefined;
+    }
+  }
+
+  private noteCompactTurnFinished(sessionId: string): void {
+    const hold = this.compactionHolds.get(sessionId);
+    if (!hold || hold.phase !== "awaiting_turn") return;
+    hold.phase = "awaiting_notice";
+    if (compactionNoticeGraceMs >= 0) {
+      hold.noticeTimer = setTimeout(() => {
+        const cur = this.compactionHolds.get(sessionId);
+        if (cur === hold && cur.phase === "awaiting_notice") this.releaseCompactionHold(sessionId);
+      }, compactionNoticeGraceMs);
+      hold.noticeTimer.unref?.();
+    }
   }
 
   getContextUsage(sessionId: string): ContextUsage | undefined {
@@ -731,7 +854,16 @@ export class AcpAgent {
       )
       .onNotification(acp.methods.client.session.update, (ctx) =>
         this.routeUpdate(ctx.params),
-      );
+      )
+      // devin vendor 压缩通道（probe 实证：即使声明标准 capability，devin 3000.16 仍只发私有扩展通知）
+      .onNotification("_cognition.ai/compaction", (p) => p, (ctx) => {
+        const params = ctx.params as { sessionId?: unknown } | undefined;
+        const sessionId = typeof params?.sessionId === "string" ? params.sessionId : undefined;
+        if (!sessionId) return;
+        for (const ev of this.compactions.ingestVendor(sessionId, params)) {
+          this.emitCompaction(ev);
+        }
+      });
 
     this.conn = app.connect(this.stream);
     this.ctx = this.conn.agent;
@@ -747,7 +879,7 @@ export class AcpAgent {
           readTextFile: true,
           writeTextFile: true,
         },
-        session: { configOptions: { boolean: {} } },
+        session: { configOptions: { boolean: {} }, compaction: {} },
         elicitation: { form: {} },
         _meta: { jetbrains: { air: { version: 1, capabilities: [] } } },
       },
@@ -924,6 +1056,8 @@ export class AcpAgent {
     }
     this.promptOnceWaiters.clear();
     this.followUps.clear();
+    for (const [sid] of this.compactionHolds) this.releaseCompactionHold(sid, false);
+    this.sessionAvailableCommands.clear();
     for (const pending of this.pendingElicitations.values()) {
       pending.respond({ action: "cancel" }, "revoked");
     }
@@ -944,13 +1078,40 @@ export class AcpAgent {
     this.onClose?.();
   }
 
+  /** 归一化压缩事件→Hub 事件流：summary 仅随 live 事件 ephemeral 下发，永不落库（DB 写入由 index 层 terminal 幂等控制） */
+  private emitCompaction(ev: CompactionEvent): void {
+    if (!ev.inferred) {
+      if (ev.status === "in_progress") this.noteCompactionHoldProgress(ev.sessionId);
+      if (ev.terminal) this.releaseCompactionHold(ev.sessionId);
+    }
+    const params: {
+      sessionId: string;
+      compactionId: string;
+      status: string;
+      source: string;
+      terminal: boolean;
+      inferred?: boolean;
+      summary?: string;
+      error?: string;
+    } = {
+      sessionId: ev.sessionId,
+      compactionId: ev.compactionId,
+      status: ev.status,
+      source: ev.source,
+      terminal: ev.terminal,
+    };
+    if (ev.inferred) params.inferred = true;
+    if (ev.summary !== undefined) params.summary = ev.summary;
+    if (ev.error !== undefined) params.error = ev.error;
+    this.emit({ method: "session.compaction", params });
+  }
+
   private routeUpdate(params: { sessionId: string; update: unknown }): void {
     // goal 快照纯观测：无能力门控——session_info_update 到达即解析（devin 无 goal 协商，
     // 快照来了就说明后端支持）；cleared/null 归一为清除
     const goal = goalUpdate(params.update);
     if (goal !== undefined) this.recordNativeGoal(params.sessionId, goal);
     const entry = this.sessions.get(params.sessionId);
-    if (!entry || entry.loading) return;
     const u = params.update as {
       sessionUpdate?: string;
       content?: { type: string; text?: string };
@@ -958,13 +1119,45 @@ export class AcpAgent {
       size?: number;
       cost?: { amount: number; currency: string };
       configOptions?: unknown[];
+      availableCommands?: unknown[];
     };
+    // replay 分类（loading 期间）：内容型继续忽略——客户端从 hub DB 拿历史，重放会造成重影；
+    // 状态/实体型（usage/config_option/compaction）幂等处理——usage 末值即当前值、config 是集合覆盖、
+    // compaction 由 tracker 按 compactionId 去重，恢复期间不误丢也不重复落卡。
+    if (!entry) return;
+    if (u.sessionUpdate === "available_commands_update" && Array.isArray(u.availableCommands)) {
+      this.recordAvailableCommands(params.sessionId, u.availableCommands);
+    }
+    if (entry.loading) {
+      if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
+        this.recordConfigOptions(params.sessionId, u.configOptions);
+      } else if (u.sessionUpdate === "usage_update") {
+        const used = typeof u.used === "number" && Number.isFinite(u.used) && u.used >= 0 ? u.used : undefined;
+        const size = typeof u.size === "number" && Number.isFinite(u.size) && u.size >= 0 ? u.size : undefined;
+        if (used !== undefined && size !== undefined) {
+          // loading replay 只记录不推断：历史 usage 序列天然含压缩前后的骤降，推断必假阳性
+          this.contextUsage.set(params.sessionId, { used, size, cost: (u.cost as ContextUsage["cost"]) ?? null });
+        }
+      }
+      for (const ev of this.compactions.ingestUpdate(params.sessionId, params.update, { replay: true })) {
+        this.emitCompaction(ev);
+      }
+      return;
+    }
+    // 压缩信号摄取先于僵尸丢弃：压缩在后端真实发生与回合生死无关——
+    // claude-legacy 路径信号寄生在 tool_call（内容型）里，先丢弃会误杀观测
+    for (const ev of this.compactions.ingestUpdate(params.sessionId, params.update)) {
+      this.emitCompaction(ev);
+    }
     // 非在途时的内容型 update 视为僵尸流量丢弃（cancel/watchdog 后迟到的回合残片）；
-    // usage/config_option 属会话级更新，不受回合约束放行。
+    // usage/config_option/压缩事件属会话级更新，不受回合约束放行。
     // 已知边界：新回合已启动后旧回合迟到的 update 无法区分——ACP session/update 不携带回合标识。
-    if (!entry.busy && u.sessionUpdate && TURN_UPDATE_KINDS.has(u.sessionUpdate)) return;
-    if (entry.busy && u.sessionUpdate && TURN_UPDATE_KINDS.has(u.sessionUpdate)) {
+    if (!entry.busy && u.sessionUpdate && TURN_CONTENT_KINDS.has(u.sessionUpdate)) return;
+    if (entry.busy && u.sessionUpdate && TURN_CONTENT_KINDS.has(u.sessionUpdate)) {
       entry.turnGotUpdate = true;
+      entry.lastActivityAt = Date.now();
+    } else if (entry.busy && u.sessionUpdate && TURN_ACTIVITY_KINDS.has(u.sessionUpdate)) {
+      // 压缩/会话信息事件是存活证据（自动压缩可能数十秒无内容输出）但非首输出
       entry.lastActivityAt = Date.now();
     }
     if (u.sessionUpdate === "config_option_update" && Array.isArray(u.configOptions)) {
@@ -976,6 +1169,9 @@ export class AcpAgent {
       if (used !== undefined && size !== undefined) {
         const usage: ContextUsage = { used, size, cost: (u.cost as ContextUsage["cost"]) ?? null };
         this.contextUsage.set(params.sessionId, usage);
+        for (const ev of this.compactions.ingestUsage(params.sessionId, used)) {
+          this.emitCompaction(ev);
+        }
         this.emit({
           method: "session.usage",
           params: { sessionId: params.sessionId, usage },
@@ -1043,6 +1239,7 @@ export class AcpAgent {
       waiter.resolve({ output: fullText, stopReason });
     }
     entry.turnText = "";
+    this.noteCompactTurnFinished(sessionId);
     this.drainFollowUps(sessionId);
   }
 
@@ -1616,11 +1813,21 @@ export class AcpAgent {
       this.sessions.delete(sessionId);
       this.followUps.delete(sessionId);
       this.contextUsage.delete(sessionId);
+      this.compactions.clear(sessionId);
+      this.releaseCompactionHold(sessionId, false);
+      this.sessionAvailableCommands.delete(sessionId);
       logWarn("agent", `resume ${sessionId} failed: ${String(err)}`);
       if (this.wasAuthHandled(err) || this.isAuthRequired(err)) throw err;
       return false;
     }
-    this.sessions.set(sessionId, { cwd, name, busy: false, stoppable: false, turnText: "" });
+    // loading 宽限清除：replay 末尾批次内 response 可能先于同批 notification 被处理
+    // （ACP 消息调度在单批内不保证分类间严格有序），立即摘掉 loading 会把末尾 replay
+    // 误判为 live——复活 in_progress 假状态/误推断 usage 骤降。短宽限覆盖同批乱序。
+    const entry: SessionEntry = { cwd, name, busy: false, stoppable: false, turnText: "", loading: true };
+    this.sessions.set(sessionId, entry);
+    setTimeout(() => {
+      if (this.sessions.get(sessionId) === entry) entry.loading = undefined;
+    }, 100).unref?.();
     return true;
   }
 
@@ -1673,6 +1880,14 @@ export class AcpAgent {
     if (!entry) throw new Error(`unknown session: ${sessionId}`);
     // 宽限窗内新 prompt：先按已累积文本定稿旧回合（同步发 prompt.done），再开新回合
     this.flushPendingSettle(sessionId, entry);
+    if (this.compactionHolds.has(sessionId)) {
+      if (opts?.queueIfBusy === false) throw new Error(`session busy: ${entry.name}`);
+      this.enqueueFollowUp(sessionId, entry, prompt, {
+        queued: "上下文压缩进行中，消息已排队",
+        dropped: "上下文压缩进行中，且排队已满",
+      });
+      return;
+    }
     if (entry.busy) {
       // 房间编排路径传 queueIfBusy:false——竞态窗内宁抛不错误入 agent 层队列
       // （房侧 followUps 才是带 turnGuard 的正规队列）
@@ -1710,6 +1925,7 @@ export class AcpAgent {
       this.enqueueFollowUp(sessionId, entry, prompt);
       return;
     }
+    if (isRawCompactPrompt(prompt)) this.armCompactionHold(sessionId);
     entry.busy = true;
     entry.stoppable = true;
     entry.turnText = "";
@@ -1906,6 +2122,7 @@ export class AcpAgent {
         entry.busy = false;
         entry.stoppable = false;
         entry.activeToolIds = undefined;
+        this.releaseCompactionHold(sessionId, false);
         if (wasActive) {
           this.emit({
             method: "session.generating",
@@ -2019,6 +2236,7 @@ export class AcpAgent {
     value: string | boolean,
   ): Promise<void> {
     await this.ensureStarted();
+    this.compactions.resetUsageBaseline(sessionId);
     const params: { sessionId: string; configId: string; value: string | boolean } = {
       sessionId,
       configId,
@@ -2032,8 +2250,9 @@ export class AcpAgent {
 
   isBusy(sessionId: string): boolean {
     const entry = this.sessions.get(sessionId);
-    // 宽限窗内的会话可立即接受新回合（promptContent 会先定稿旧回合）
-    return !!(entry?.busy && !entry.pendingSettle);
+    // 宽限窗内的会话可立即接受新回合（promptContent 会先定稿旧回合）；
+    // 手动 compact 后台窗口虽无 turn，同样不可接收新 prompt（Devin 实证会被取消）
+    return !!(entry?.busy && !entry.pendingSettle) || this.compactionHolds.has(sessionId);
   }
 
   isStoppable(sessionId: string): boolean {
@@ -2052,6 +2271,9 @@ export class AcpAgent {
     }
     this.permissionGrants.delete(sessionId);
     this.contextUsage.delete(sessionId);
+    this.compactions.clear(sessionId);
+    this.releaseCompactionHold(sessionId, false);
+    this.sessionAvailableCommands.delete(sessionId);
     this.sessionConfigOptions.delete(sessionId);
   }
 

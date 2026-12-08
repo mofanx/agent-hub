@@ -53,6 +53,7 @@ import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
 import { recentModelsFor, resolveRecentModel } from "../hub/model-prefs";
 import { useEscapeClose } from "./dialogs/useEscapeClose";
+import { HistoryExportDialog } from "./dialogs/HistoryExportDialog";
 import { ModelQuickBar } from "../components/ModelQuickBar";
 import { SessionConfigControl } from "../components/SessionConfigControl";
 import { modeLabel } from "./session-shared";
@@ -91,6 +92,42 @@ function formatContextUsage(u: ContextUsage, S: Strings): string {
     parts.push(`${u.costCurrency} ${u.costAmount.toFixed(4)}`);
   }
   return parts.join(" · ");
+}
+
+function contextPressureRatio(u: ContextUsage | undefined): number | undefined {
+  if (!u || u.size <= 0) return undefined;
+  return u.used / u.size;
+}
+
+function contextPressureLevel(ratio: number | undefined): "unknown" | "ok" | "warn" | "critical" {
+  if (ratio === undefined) return "unknown";
+  if (ratio >= 0.9) return "critical";
+  if (ratio >= 0.75) return "warn";
+  return "ok";
+}
+
+function contextPressureClass(level: ReturnType<typeof contextPressureLevel>): string {
+  if (level === "critical") return "pressure-critical";
+  if (level === "warn") return "pressure-warn";
+  if (level === "ok") return "pressure-ok";
+  return "pressure-unknown";
+}
+
+function contextPressureForMember(u: ContextUsage | undefined, S: Strings): string {
+  if (!u) return S.contextPressureUnknown;
+  const raw = u.size > 0 ? `${u.used} / ${u.size}` : String(u.used);
+  const ratio = contextPressureRatio(u);
+  return ratio === undefined ? raw : `${raw} · ${Math.round(ratio * 100)}%`;
+}
+
+function processTypeOf(item: ChatItem | undefined): string | undefined {
+  return item?.kind === "process" ? (item as Extract<ChatItem, { kind: "process" }>).processType : undefined;
+}
+
+function compactionBoundaryLabel(item: Extract<ChatItem, { kind: "process" }>, S: Strings): string {
+  if (item.status === "done") return S.compactionBoundaryCompleted;
+  if (item.status === "failed") return S.compactionBoundaryFailed;
+  return S.compactionBoundaryCancelled;
 }
 
 function costTierClass(tier: string): string {
@@ -186,6 +223,7 @@ export function ChatScreen() {
   const [sidePanel, setSidePanel] = useState<SidePanelKind>(null);
   const [fileTreeInitialPath, setFileTreeInitialPath] = useState<string | null>(null);
   const [filePreview, setFilePreview] = useState<{ name: string; text?: string; data?: string; mime?: string } | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
   const stickyBottomRef = useRef(true);
   const pageAnchorRef = useRef<{ el: Element; offset: number; scrollTop: number } | null>(null);
   const scrollTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -239,6 +277,44 @@ export function ChatScreen() {
     ? missionGoalLabel(store.sessionGoals[store.currentSession.sessionId], S)
     : null;
   const contextUsage = activeSessionId ? store.sessionUsage[activeSessionId] : undefined;
+  const memberContextPressures: { sid: string; name: string; usage: ContextUsage | undefined; ratio: number | undefined }[] = store.currentRoom
+    ? store.currentRoom.members.map(([sid, name]) => {
+        const usage = store.sessionUsage[sid];
+        return { sid, name, usage, ratio: contextPressureRatio(usage) };
+      })
+    : [];
+  const highestContextPressure = memberContextPressures.reduce<typeof memberContextPressures[number] | null>(
+    (best, row) => (row.ratio !== undefined && (best?.ratio === undefined || row.ratio > best.ratio) ? row : best),
+    null,
+  );
+  const roomPressureLevel = contextPressureLevel(highestContextPressure?.ratio);
+  const roomPressureText = highestContextPressure
+    ? S.contextPressureHighestFmt
+        .replace("%s", highestContextPressure.name)
+        .replace("%s", contextPressureForMember(highestContextPressure.usage, S))
+    : `${S.contextPressureLabel}: ${S.contextPressureUnknown}`;
+  const roomPressureWarning = roomPressureLevel === "critical"
+    ? S.contextPressureCritical
+    : roomPressureLevel === "warn"
+      ? S.contextPressureWarn
+      : "";
+  const roomPressureTitle = store.currentRoom
+    ? [
+        ...memberContextPressures.map((row) => `${row.name}: ${contextPressureForMember(row.usage, S)}`),
+        S.contextPressureHeuristic,
+      ].join("\n")
+    : "";
+  const liveCompactionRows = store.currentRoom
+    ? memberContextPressures
+        .map((row) => ({ ...row, compaction: store.sessionCompactions[row.sid] }))
+        .filter((row) => row.compaction)
+    : activeSessionId && store.sessionCompactions[activeSessionId]
+      ? [{ sid: activeSessionId, name: store.sessionName(activeSessionId), compaction: store.sessionCompactions[activeSessionId] }]
+      : [];
+  const liveCompaction = liveCompactionRows.find((row) => row.compaction?.status === "in_progress") ?? liveCompactionRows.find((row) => row.compaction?.inferred);
+  const compactionLiveText = liveCompaction?.compaction
+    ? `${liveCompaction.name} · ${liveCompaction.compaction.status === "in_progress" ? S.compactionInProgress : S.compactionInferred}`
+    : "";
   const quota = store.backendQuota;
   // caps 渲染契约：quota 优先读 caps.quota，caps/字段缺失回退旧 backendType=="devin" 判定；
   // 同 sessionId 跨连接碰撞时 connectionId 双键归属，connId 未知回退首个 sessionId 匹配
@@ -698,12 +774,26 @@ export function ChatScreen() {
                   {quotaSummary && <div className="chat-usage chat-quota">{quotaSummary}</div>}
                 </div>
                 {contextUsage && <div className="chat-usage">{formatContextUsage(contextUsage, S)}</div>}
+                <div className={`chat-usage context-pressure ${contextPressureClass(roomPressureLevel)}`} title={roomPressureTitle}>
+                  {roomPressureText}
+                  {roomPressureWarning && <span className="pressure-warning"> · {roomPressureWarning}</span>}
+                </div>
+                {compactionLiveText && (
+                  <div className={`chat-usage compaction-live ${liveCompaction?.compaction?.inferred ? "inferred" : ""}`}>
+                    {compactionLiveText}
+                  </div>
+                )}
               </>
             ) : (
               <>
                 {subtitle && <div className="chat-subtitle">{subtitle}</div>}
                 {sessionGoalBadge && <div className="chat-usage">{sessionGoalBadge}</div>}
                 {contextUsage && <div className="chat-usage">{formatContextUsage(contextUsage, S)}</div>}
+                {compactionLiveText && (
+                  <div className={`chat-usage compaction-live ${liveCompaction?.compaction?.inferred ? "inferred" : ""}`}>
+                    {compactionLiveText}
+                  </div>
+                )}
                 {quotaSummary && <div className="chat-usage">{quotaSummary}</div>}
               </>
             )}
@@ -762,6 +852,9 @@ export function ChatScreen() {
         )}
         {!searchOpen && (
           <>
+            <button className="icon-btn" onClick={() => setExportOpen(true)} title={S.exportTitle} aria-label={S.exportTitle}>
+              <Download size={15} />
+            </button>
             <button className="icon-btn" onClick={() => setSearchOpen(true)} title={S.searchChatTitle}>
               <Search size={15} />
             </button>
@@ -1012,6 +1105,17 @@ export function ChatScreen() {
           </aside>
         )}
       </div>
+
+      {exportOpen && (store.currentRoom || store.currentSession) && (
+        <HistoryExportDialog
+          key={`${store.currentRoom ? "room" : "session"}:${store.currentRoom?.roomId ?? store.currentSession!.sessionId}`}
+          scope={store.currentRoom ? "room" : "session"}
+          targetId={store.currentRoom?.roomId ?? store.currentSession!.sessionId}
+          targetName={title}
+          saveText={saveText}
+          onClose={() => setExportOpen(false)}
+        />
+      )}
 
       {filePreview && (
         <div className="dialog-backdrop" onClick={() => setFilePreview(null)}>
@@ -2162,9 +2266,11 @@ const ChatRows = memo(function ChatRows({
         index={key}
         item={item}
         previousKind={previous?.kind}
+        previousProcessType={processTypeOf(previous)}
         previousAuthor={previous?.author}
         previousAt={previous ? previous.at ?? 0 : undefined}
         nextKind={items[i + 1]?.kind}
+        nextProcessType={processTypeOf(items[i + 1])}
         strings={strings}
         showAuthor={showAuthor}
         fullWidth={!!hostName && !!item.author &&
@@ -2184,13 +2290,15 @@ const ChatRows = memo(function ChatRows({
 });
 
 const MessageRow = memo(function MessageRow({
-  item, previousKind, previousAuthor, previousAt, nextKind, strings: S, ...messageProps
+  item, previousKind, previousProcessType, previousAuthor, previousAt, nextKind, nextProcessType, strings: S, ...messageProps
 }: MessageActions & {
   item: ChatItem;
   previousKind?: ChatItem["kind"];
+  previousProcessType?: string;
   previousAuthor?: string;
   previousAt?: number;
   nextKind?: ChatItem["kind"];
+  nextProcessType?: string;
   strings: Strings;
   index: string;
   showAuthor: boolean;
@@ -2207,9 +2315,14 @@ const MessageRow = memo(function MessageRow({
   const grouped = sameDay && gap >= 0 && gap < 120_000 &&
     item.kind === previousKind && sameAuthor(item.author ?? "", previousAuthor ?? "") &&
     (item.kind === "assistant" || item.kind === "thought");
-  const prevInTurn = previousKind !== undefined && TURN_KINDS.has(previousKind);
-  const nextInTurn = nextKind !== undefined && TURN_KINDS.has(nextKind);
-  const turnPos = TURN_KINDS.has(item.kind)
+  const turnKindOf = (kind: ChatItem["kind"] | undefined, processType?: string) =>
+    kind === "process" && processType === "compaction" ? undefined : kind;
+  const itemTurnKind = turnKindOf(item.kind, item.kind === "process" ? processTypeOf(item) : undefined);
+  const prevTurnKind = turnKindOf(previousKind, previousProcessType);
+  const nextTurnKind = turnKindOf(nextKind, nextProcessType);
+  const prevInTurn = prevTurnKind !== undefined && TURN_KINDS.has(prevTurnKind);
+  const nextInTurn = nextTurnKind !== undefined && TURN_KINDS.has(nextTurnKind);
+  const turnPos = itemTurnKind !== undefined && TURN_KINDS.has(itemTurnKind)
     ? prevInTurn ? (nextInTurn ? "mid" : "tail") : (nextInTurn ? "head" : "solo")
     : undefined;
   return (
@@ -2247,6 +2360,7 @@ function getItemText(item: ChatItem, S: Strings): string {
   if (item.kind === "permission") return `${S.permissionRequestLabel}: ${item.title}`;
   if (item.kind === "elicitation") return `${S.elicitationRequestLabel}: ${item.message}`;
   if (item.kind === "process") {
+    if (item.processType === "compaction") return compactionBoundaryLabel(item, S);
     return item.dispatchCount !== undefined
       ? S.dispatchCardFmt.replace("%s", String(item.dispatchCount))
       : S.processCardFmt.replace("%s", formatAuthor(item.author, S)).replace("%s", String(item.steps));
@@ -2741,19 +2855,22 @@ function ProcessCard({
   const [loading, setLoading] = useState(false);
   const [items, setItems] = useState<ChatItem[] | null>(null);
   const isDispatch = item.dispatchCount !== undefined;
+  const isCompaction = item.processType === "compaction";
   const running = item.status === "running";
   // caps 渲染契约：toolCall 显式 false → 诚实空态；undefined/缺失 → 维持原加载路径；
   // 同 sessionId 跨连接碰撞时 connectionId 双键归属，connId 未知回退首个 sessionId 匹配
   const toolCallUnsupported = store.sessions.find((s) =>
     s.sessionId === item.sessionId && (!item.connectionId || !s.connectionId || s.connectionId === item.connectionId))?.caps?.toolCall === false;
-  const label = isDispatch
-    ? S.dispatchCardFmt.replace("%s", String(item.dispatchCount))
-    : S.processCardFmt.replace("%s", formatAuthor(item.author || "?", S)).replace("%s", String(item.steps));
+  const label = isCompaction
+    ? compactionBoundaryLabel(item, S)
+    : isDispatch
+      ? S.dispatchCardFmt.replace("%s", String(item.dispatchCount))
+      : S.processCardFmt.replace("%s", formatAuthor(item.author || "?", S)).replace("%s", String(item.steps));
 
   const toggle = async () => {
     const next = !expanded;
     setExpanded(next);
-    if (!next || isDispatch || items !== null || loading || toolCallUnsupported) return;
+    if (!next || isDispatch || isCompaction || items !== null || loading || toolCallUnsupported) return;
     setLoading(true);
     setItems(
       await store.fetchProcessItems(item.sessionId, {
@@ -2764,6 +2881,18 @@ function ProcessCard({
     );
     setLoading(false);
   };
+
+  if (isCompaction) {
+    return (
+      <div className={`message process compaction-boundary ${item.status} ${currentMatchClass}`} role="separator" aria-label={label}>
+        <div className="compaction-boundary-line">
+          <span className="compaction-boundary-label">{label}</span>
+          {item.compactionSource && <span className="compaction-boundary-source">{item.compactionSource}</span>}
+        </div>
+        {item.processError && <div className="compaction-boundary-error">{item.processError}</div>}
+      </div>
+    );
+  }
 
   return (
     <div className={`message process ${currentMatchClass}`}>
@@ -3231,13 +3360,37 @@ function MemberPresence() {
   const S = stringsFor(store.lang);
   const room = store.currentRoom;
   if (!room) return null;
+  const pressureRows = room.members.map(([sid, name]) => {
+    const usage = store.sessionUsage[sid];
+    return { sid, name, usage, ratio: contextPressureRatio(usage) };
+  });
+  const highestContextPressure = pressureRows.reduce<typeof pressureRows[number] | null>(
+    (best, row) => (row.ratio !== undefined && (best?.ratio === undefined || row.ratio > best.ratio) ? row : best),
+    null,
+  );
   return (
     <span className="presence-row">
-      {room.members.map(([sid, name]) => {
+      {pressureRows.map(({ sid, name, usage, ratio }) => {
         const st = store.memberStatus[sid] ?? (store.busyIds.includes(sid) ? "generating" : "online");
         const label = st === "generating" ? S.presenceGenerating : st === "offline" ? S.presenceOffline : S.presenceOnline;
+        const compaction = store.sessionCompactions[sid];
+        const compacting = compaction?.status === "in_progress";
+        const pressure = contextPressureForMember(usage, S);
+        const level = contextPressureLevel(ratio);
+        const isHighest = highestContextPressure?.sid === sid;
+        const compactionLabel = compacting ? S.compactionInProgress : compaction?.inferred ? S.compactionInferred : "";
+        const title = [
+          `${name} · ${label}`,
+          `${S.contextPressureLabel}: ${pressure}`,
+          compactionLabel,
+          S.contextPressureHeuristic,
+        ].filter(Boolean).join("\n");
         return (
-          <span key={sid} className="presence-chip" title={`${name} · ${label}`}>
+          <span
+            key={sid}
+            className={`presence-chip ${compacting ? "compacting" : ""} ${isHighest ? `highest-pressure ${contextPressureClass(level)}` : ""}`}
+            title={title}
+          >
             <i className={`presence-dot ${st}`} />
           </span>
         );

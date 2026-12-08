@@ -630,6 +630,17 @@ export class Store {
     }
   }
 
+  /** 该 scope 已落库条目的最大 id：导出快照上限，导出开始后新建的行据此排除 */
+  maxHistoryId(scope: "session" | "room", id: string): number {
+    try {
+      const row = this.prep("SELECT MAX(id) AS m FROM history WHERE scope = ? AND scope_id = ?")
+        .get(scope, id) as { m: number | null } | undefined;
+      return row?.m ?? 0;
+    } catch {
+      return 0;
+    }
+  }
+
   entryAt(rowId: number): number | undefined {
     try {
       const row = this.prep("SELECT at FROM history WHERE id = ?").get(rowId) as { at: number } | undefined;
@@ -987,6 +998,49 @@ export class Store {
       )
       .all(scope, id, afterId, limit) as HistoryItem[]);
     return { entries, truncated: false };
+  }
+
+  readExportPage(
+    scope: "session" | "room",
+    id: string,
+    opts: { afterId?: number | undefined; afterAt?: number | undefined; limit?: number | undefined; includeDrafts?: boolean | undefined; excludedKinds?: string[] | undefined; maxId?: number | undefined; excludeIds?: number[] | undefined } = {},
+  ): { entries: HistoryItem[]; hasMore: boolean } {
+    const afterId = opts.afterId ?? 0;
+    const limit = Math.max(1, opts.limit ?? 500);
+    const conds = ["scope = ?", "scope_id = ?"];
+    const args: unknown[] = [scope, id];
+    if (afterId !== 0) {
+      const cursor = this.prep(
+          "SELECT at FROM history WHERE scope = ? AND scope_id = ? AND id = ? LIMIT 1",
+        )
+        .get(scope, id, afterId) as { at: number } | undefined;
+      if (!cursor) throw new Error("export_cursor_invalid");
+      const cursorAt = opts.afterAt ?? cursor.at;
+      conds.push("(at > ? OR (at = ? AND id > ?))");
+      args.push(cursorAt, cursorAt, afterId);
+    }
+    if (opts.maxId !== undefined && Number.isSafeInteger(opts.maxId) && opts.maxId > 0) {
+      conds.push("id <= ?");
+      args.push(opts.maxId);
+    }
+    const excludeIds = (opts.excludeIds ?? []).filter((x) => Number.isSafeInteger(x) && x > 0).slice(0, 512);
+    if (excludeIds.length > 0) {
+      conds.push(`id NOT IN (${excludeIds.map(() => "?").join(",")})`);
+      args.push(...excludeIds);
+    }
+    if (opts.includeDrafts !== true) conds.push("draft = 0");
+    const excluded = (opts.excludedKinds ?? []).filter((k) => typeof k === "string" && k.length > 0);
+    if (excluded.length > 0) {
+      conds.push(`kind NOT IN (${excluded.map(() => "?").join(",")})`);
+      args.push(...excluded);
+    }
+    const rows = normalizeItems(this.prep(
+        `SELECT id, at, kind, author, text, draft, client_message_id AS clientMessageId, mission_id AS missionId FROM history
+         WHERE ${conds.join(" AND ")}
+         ORDER BY at ASC, id ASC LIMIT ?`,
+      )
+      .all(...args, limit + 1) as HistoryItem[]);
+    return { entries: rows.slice(0, limit), hasMore: rows.length > limit };
   }
 
   clientMsgReceipt(key: string):

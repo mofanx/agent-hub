@@ -281,6 +281,17 @@ interface Strings {
     val tokenTotal: String
     val context: String
     val contextMax: String
+    val contextPressureLabel: String
+    val contextPressureUnknown: String
+    val contextPressureHighestFmt: String
+    val contextPressureHeuristic: String
+    val contextPressureWarn: String
+    val contextPressureCritical: String
+    val compactionInProgress: String
+    val compactionInferred: String
+    val compactionBoundaryCompleted: String
+    val compactionBoundaryFailed: String
+    val compactionBoundaryCancelled: String
     val quotaDaily: String
     val quotaWeekly: String
     val verificationBy: String
@@ -626,6 +637,19 @@ interface Strings {
     val missionCreatedOk: String
     val missionExistingActive: String
     val missionOpenExisting: String
+    val exportHistory: String
+    val exportJsonlDesc: String
+    val exportIncludeThought: String
+    val exportIncludeTool: String
+    val exportIncludeProcess: String
+    val exportIncludeSystem: String
+    val exportRedact: String
+    val exportStart: String
+    val exportProgressFmt: String
+    val exportDoneFmt: String
+    val exportCancelled: String
+    val exportFailedFmt: String
+    val exportNoProgress: String
     val missionAutoCreating: String
     val missionAutoStarted: String
     val missionExpand: String
@@ -1002,6 +1026,17 @@ object ZhStrings : Strings {
     override val tokenTotal = "总计"
     override val context = "上下文"
     override val contextMax = "上限"
+    override val contextPressureLabel = "上下文压力"
+    override val contextPressureUnknown = "未知"
+    override val contextPressureHighestFmt = "上下文压力最高 %s：%s"
+    override val contextPressureHeuristic = "Hub 启发式，非后端阈值"
+    override val contextPressureWarn = "接近上限（Hub 启发式）"
+    override val contextPressureCritical = "压力很高（Hub 启发式）"
+    override val compactionInProgress = "正在压缩上下文…"
+    override val compactionInferred = "可能发生过上下文压缩（推断）"
+    override val compactionBoundaryCompleted = "上下文压缩完成"
+    override val compactionBoundaryFailed = "上下文压缩失败"
+    override val compactionBoundaryCancelled = "上下文压缩已取消"
     override val quotaDaily = "日已用 %d%%"
     override val quotaWeekly = "周已用 %d%%"
     override val verificationBy = "成员验证 @%s："
@@ -1355,6 +1390,19 @@ object ZhStrings : Strings {
     override val missionCreatedOk = "工单已创建"
     override val missionExistingActive = "当前房间已有进行中的目标工单，不能重复创建"
     override val missionOpenExisting = "查看现有工单"
+    override val exportHistory = "导出记录"
+    override val exportJsonlDesc = "导出为 JSONL；过程信息默认全部包含，可按需关闭"
+    override val exportIncludeThought = "思考过程"
+    override val exportIncludeTool = "工具调用"
+    override val exportIncludeProcess = "执行过程"
+    override val exportIncludeSystem = "系统消息"
+    override val exportRedact = "脱敏密钥与令牌"
+    override val exportStart = "开始导出"
+    override val exportProgressFmt = "已导出 %d 条 · %d 页"
+    override val exportDoneFmt = "导出完成：%s（%d 条）"
+    override val exportCancelled = "导出已取消，文件可能不完整"
+    override val exportFailedFmt = "导出失败：%s"
+    override val exportNoProgress = "导出分页没有进展"
     override val missionAutoCreating = "正在自动创建并启动工单…"
     override val missionAutoStarted = "工单已自动创建并启动"
     override val missionExpand = "展开"
@@ -1731,6 +1779,17 @@ object EnStrings : Strings {
     override val tokenTotal = "Total"
     override val context = "Context"
     override val contextMax = "max"
+    override val contextPressureLabel = "Context pressure"
+    override val contextPressureUnknown = "unknown"
+    override val contextPressureHighestFmt = "Highest context pressure %s: %s"
+    override val contextPressureHeuristic = "Hub heuristic, not a backend threshold"
+    override val contextPressureWarn = "Near the limit (Hub heuristic)"
+    override val contextPressureCritical = "Very high pressure (Hub heuristic)"
+    override val compactionInProgress = "Compacting context…"
+    override val compactionInferred = "Context compaction may have happened (inferred)"
+    override val compactionBoundaryCompleted = "Context compaction completed"
+    override val compactionBoundaryFailed = "Context compaction failed"
+    override val compactionBoundaryCancelled = "Context compaction cancelled"
     override val quotaDaily = "Day %d%% used"
     override val quotaWeekly = "Week %d%% used"
     override val verificationBy = "Member review by @%s: "
@@ -2084,6 +2143,19 @@ object EnStrings : Strings {
     override val missionCreatedOk = "Mission created"
     override val missionExistingActive = "This room already has an active mission; duplicate creation is disabled"
     override val missionOpenExisting = "Open existing mission"
+    override val exportHistory = "Export history"
+    override val exportJsonlDesc = "Export as JSONL; process details are included by default and can be turned off"
+    override val exportIncludeThought = "Thoughts"
+    override val exportIncludeTool = "Tool calls"
+    override val exportIncludeProcess = "Process events"
+    override val exportIncludeSystem = "System messages"
+    override val exportRedact = "Redact keys and tokens"
+    override val exportStart = "Start export"
+    override val exportProgressFmt = "%d entries · %d pages"
+    override val exportDoneFmt = "Export complete: %s (%d entries)"
+    override val exportCancelled = "Export cancelled; the file may be incomplete"
+    override val exportFailedFmt = "Export failed: %s"
+    override val exportNoProgress = "Export pagination made no progress"
     override val missionAutoCreating = "Auto-creating and starting mission…"
     override val missionAutoStarted = "Mission auto-created and started"
     override val missionExpand = "Expand"

@@ -2657,6 +2657,46 @@ div.turn-tail {
 .presence-dot.generating { background: var(--accent); }
 .presence-dot.offline { background: var(--muted); opacity: 0.4; }
 
+.presence-chip { display: inline-flex; align-items: center; border-radius: 999px; padding: 2px; }
+.presence-chip.compacting .presence-dot { box-shadow: 0 0 0 3px var(--accent-soft); animation: compaction-pulse 1.4s ease-in-out infinite; }
+.presence-chip.highest-pressure.pressure-warn .presence-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--warn) 28%, transparent); }
+.presence-chip.highest-pressure.pressure-critical .presence-dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--danger) 30%, transparent); }
+.context-pressure { white-space: nowrap; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.pressure-warning { color: var(--warn); }
+.context-pressure.pressure-critical,
+.context-pressure.pressure-critical .pressure-warning { color: var(--danger); }
+.compaction-live { color: var(--accent); }
+.compaction-live.inferred { color: var(--muted); }
+.compaction-boundary {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  margin: 8px auto;
+  max-width: 560px;
+  color: var(--muted);
+  font-size: 0.78rem;
+  text-align: center;
+}
+.compaction-boundary-line {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 4px 10px;
+  background: var(--surface-2);
+}
+.compaction-boundary.done .compaction-boundary-label { color: var(--success); }
+.compaction-boundary.failed .compaction-boundary-label { color: var(--danger); }
+.compaction-boundary.interrupted .compaction-boundary-label { color: var(--warn); }
+.compaction-boundary-source { color: var(--muted); font-size: 0.7rem; }
+.compaction-boundary-error { color: var(--danger); font-size: 0.72rem; }
+@keyframes compaction-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.45; }
+}
+
 /* 黑板话题区（openTopics 工作记忆） */
 .topic-section { margin-bottom: 6px; }
 .topic-section-head {

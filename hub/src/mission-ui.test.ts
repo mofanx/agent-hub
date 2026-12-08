@@ -70,6 +70,7 @@ function makeEnv() {
   state.refreshArtifacts = () => {};
   state.refreshMemberStatus = () => {};
   state.refreshSessionUsage = () => {};
+  state.refreshRoomSessionUsage = () => {};
   state.refreshRoomMemberModels = () => {};
 
   const sandbox: Record<string, unknown> = {

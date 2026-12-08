@@ -4,6 +4,8 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.util.Log
+import androidx.core.content.FileProvider
+import java.io.File
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -234,6 +236,26 @@ class DebugControl : BroadcastReceiver() {
                 val tid = intent.getStringExtra("taskId") ?: ""
                 vm.subscribeTask(tid)
                 log(buildJsonObject { put("subscribed", tid) })
+            }
+            "export_debug" -> {
+                val sid = intent.getStringExtra("sessionId") ?: vm.currentSession?.sessionId ?: ""
+                if (sid.isBlank()) { Log.w(TAG, """{"error":"no_session"}"""); return }
+                val file = File(context.cacheDir, "debug-history-export.jsonl")
+                val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+                vm.startHistoryExport(uri, HistoryExportRequest("session", sid, file.name))
+                log(buildJsonObject { put("exportDebug", "started"); put("sessionId", sid) })
+            }
+            "export_status" -> log(buildJsonObject {
+                val e = vm.historyExport
+                put("status", e?.status ?: "")
+                put("entries", e?.entries ?: 0)
+                put("pages", e?.pages ?: 0)
+                put("fileName", e?.fileName ?: "")
+                put("error", e?.error ?: "")
+            })
+            "export_cancel" -> {
+                vm.cancelHistoryExport()
+                log(buildJsonObject { put("exportCancel", "requested") })
             }
             "refresh_missions" -> { vm.refreshMissions(); log(buildJsonObject { put("refresh", "missions") }) }
             "refresh_rooms" -> { vm.refreshAll(); log(buildJsonObject { put("refresh", "rooms") }) }

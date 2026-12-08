@@ -53,10 +53,18 @@ rl.on("line", (line) => {
       return;
     case "session/load": {
       const wait = Number(process.env.FAKE_LOAD_MS ?? 0);
-      const reply = () => send({
-        jsonrpc: "2.0", id: msg.id,
-        result: { sessionId: String(p.sessionId ?? `fa-${++seq}`) },
-      });
+      const sid = String(p.sessionId ?? `fa-${++seq}`);
+      const reply = () => {
+        if (process.env.FAKE_REPLAY_COMPACTION === "1") {
+          // 模拟后端历史回放：压缩进行中（死状态）+ 一条已完成终态
+          notify(sid, { sessionUpdate: "compaction_update", compactionId: "dead-replay-1", status: "in_progress" });
+          notify(sid, { sessionUpdate: "compaction_update", compactionId: "done-replay-1", status: "completed", summary: [{ type: "text", text: "old summary" }] });
+        }
+        send({
+          jsonrpc: "2.0", id: msg.id,
+          result: { sessionId: sid },
+        });
+      };
       if (wait > 0) setTimeout(reply, wait); else reply();
       return;
     }

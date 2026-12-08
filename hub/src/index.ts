@@ -54,6 +54,7 @@ import {
 } from "./slash.js";
 import { Scheduler, parseSchedule, type ScheduledTask, type TaskLog } from "./scheduler.js";
 import { buildProcessMeta, newProcessId, TurnProcessRecorder, type ProcessCardMeta } from "./process-log.js";
+import { writeCompactionBoundary } from "./compaction.js";
 import { OperationLedger, dedupInflight } from "./op-ledger.js";
 import { createEnsureSessionLive, prewarmTargets } from "./session-live.js";
 import { runClientMessage, clientMessageStatus, clientMessageFlowState } from "./client-messages.js";
@@ -63,6 +64,14 @@ import { RelevanceFilter } from "./filter.js";
 import { presenceEvents, type PresenceStatus } from "./presence.js";
 import { makeFlowCardSync, sweepOrphanFlowCards as sweepOrphanFlowCardsImpl } from "./flow-card.js";
 import { MissionManager } from "./mission.js";
+import {
+  buildRoomExportSubject,
+  buildSessionExportSubject,
+  handleRoomExport,
+  handleSessionExport,
+  HistoryExportSnapshotBook,
+  type HistoryExportDeps,
+} from "./history-export.js";
 import { missionTemplateFrom, runMissionTask, parseEventTrigger, EventWakeBook, SilentReproBook, buildSilentReproPrompt } from "./mission-schedule.js";
 import { shouldDeliver, type ClientSub } from "./subscribe.js";
 import { NtfyPusher, ntfyConfigFromEnv, type NtfyKind } from "./ntfy.js";
@@ -732,6 +741,17 @@ const agentOps: AgentOps = {
       return ownerOf(sessionId).isBusy(sessionId);
     } catch {
       return false; // 会话已被删除或 owner 未连接：视为不忙
+    }
+  },
+  compactSupport: (sessionId) => {
+    try {
+      if (ownerOf(sessionId).hasAvailableCommand(sessionId, "compact")) return "advertised";
+      const meta = sessionMetas.get(sessionId);
+      const connectionId = owners.get(sessionId) ?? meta?.connectionId;
+      const backend = (getConnectionById(connectionId)?.agent ?? meta?.agent ?? "custom") as ModelBackend;
+      return backend === "devin" || backend === "claude" || backend === "codex" ? "backend" : "unknown";
+    } catch {
+      return "unknown";
     }
   },
   has: (sessionId) => sessionMetas.has(sessionId),
@@ -1574,6 +1594,11 @@ function onAgentEvent(event: HubEvent): void {
     roomModeManager.isHiddenSession(sessionId) &&
     event.method !== "permission.request" &&
     event.method !== "elicitation.request";
+  if (event.method === "session.compactionHold" && sessionId) {
+    // 内部调度事件：中心 prompt 层释放后唤醒房侧正规队列；不向客户端广播
+    if (!event.params.active) roomModeManager.onCompactionHoldReleased(sessionId);
+    return;
+  }
   if (event.method === "session.generating" && sessionId) {
     if (event.params.stoppable) turnEnds.delete(sessionId);
     // presence：busy 起止 → generating / online 状态迁移（房间作用域同步广播）
@@ -1747,6 +1772,20 @@ function onAgentEvent(event: HubEvent): void {
       author: "",
       text: event.params.message,
     }));
+  } else if (event.method === "session.compaction" && sessionId) {
+    // 压缩边界卡：仅 terminal 且非推断落 canonical——compactionId 幂等（meta 持久化，replay/重启不重复）；
+    // summary 只随 live 事件 ephemeral 下发，永不入库（隐私隔离：不进房史/blackboard/memory）
+    const p = event.params;
+    if (p.terminal && !p.inferred) {
+      const r = writeCompactionBoundary(store, {
+        sessionId,
+        compactionId: p.compactionId,
+        status: p.status as "completed" | "failed" | "cancelled",
+        source: p.source as never,
+        ...(p.error !== undefined ? { error: p.error } : {}),
+      });
+      if (r.written && r.id !== undefined) broadcastEntry("session", sessionId, r.id);
+    }
   } else if (event.method === "session.update" && sessionId) {
     const update = (event.params as Record<string, unknown> | undefined)?.update;
     if (update !== undefined && !turnEnds.has(sessionId)) {
@@ -1946,6 +1985,70 @@ function memberBackendType(sessionId: string): ModelBackend {
   const agent = meta?.agent ?? getConnectionById(meta?.connectionId ?? undefined)?.agent;
   return modelManager.backendTypeOf(agent ?? "devin");
 }
+
+function exportModelSnapshot(sessionId: string, backend: ModelBackend): { uid: string; label?: string } {
+  const current = modelManager.current(
+    backend,
+    sessionId,
+    agentForSession(sessionId)?.getConfigOptions(sessionId) ?? null,
+  );
+  return {
+    uid: current.uid,
+    ...(current.label !== undefined ? { label: current.label } : {}),
+  };
+}
+
+function sessionExportSubject(sessionId: string): Record<string, unknown> {
+  const meta = sessionMetas.get(sessionId);
+  if (!meta) throw new Error(`unknown session: ${sessionId}`);
+  const connection = getConnectionById(meta.connectionId);
+  const backend = modelManager.backendTypeOf(meta.agent ?? connection?.agent ?? "devin");
+  return buildSessionExportSubject({
+    meta,
+    backend,
+    connectionName: connection?.name ?? null,
+    model: exportModelSnapshot(sessionId, backend),
+    config: modelManager.sessionConfig(sessionId),
+    artifacts: sessionLedger.getArtifacts(sessionId, 50),
+    events: sessionLedger.getEvents(sessionId, 200),
+  });
+}
+
+function roomExportSubject(roomId: string): Record<string, unknown> {
+  const room = rooms.get(roomId);
+  if (!room) throw new Error(`unknown room: ${roomId}`);
+  return buildRoomExportSubject({
+    room,
+    sensitivity: store.ifcGet(roomId).sensitivity,
+    members: room.members.map((m) => {
+      const meta = sessionMetas.get(m.sessionId);
+      const backend = memberBackendType(m.sessionId);
+      const connection = getConnectionById(meta?.connectionId ?? undefined);
+      return {
+        sessionId: m.sessionId,
+        name: m.name,
+        displayName: rooms.displayNameFor(m),
+        backend,
+        connectionName: connection?.name ?? null,
+        model: exportModelSnapshot(m.sessionId, backend),
+        config: modelManager.sessionConfig(m.sessionId),
+      };
+    }),
+    artifacts: rooms.getArtifacts(roomId, 50),
+    events: rooms.getEvents(roomId, 200),
+  });
+}
+
+const exportSnapshots = new HistoryExportSnapshotBook();
+
+const exportDeps: HistoryExportDeps = {
+  store,
+  snapshots: exportSnapshots,
+  sessionSubject: sessionExportSubject,
+  roomSubject: roomExportSubject,
+  checkRoomAccess: (roomId, params) =>
+    ifcCheckRoomRead(store.ifcGet(roomId) as IfcRule, roomId, params),
+};
 
 const modeSlashDeps: ModeSlashDeps = {
   applySessionMode,
@@ -2199,7 +2302,7 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
 };
 const MISSION_RPC_READONLY: ReadonlySet<string> = new Set(["mission.list", "mission.get"]);
 
-async function handleRequest(req: RequestMessage, relayed = false): Promise<unknown> {
+async function handleRequest(req: RequestMessage, relayed = false, conn?: object): Promise<unknown> {
   const missionHandler = MISSION_RPC[req.method];
   if (missionHandler) {
     const out = await missionHandler((req.params ?? {}) as Record<string, unknown>);
@@ -2738,6 +2841,12 @@ async function handleRequest(req: RequestMessage, relayed = false): Promise<unkn
     case "session.process": {
       const sessionId = String(req.params?.sessionId ?? "");
       return { items: turnProcess.peek(sessionId) };
+    }
+    case "session.export": {
+      return handleSessionExport(exportDeps, req.params, conn);
+    }
+    case "room.export": {
+      return handleRoomExport(exportDeps, req.params, conn);
     }
     case "session.history": {
       const sessionId = String(req.params?.sessionId ?? "");
@@ -4357,7 +4466,7 @@ wss.on("connection", (ws, req) => {
         });
         return;
       }
-      const result = await handleRequest(req2, relayedClients.has(ws));
+      const result = await handleRequest(req2, relayedClients.has(ws), ws);
       send(ws, { id: req2.id, result });
     } catch (err) {
       logError(`request ${req2.method}`, err);

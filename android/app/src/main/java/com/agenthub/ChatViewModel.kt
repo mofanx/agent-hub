@@ -17,6 +17,7 @@ import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.OutputStreamWriter
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -37,6 +38,7 @@ import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.yield
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
@@ -247,6 +249,9 @@ sealed class ChatItem {
         override val author: String,
         override val at: Long = java.lang.System.currentTimeMillis(),
         val connectionId: String? = null,
+        val compactionId: String? = null,
+        val compactionSource: String? = null,
+        val processError: String? = null,
     ) : ChatItem() {
         override val text: String get() = steps.joinToString("\n") { it.title ?: it.text.orEmpty() }
     }
@@ -703,6 +708,25 @@ data class DownloadRequest(
     val mime: String,
 )
 
+data class HistoryExportRequest(
+    val scope: String,
+    val targetId: String,
+    val fileName: String,
+    val includeThought: Boolean = true,
+    val includeTool: Boolean = true,
+    val includeProcess: Boolean = true,
+    val includeSystem: Boolean = true,
+    val redact: Boolean = false,
+)
+
+data class HistoryExportProgress(
+    val fileName: String,
+    val entries: Int = 0,
+    val pages: Int = 0,
+    val status: String = "running",
+    val error: String? = null,
+)
+
 data class BlackboardEntry(
     val id: String,
     val from: String,
@@ -748,6 +772,16 @@ data class ContextUsage(
     val size: Long = 0,
     val costAmount: Double? = null,
     val costCurrency: String? = null,
+)
+
+data class CompactionLiveState(
+    val compactionId: String,
+    val status: String,
+    val source: String,
+    val inferred: Boolean = false,
+    val error: String? = null,
+    val at: Long,
+    val expiresAt: Long? = null,
 )
 
 data class SessionListGroup(val title: String, val sessions: List<SessionInfo>)
@@ -1167,6 +1201,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val panelsCache = mutableMapOf<String, ScopePanels>()
     private var artifactRefreshGeneration = 0L
     private var usageRefreshGeneration = 0L
+    private var roomUsageRefreshGeneration = 0L
     var fileTreeRoots by mutableStateOf<List<FileTreeRoot>>(emptyList())
     var fileTreePath by mutableStateOf<String?>(null)
     var fileTreeRootPath by mutableStateOf<String?>(null)
@@ -1181,6 +1216,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     /** member.status 事件维护的成员在线状态（sessionId → online/generating/offline） */
     val memberStatus = mutableStateMapOf<String, String>()
     val sessionUsage = mutableStateMapOf<String, ContextUsage>()
+    /** live 压缩状态：只保留状态和元数据，绝不保留 ephemeral summary 正文 */
+    val sessionCompactions = mutableStateMapOf<String, CompactionLiveState>()
     val pendingAttachments = mutableStateListOf<Attachment>()
     private val drafts = mutableMapOf<String, String>()
     private val attachmentDrafts = mutableMapOf<String, List<Attachment>>()
@@ -1202,6 +1239,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val selectedMessageIds = mutableStateListOf<String>()
     var fileRefToInsert by mutableStateOf<String?>(null)
     var pendingDownload by mutableStateOf<DownloadRequest?>(null)
+    var historyExport by mutableStateOf<HistoryExportProgress?>(null)
+        private set
+    private var historyExportJob: Job? = null
+    private var historyExportSeq = 0
 
     var showModelPicker by mutableStateOf(false)
     val modelList = mutableStateListOf<ModelInfo>()
@@ -1460,6 +1501,37 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 if (u != null) sessionUsage[sessionId] = parseContextUsage(u)
                 else sessionUsage.remove(sessionId)
             } catch (e: Exception) {
+                // ignore
+            }
+        }
+    }
+
+    private fun refreshRoomSessionUsage(room: RoomInfo) {
+        val generation = ++roomUsageRefreshGeneration
+        viewModelScope.launch {
+            try {
+                val rows = coroutineScope {
+                    room.members.map { (sid, _) ->
+                        async {
+                            try {
+                                val result = hubCall("session.contextUsage", buildJsonObject { put("sessionId", sid) })
+                                Triple(sid, result["usage"] as? JsonObject, false)
+                            } catch (e: CancellationException) {
+                                throw e
+                            } catch (_: Exception) {
+                                Triple(sid, null, true)
+                            }
+                        }
+                    }.awaitAll()
+                }
+                if (generation != roomUsageRefreshGeneration || currentRoom?.roomId != room.roomId) return@launch
+                val memberIds = room.members.map { it.first }.toSet()
+                rows.forEach { (sid, usage, error) ->
+                    if (error || sid !in memberIds) return@forEach
+                    if (usage != null) sessionUsage[sid] = parseContextUsage(usage)
+                    else sessionUsage.remove(sid)
+                }
+            } catch (_: Exception) {
                 // ignore
             }
         }
@@ -2885,6 +2957,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 eventJob?.cancel()
                 eventJob = null
                 connecting = false
+                sessionCompactions.clear()
                 agentStatus = if (connectionWanted) "reconnecting" else "offline"
             }
         }
@@ -4449,6 +4522,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 refreshCurrentModel()
                 refreshMemberStatus()
                 updatedRoom.activeSpeaker?.let { refreshSessionUsage(it) }
+                refreshRoomSessionUsage(updatedRoom)
                 history.join()
                 if (seq == roomOpenSeq) onOpened?.invoke()
                 subscribeScope(room.roomId)
@@ -5542,6 +5616,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             author = author,
             at = at,
             connectionId = data["connectionId"]?.jsonPrimitive?.contentOrNull,
+            compactionId = data["compactionId"]?.jsonPrimitive?.contentOrNull,
+            compactionSource = data["source"]?.jsonPrimitive?.contentOrNull,
+            processError = data["error"]?.jsonPrimitive?.contentOrNull,
         )
 
     // 持久化 author 为 "名字 (来源)"，live 项用房内成员名，两者视为同一作者
@@ -6999,6 +7076,84 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun startHistoryExport(uri: Uri, request: HistoryExportRequest) {
+        if (historyExport?.status == "running") return
+        historyExportJob?.cancel()
+        val generation = ++historyExportSeq
+        historyExport = HistoryExportProgress(fileName = request.fileName)
+        historyExportJob = viewModelScope.launch {
+            try {
+                withContext(Dispatchers.IO) {
+                    val os = getApplication<Application>().contentResolver.openOutputStream(uri, "wt")
+                        ?: throw Exception(stringsFor(lang).cannotOpenStream)
+                    OutputStreamWriter(os, Charsets.UTF_8).use { writer ->
+                        var afterId = 0L
+                        var afterAt: Long? = null
+                        var hasMore = true
+                        var entries = 0
+                        var pages = 0
+                        while (hasMore) {
+                            yield()
+                            val previousAfterId = afterId
+                            val previousAfterAt = afterAt
+                            val result = hubCall(if (request.scope == "room") "room.export" else "session.export", buildJsonObject {
+                                if (request.scope == "room") put("roomId", request.targetId) else put("sessionId", request.targetId)
+                                put("afterId", afterId)
+                                afterAt?.let { put("afterAt", it) }
+                                put("limit", 500)
+                                put("includeThought", request.includeThought)
+                                put("includeTool", request.includeTool)
+                                put("includeProcess", request.includeProcess)
+                                put("includeSystem", request.includeSystem)
+                                put("includeDrafts", true)
+                                put("redact", request.redact)
+                            })
+                            yield()
+                            val chunk = result["jsonl"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                            if (chunk.isNotEmpty()) {
+                                writer.write(chunk)
+                                writer.flush()
+                            }
+                            val pageCount = result["count"]?.jsonPrimitive?.intOrNull ?: 0
+                            entries += pageCount
+                            pages += 1
+                            afterId = result["nextAfterId"]?.jsonPrimitive?.longOrNull ?: afterId
+                            afterAt = result["nextAfterAt"]?.jsonPrimitive?.longOrNull ?: afterAt
+                            hasMore = result["hasMore"]?.jsonPrimitive?.booleanOrNull == true
+                            if (generation == historyExportSeq) historyExport = HistoryExportProgress(request.fileName, entries, pages)
+                            if (hasMore && (pageCount == 0 || (afterId == previousAfterId && afterAt == previousAfterAt))) {
+                                throw Exception(stringsFor(lang).exportNoProgress)
+                            }
+                        }
+                    }
+                }
+                if (generation == historyExportSeq) {
+                    val done = historyExport ?: HistoryExportProgress(request.fileName)
+                    historyExport = done.copy(status = "done")
+                }
+            } catch (e: CancellationException) {
+                if (generation == historyExportSeq) {
+                    val cur = historyExport ?: HistoryExportProgress(request.fileName)
+                    historyExport = cur.copy(status = "cancelled")
+                }
+                throw e
+            } catch (e: Exception) {
+                if (generation == historyExportSeq) {
+                    val cur = historyExport ?: HistoryExportProgress(request.fileName)
+                    historyExport = cur.copy(status = "error", error = e.message ?: e.javaClass.simpleName)
+                }
+            }
+        }
+    }
+
+    fun cancelHistoryExport() {
+        historyExportJob?.cancel()
+    }
+
+    fun dismissHistoryExport() {
+        if (historyExport?.status != "running") historyExport = null
+    }
+
     fun saveDownloadToUri(uri: Uri, request: DownloadRequest) {
         viewModelScope.launch {
             val S = stringsFor(lang)
@@ -7394,6 +7549,39 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val sid = p["sessionId"]!!.jsonPrimitive.content
                 val u = p["usage"] as? JsonObject ?: return
                 sessionUsage[sid] = parseContextUsage(u)
+            }
+            "session.compaction" -> {
+                val p = obj["params"]!!.jsonObject
+                val sid = p["sessionId"]?.jsonPrimitive?.contentOrNull ?: return
+                val status = p["status"]?.jsonPrimitive?.contentOrNull.orEmpty()
+                val terminal = p["terminal"]?.jsonPrimitive?.booleanOrNull == true
+                val inferred = p["inferred"]?.jsonPrimitive?.booleanOrNull == true
+                if (status == "in_progress" && !terminal) {
+                    sessionCompactions[sid] = CompactionLiveState(
+                        compactionId = p["compactionId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        status = status,
+                        source = p["source"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        error = p["error"]?.jsonPrimitive?.contentOrNull,
+                        at = System.currentTimeMillis(),
+                    )
+                } else if (inferred) {
+                    val live = CompactionLiveState(
+                        compactionId = p["compactionId"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        status = status,
+                        source = p["source"]?.jsonPrimitive?.contentOrNull.orEmpty(),
+                        inferred = true,
+                        error = p["error"]?.jsonPrimitive?.contentOrNull,
+                        at = System.currentTimeMillis(),
+                        expiresAt = System.currentTimeMillis() + 60_000,
+                    )
+                    sessionCompactions[sid] = live
+                    viewModelScope.launch {
+                        delay(60_000)
+                        if (sessionCompactions[sid] == live) sessionCompactions.remove(sid)
+                    }
+                } else if (terminal || status in setOf("completed", "failed", "cancelled")) {
+                    sessionCompactions.remove(sid)
+                }
             }
             "prompt.done" -> {
                 val p = obj["params"]!!.jsonObject
