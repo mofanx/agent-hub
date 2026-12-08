@@ -707,6 +707,7 @@ interface Strings {
     val missionOwnerLabel: String
     val backToMission: String
     val missionNavUnavailable: String
+    val missionNavAnchorMissing: String
     val missionNavMissingFlow: String
     val missionNavNoFlow: String
     val missionSnapshotTag: String
@@ -1460,6 +1461,7 @@ object ZhStrings : Strings {
     override val missionOwnerLabel = "所属工单"
     override val backToMission = "返回工单"
     override val missionNavUnavailable = "工单所属房间不可用"
+    override val missionNavAnchorMissing = "未找到工单锚卡（可能已删除）"
     override val missionNavMissingFlow = "找不到该次执行的过程卡（批次可能已变化）"
     override val missionNavNoFlow = "此执行没有任务编排卡，可查看关联时间段消息"
     override val missionSnapshotTag = "导航快照"
@@ -2213,6 +2215,7 @@ object EnStrings : Strings {
     override val missionOwnerLabel = "Mission"
     override val backToMission = "Back to mission"
     override val missionNavUnavailable = "The mission's room is unavailable"
+    override val missionNavAnchorMissing = "Mission anchor card not found (may be deleted)"
     override val missionNavMissingFlow = "Can't find this run's flow card (the batch may have changed)"
     override val missionNavNoFlow = "This run has no orchestration card; see messages around that time"
     override val missionSnapshotTag = "Navigation snapshot"

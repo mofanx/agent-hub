@@ -538,23 +538,53 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
         if (index >= 0) listState.scrollToItem(index) else vm.attentionNavError = "gone"
         vm.attentionRequestId = null
     }
-    LaunchedEffect(sessionKey, vm.attentionMissionId, messages.size) {
+    // attention 深链定位：与 openMission 同构——深历史自动翻页，穷尽诚实提示。
+    // keys 含 historyLoading/historyHasMore：翻页完成（loading 翻转）即重启重试，
+    // 消除「空尾页 messages.size 不变→effect 永不重试」的悬挂
+    LaunchedEffect(sessionKey, vm.attentionMissionId, messages.size, vm.historyLoading, vm.historyHasMore) {
         val mid = vm.attentionMissionId ?: return@LaunchedEffect
+        // 守卫：工单明确属于其他房时不在本房翻页（切房错 scope 防护，对称 desktop）；
+        // mission 不在列表（未同步/已删）不拦截——交原逻辑翻页或穷尽提示
+        vm.missions.find { it.id == mid }?.let { mission ->
+            if (mission.roomId != vm.currentRoom?.roomId) return@LaunchedEffect
+        }
         val index = messages.indexOfFirst { message ->
             ((message as? ChatListItem.Other)?.item as? ChatItem.Mission)?.missionId == mid
         }
-        // 历史无锚工单：静默容错（已开房，锚卡深历史未加载时跳过）
-        if (index >= 0) listState.scrollToItem(index)
-        vm.attentionMissionId = null
+        if (index >= 0) {
+            listState.scrollToItem(index)
+            vm.attentionMissionId = null
+        } else if (!vm.historyLoading && messages.isNotEmpty()) {
+            if (vm.historyHasMore) {
+                vm.loadMoreHistory()
+            } else {
+                vm.attentionMissionId = null
+                vm.missionNavMessage = "anchor-missing"
+            }
+        }
     }
-    // 返回工单条/openMission：滚动定位房史锚卡（融合卡）
-    LaunchedEffect(sessionKey, vm.missionFocusId, messages.size) {
+    // 返回工单条/openMission：滚动定位房史锚卡（融合卡）。
+    // 深历史兜底：锚卡未进当前页时自动翻页加载（messages 增长后本 effect 重试），
+    // 历史穷尽仍无卡（工单删除/锚卡缺失）则诚实提示并清除 focusId——不再静默失败
+    LaunchedEffect(sessionKey, vm.missionFocusId, messages.size, vm.historyLoading, vm.historyHasMore) {
         val mid = vm.missionFocusId ?: return@LaunchedEffect
+        vm.missions.find { it.id == mid }?.let { mission ->
+            if (mission.roomId != vm.currentRoom?.roomId) return@LaunchedEffect
+        }
         val index = messages.indexOfFirst { message ->
             ((message as? ChatListItem.Other)?.item as? ChatItem.Mission)?.missionId == mid
         }
-        if (index >= 0) listState.scrollToItem(index)
-        vm.missionFocusId = null
+        if (index >= 0) {
+            listState.scrollToItem(index)
+            vm.missionFocusId = null
+        } else if (!vm.historyLoading && messages.isNotEmpty()) {
+            if (vm.historyHasMore) {
+                vm.loadMoreHistory()
+            } else {
+                vm.missionFocusId = null
+                vm.missionNavMessage = "anchor-missing"
+            }
+        }
     }
     val isAtTop by remember { derivedStateOf { messages.isNotEmpty() && listState.firstVisibleItemIndex >= messages.lastIndex - 2 } }
 
@@ -1281,9 +1311,12 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                 ) {
                     val navMissionBound = navTarget?.missionId?.takeIf { it.isNotEmpty() }
                         ?.let { id -> vm.missions.any { it.id == id } } == true
-                    if (isRoom && navTarget != null && navTarget.roomId == vm.currentRoom?.roomId && !navMissionBound) {
+                    // navActive 判定 flow 导航区块；missionNavMessage（unavailable/anchor-missing）
+                    // 独立开门——openMission 主路径不设 navTarget，原先提示写进了永不渲染的区块
+                    val navActive = navTarget != null && navTarget.roomId == vm.currentRoom?.roomId && !navMissionBound
+                    if (isRoom && (navActive || vm.missionNavMessage != null)) {
                         item(key = "mission-nav") {
-                            when {
+                            if (navActive && navTarget != null) when {
                                 navTarget.flowId == null -> Text(
                                     S.missionNavNoFlow,
                                     Modifier.padding(vertical = 2.dp),
@@ -1327,9 +1360,14 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 else -> {}
                             }
                             vm.missionNavMessage?.let { code ->
-                                if (code == "unavailable") {
+                                val text = when (code) {
+                                    "unavailable" -> S.missionNavUnavailable
+                                    "anchor-missing" -> S.missionNavAnchorMissing
+                                    else -> null
+                                }
+                                text?.let {
                                     Text(
-                                        S.missionNavUnavailable,
+                                        it,
                                         Modifier.padding(vertical = 2.dp),
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.error,

@@ -684,7 +684,9 @@ export function ChatScreen() {
     el.classList.add("flow-card-flash");
     setTimeout(() => el.classList.remove("flow-card-flash"), 1600);
   }, [navTarget?.nonce, hasExactFlow, navTick, store.currentRoom?.roomId]);
-  // openMission 定位：focusId 指向本房工单锚卡时滚动到卡并闪一下；卡未加载（历史分页）则保留 focusId 等 chatItems 再试
+  // openMission 定位：focusId 指向本房工单锚卡时滚动到卡并闪一下。
+  // 深历史兜底：锚卡未进当前页时自动翻页加载（chatItems 增长后本 effect 重试），
+  // 历史穷尽仍无卡（工单删除/锚卡缺失）则诚实提示并清除 focusId——不再静默悬挂
   const focusMissionId = store.missionFocusId;
   useEffect(() => {
     if (!focusMissionId || !store.currentRoom) return;
@@ -692,12 +694,25 @@ export function ChatScreen() {
     if (!m || m.roomId !== store.currentRoom.roomId) return;
     const root = messagesRef.current;
     const el = root?.querySelector<HTMLElement>(`[data-mission-id="${CSS.escape(focusMissionId)}"]`);
-    if (!el) return;
-    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (!el) {
+      if (!store.historyLoading && store.chatItems.length > 0) {
+        if (store.historyHasMore) {
+          void store.loadMoreHistory("room.history", "roomId", store.currentRoom.roomId);
+        } else {
+          store.openMissionClear();
+          useHubStore.setState({ connectError: stringsFor(store.lang).missionNavAnchorMissing });
+        }
+      }
+      return;
+    }
+    // 解除贴底跟随再跳转：smooth 动画期间 scroll 事件会把 stickyBottom 重置回 true，
+    // followBottom（chatItems/resize 触发）随即碾压定位滚动——instant 一跳到位稳定脱离底部
+    stickyBottomRef.current = false;
+    el.scrollIntoView({ behavior: "auto", block: "center" });
     el.classList.add("flow-card-flash");
     setTimeout(() => el.classList.remove("flow-card-flash"), 1600);
     store.openMissionClear();
-  }, [focusMissionId, store.currentRoom?.roomId, store.chatItems.length, store.missions, store]);
+  }, [focusMissionId, store.currentRoom?.roomId, store.chatItems.length, store.missions, store.historyLoading, store.historyHasMore, store]);
   const navSnapshot: Extract<ChatItem, { kind: "flow" }> | null =
     navSnapOk
       ? { kind: "flow", flowId: navSnapRaw!.flowId!, snapshot: navSnapRaw as never, author: "" } as Extract<ChatItem, { kind: "flow" }>

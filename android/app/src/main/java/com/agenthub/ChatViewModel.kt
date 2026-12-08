@@ -4418,6 +4418,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         PerfTrace.mark("open.start", "scope=session:${session.sessionId} offline=${session.offline}")
         roomOpenSeq++
         missionExecutionTarget = null
+        missionNavMessage = null
         if (session.offline && !readOnly) {
             val seq = roomOpenSeq
             viewModelScope.launch {
@@ -4482,6 +4483,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         PerfTrace.mark("open.start", "scope=room:${room.roomId}")
         val seq = ++roomOpenSeq
         if (!readOnly) missionExecutionTarget = null
+        missionNavMessage = null
         viewModelScope.launch {
             connectError = null
             try {
@@ -5766,7 +5768,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (historyLoading || !historyHasMore) return
         val scopeKeyNow = scopeKey() ?: return
         val cursorKey = if (anchorScopeKey == scopeKeyNow) "anchor:$scopeKeyNow" else scopeKeyNow
-        val cursor = historyPageCursors[cursorKey] ?: return
+        // 游标缺失 fallback：从当前列表最旧历史条目重推（缓存恢复边缘/空页清游标后
+        // 游标丢失而 hasMore 仍为 true，原静默 return 会让翻页调用方无限空转悬挂）；
+        // 列表也推不出（全为 live 未入库条目）则诚实视作穷尽，避免无反馈死循环
+        val cursor = historyPageCursors[cursorKey] ?: run {
+            var bestAt = Long.MAX_VALUE
+            var bestId = Long.MAX_VALUE
+            chatItems.forEach { item ->
+                val hid = historyIdOf(item) ?: return@forEach
+                if (item.at < bestAt || (item.at == bestAt && hid < bestId)) { bestAt = item.at; bestId = hid }
+            }
+            if (bestAt != Long.MAX_VALUE) (bestAt to bestId).also { historyPageCursors[cursorKey] = it } else null
+        } ?: run { historyHasMore = false; return }
         val beforeAt = cursor.first
         val beforeId = cursor.second
         if (beforeAt == 0L) return

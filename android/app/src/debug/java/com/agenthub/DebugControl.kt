@@ -126,9 +126,24 @@ class DebugControl : BroadcastReceiver() {
                 val rid = intent.getStringExtra("roomId") ?: ""
                 val room = vm.rooms.find { it.roomId == rid || it.name == rid }
                 if (room == null) { Log.w(TAG, """{"error":"room_not_found","roomId":"$rid"}"""); return }
-                vm.openRoom(room, readOnly = false)
-                log(buildJsonObject { put("opened", room.roomId) })
+                val ro = intent.getBooleanExtra("readOnly", false)
+                vm.openRoom(room, readOnly = ro)
+                log(buildJsonObject { put("opened", room.roomId); put("readOnly", ro) })
             }
+            "open_mission" -> {
+                val mid = intent.getStringExtra("missionId") ?: ""
+                vm.openMission(mid)
+                log(buildJsonObject { put("openMission", mid) })
+            }
+            "navstate" -> log(buildJsonObject {
+                put("missionFocusId", vm.missionFocusId ?: "")
+                put("attentionMissionId", vm.attentionMissionId ?: "")
+                put("missionNavMessage", vm.missionNavMessage ?: "")
+                put("historyLoading", vm.historyLoading)
+                put("historyHasMore", vm.historyHasMore)
+                put("chatSize", vm.chatListItems.value.size)
+                put("roomId", vm.currentRoom?.roomId ?: "")
+            })
             "switch_profile" -> {
                 val addr = intent.getStringExtra("address") ?: ""
                 val p = vm.profiles.find { it.address == addr || it.address.contains(addr) }
