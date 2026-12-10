@@ -730,15 +730,16 @@ export interface Strings {
   missionFilterAcceptance: string;
   missionFilterClosed: string;
   missionNew: string;
-  missionDraftCard: string;
   missionDraftRoomActive: string;
   missionDraftStale: string;
+  missionAlreadyExists: string;
+  missionCleanupTitle: string;
+  missionClose: string;
+  missionCloseAll: string;
+  missionCloseAllConfirm: string;
   promoteToMission: string;
   promoteDraftPrompt: string;
   promoteBoundExisting: string;
-  missionCreateAndStart: string;
-  missionDismissDraft: string;
-  missionCreatedOk: string;
   missionDelete: string;
   missionDeleteConfirm: string;
   missionDeleteActiveHint: string;
@@ -769,14 +770,12 @@ export interface Strings {
   missionReviewPass: string;
   missionReviewFail: string;
   missionReviewUnverified: string;
-  missionAccept: string;
   missionRework: string;
   missionReworkNote: string;
   missionSupplement: string;
   missionSupplementHint: string;
   missionAnchorProgress: string;
   more: string;
-  missionNoteOptional: string;
   missionReworkChipWrong: string;
   missionReworkChipMissing: string;
   missionReworkChipOfftrack: string;
@@ -1473,7 +1472,7 @@ const zh: Strings = {
   quotaWeek: "本周已用",
   devinQuotaLabel: "Devin 用量",
   quotaResetFmt: "重置 %s",
-  missionSection: "目标工作单",
+  missionSection: "目标执行",
   missionOwnerLabel: "所属工单",
   backToMission: "返回工单",
   missionNavUnavailable: "工单所属房间不可用",
@@ -1509,10 +1508,10 @@ const zh: Strings = {
   missionRiskNotice: "任务边界仅为约定，不等于后端强制隔离；停止不回滚已发生的修改。",
   missionViewRoom: "查看过程",
   missionHistory: "历史",
-  missionAwaitingHint: "执行已结束，等待你人工验收",
+  missionAwaitingHint: "执行已结束；可查看结果或返工",
   missionStatusDraft: "草稿",
   missionStatusRunning: "执行中",
-  missionStatusAwaitingAcceptance: "待验收",
+  missionStatusAwaitingAcceptance: "待处理",
   missionStatusFailed: "失败",
   missionStatusClosed: "已结束",
   missionReason: "原因",
@@ -1528,30 +1527,31 @@ const zh: Strings = {
   missionReasonInterruptedRestart: "被服务重启中断",
   missionReasonClosedForRework: "已关闭并转返工",
   missionDrivenTag: "工单驱动",
-  missionOpenTitle: "查看工单",
-  missionAutoCard: "目标工单（自动创建）",
-  missionAutoCreating: "正在自动创建并启动…",
-  missionAutoStarted: "已创建并启动",
-  missionAutoFailed: "自动创建失败",
+  missionOpenTitle: "查看进度/证据",
+  missionAutoCard: "目标工单（自动执行）",
+  missionAutoCreating: "正在创建；创建后会自动开始执行…",
+  missionAutoStarted: "已创建并自动开始执行；可随时停止或补充",
+  missionAutoFailed: "自动创建或启动失败；请查看时间线详情",
   missionCriteriaShort: "验收标准",
   missionFilterAll: "全部",
   missionFilterActive: "执行中",
-  missionFilterAcceptance: "待验收",
+  missionFilterAcceptance: "待处理",
   missionFilterClosed: "已结束",
   missionNew: "新建目标",
-  missionDraftCard: "工单草稿（可编辑后确认）",
-  missionDraftRoomActive: "当前房间已有进行中的工单，请先查看或关闭该工单",
-  missionDraftStale: "这是历史草稿，已禁止创建；请以最新草稿为准",
+  missionDraftRoomActive: "当前已有进行中的工单；此草稿未重复创建，可查看或停止当前执行",
+  missionDraftStale: "这是历史草稿，不会自动创建；请以最新草稿为准",
+  missionAlreadyExists: "已存在相同合同的工单；已定位到现有执行",
+  missionCleanupTitle: "工单清理",
+  missionClose: "关闭",
+  missionCloseAll: "全部关闭",
+  missionCloseAllConfirm: "确认关闭该房间全部 %d 个未结束工单？执行中的任务会尽力取消。",
   promoteToMission: "升级为目标",
-  promoteDraftPrompt: "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。",
+  promoteDraftPrompt: "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。工单创建后会自动开始执行，用户可随时停止或补充，不要要求用户点击确认。",
   promoteBoundExisting: "该会话已绑定进行中的目标工单",
-  missionCreateAndStart: "创建并启动",
-  missionDismissDraft: "忽略",
-  missionCreatedOk: "工单已创建",
   missionDelete: "删除",
   missionDeleteConfirm: "确认删除该目标工单？验收记录与轨迹将一并清除，不可恢复。",
   missionDeleteActiveHint: "该工单仍在执行中，删除将先停止在途任务。",
-  missionDeleteBlocked: "当前状态不能直接删除，请先停止或完成验收。",
+  missionDeleteBlocked: "当前状态不能直接删除，请先关闭或返工。",
   missionFieldOutput: "输出",
   missionFieldDiff: "变更 diff",
   missionFieldBaseline: "基线",
@@ -1578,14 +1578,12 @@ const zh: Strings = {
   missionReviewPass: "通过",
   missionReviewFail: "不通过",
   missionReviewUnverified: "未核对",
-  missionAccept: "确认验收",
   missionRework: "返工",
   missionReworkNote: "返工原因（必填）",
   missionSupplement: "补充说明",
   missionSupplementHint: "补充已记录，当前在途执行不保证采纳；需要时停止后返工。",
   missionAnchorProgress: "%d 项验收标准",
   more: "更多",
-  missionNoteOptional: "附言（可选）",
   missionReworkChipWrong: "结果不对",
   missionReworkChipMissing: "缺验证",
   missionReworkChipOfftrack: "方向偏",
@@ -2282,7 +2280,7 @@ const en: Strings = {
   quotaWeek: "This week",
   devinQuotaLabel: "Devin usage",
   quotaResetFmt: "Resets %s",
-  missionSection: "Task missions",
+  missionSection: "Goal run",
   missionOwnerLabel: "Mission",
   backToMission: "Back to mission",
   missionNavUnavailable: "The mission's room is unavailable",
@@ -2318,10 +2316,10 @@ const en: Strings = {
   missionRiskNotice: "Task boundaries are a contract, not backend-enforced isolation; stopping does not roll back changes already made.",
   missionViewRoom: "View progress",
   missionHistory: "History",
-  missionAwaitingHint: "Execution finished, awaiting your manual acceptance",
+  missionAwaitingHint: "Execution finished; review the result or rework it",
   missionStatusDraft: "Draft",
   missionStatusRunning: "Running",
-  missionStatusAwaitingAcceptance: "Awaiting acceptance",
+  missionStatusAwaitingAcceptance: "Needs attention",
   missionStatusFailed: "Failed",
   missionStatusClosed: "Closed",
   missionReason: "Reason",
@@ -2337,30 +2335,31 @@ const en: Strings = {
   missionReasonInterruptedRestart: "Interrupted by hub restart",
   missionReasonClosedForRework: "Closed for rework",
   missionDrivenTag: "Mission-driven",
-  missionOpenTitle: "Open mission",
-  missionAutoCard: "Goal mission (auto)",
-  missionAutoCreating: "Creating and starting…",
-  missionAutoStarted: "Created and started",
-  missionAutoFailed: "Auto-create failed",
+  missionOpenTitle: "View progress/evidence",
+  missionAutoCard: "Goal mission (auto-run)",
+  missionAutoCreating: "Creating; execution will start automatically…",
+  missionAutoStarted: "Created and started automatically; you can stop or supplement it anytime",
+  missionAutoFailed: "Automatic creation or start failed; see the timeline for details",
   missionCriteriaShort: "Acceptance criteria",
   missionFilterAll: "All",
   missionFilterActive: "Active",
-  missionFilterAcceptance: "To accept",
+  missionFilterAcceptance: "Needs attention",
   missionFilterClosed: "Closed",
   missionNew: "New mission",
-  missionDraftCard: "Mission draft (edit, then confirm)",
-  missionDraftRoomActive: "This room already has an open mission. Open or close it before creating another.",
-  missionDraftStale: "This is an older draft. Creation is disabled; use the latest draft.",
+  missionDraftRoomActive: "A mission is already running; this draft was not duplicated. View or stop the current run.",
+  missionDraftStale: "This is an older draft and will not be created automatically; use the latest draft.",
+  missionAlreadyExists: "A mission with the same contract already exists; the existing run is linked.",
+  missionCleanupTitle: "Mission cleanup",
+  missionClose: "Close",
+  missionCloseAll: "Close all",
+  missionCloseAllConfirm: "Close all %d unfinished missions in this room? In-flight work will be cancelled best-effort.",
   promoteToMission: "Promote to goal",
-  promoteDraftPrompt: "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3).",
+  promoteDraftPrompt: "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3). Created missions start automatically; the user can stop or supplement them anytime, so do not ask for click confirmation.",
   promoteBoundExisting: "This session already has an active mission",
-  missionCreateAndStart: "Create & start",
-  missionDismissDraft: "Dismiss",
-  missionCreatedOk: "Mission created",
   missionDelete: "Delete",
   missionDeleteConfirm: "Delete this mission? Acceptance records and history will be removed and cannot be recovered.",
   missionDeleteActiveHint: "This mission is still running — deleting will stop in-flight work first.",
-  missionDeleteBlocked: "This mission cannot be deleted in its current state. Stop it or finish acceptance first.",
+  missionDeleteBlocked: "This mission cannot be deleted in its current state. Close or rework it first.",
   missionFieldOutput: "Output",
   missionFieldDiff: "Diff",
   missionFieldBaseline: "Baseline",
@@ -2387,14 +2386,12 @@ const en: Strings = {
   missionReviewPass: "Pass",
   missionReviewFail: "Fail",
   missionReviewUnverified: "Unverified",
-  missionAccept: "Accept",
   missionRework: "Rework",
   missionReworkNote: "Rework reason (required)",
   missionSupplement: "Add supplement",
   missionSupplementHint: "Supplement recorded; in-flight execution is not guaranteed to adopt it — stop and rework if needed.",
   missionAnchorProgress: "%d criteria",
   more: "More",
-  missionNoteOptional: "Note (optional)",
   missionReworkChipWrong: "Wrong result",
   missionReworkChipMissing: "Missing evidence",
   missionReworkChipOfftrack: "Off track",

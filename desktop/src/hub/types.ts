@@ -710,6 +710,7 @@ export interface MissionInfo {
   maxAutoRetries: number;
   autoRetryCount: number;
   revision: number;
+  alreadyExists?: boolean;
 }
 
 export interface DecisionInfo {

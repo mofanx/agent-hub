@@ -2651,7 +2651,7 @@ const ChatMessage = memo(function ChatMessage({
                 )}
               </>
             )}
-            <MissionDraftCards text={item.text} sourceId={item.historyId ? `history:${item.historyId}` : undefined} actionable={missionDraftActionable} />
+            <MissionDraftCards text={item.text} sourceId={item.historyId ? `history:${item.historyId}` : undefined} actionable={missionDraftActionable} at={item.at} />
             {usageText}
           </div>
           {menuEl}
@@ -3522,7 +3522,7 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
     flow: s.flow && s.missions.some((m) => m.id === item.missionId && m.flowId === s.flow?.flowId) ? s.flow : null,
     rooms: s.rooms, currentRoom: s.currentRoom, missionError: s.missionError, client: s.client,
     fetchMission: s.fetchMission, startMission: s.startMission, retryMission: s.retryMission,
-    stopMission: s.stopMission, acceptMission: s.acceptMission, reworkMission: s.reworkMission,
+    stopMission: s.stopMission, reworkMission: s.reworkMission,
     supplementMission: s.supplementMission, deleteMission: s.deleteMission,
     createMissionSchedule: s.createMissionSchedule, cancelFlow: s.cancelFlow,
   })));
@@ -3563,8 +3563,6 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const [flowOpenChoice, setFlowOpenChoice] = useState<boolean | null>(null);
   const flowOpen = flowOpenChoice ?? status === "active";
   const [closedOpen, setClosedOpen] = useState(false);
-  const [showNote, setShowNote] = useState(false);
-  const [note, setNote] = useState("");
   const [showRework, setShowRework] = useState(false);
   const [reworkNote, setReworkNote] = useState("");
   const [showSupp, setShowSupp] = useState(false);
@@ -3574,7 +3572,6 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
   const [schedAuto, setSchedAuto] = useState(false);
   const [showMore, setShowMore] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [cardError, setCardError] = useState<string | null>(null);
   const canAct = live != null;
   const run = async (f: () => Promise<unknown>) => {
     setBusy(true);
@@ -3680,30 +3677,9 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
         </>
       )}
       <div className="decision-options">
-        {status === "review" && (
-          <>
-            <button
-              className="primary tiny"
-              disabled={!canAct || busy}
-              onClick={() => void run(async () => {
-                const ok = await store.acceptMission(item.missionId, note.trim());
-                setCardError(ok ? null : store.missionError);
-              })}
-            >
-              {S.missionAccept}
-            </button>
-            <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework((v) => !v)}>
-              {S.missionRework}
-            </button>
-          </>
-        )}
-        {status === "draft" && (
-          <button
-            className="primary tiny"
-            disabled={!canAct || busy}
-            onClick={() => { if (confirm(`${S.missionStartConfirm}\n\n${goal}\n${S.missionRiskNotice}`)) void run(() => store.startMission(item.missionId)); }}
-          >
-            {S.missionStart}
+        {(status === "review" || status === "closed") && (
+          <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework((v) => !v)}>
+            {S.missionRework}
           </button>
         )}
         {status === "active" && (
@@ -3727,14 +3703,6 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
         )}
         <button className="secondary tiny" disabled={!canAct && status !== "closed"} onClick={() => setShowMore((v) => !v)}>{S.more}</button>
       </div>
-      {status === "review" && showNote && (
-        <input
-          className="decision-note"
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder={S.missionNoteOptional}
-        />
-      )}
       {status === "active" && showSupp && (
         <div className="decision-context">
           <input
@@ -3785,18 +3753,19 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
       )}
       {showMore && (
         <div className="decision-options">
-          {status === "review" && !showNote && (
-            <button className="secondary tiny" onClick={() => setShowNote(true)}>{S.missionNoteOptional}</button>
-          )}
           {status === "draft" && (
-            <button className="secondary tiny" disabled={!canAct} onClick={() => setSchedOpen(true)}>
-              {S.missionSchedule}
-            </button>
-          )}
-          {status === "closed" && (
-            <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework(true)}>
-              {S.missionRework}
-            </button>
+            <>
+              <button
+                className="secondary tiny"
+                disabled={!canAct || busy}
+                onClick={() => { if (confirm(`${S.missionStartConfirm}\n\n${goal}\n${S.missionRiskNotice}`)) void run(() => store.startMission(item.missionId)); }}
+              >
+                {S.missionStart}
+              </button>
+              <button className="secondary tiny" disabled={!canAct} onClick={() => setSchedOpen(true)}>
+                {S.missionSchedule}
+              </button>
+            </>
           )}
           {status === "review" && (
             <button className="secondary tiny" disabled={!canAct || busy} onClick={() => { if (confirm(S.missionStopConfirm)) void run(() => store.stopMission(item.missionId)); }}>
@@ -3817,7 +3786,6 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           </button>
         </div>
       )}
-      {cardError && <div className="mission-error">{cardError}</div>}
       {showRework && (status === "review" || status === "closed") && (
         <div className="decision-context">
           <div className="decision-options">

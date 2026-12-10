@@ -572,6 +572,11 @@
   gap: 0.4rem;
 }
 
+.mission-cleanup summary {
+  cursor: pointer;
+  user-select: none;
+}
+
 .home-recent {
   display: flex;
   flex-direction: column;

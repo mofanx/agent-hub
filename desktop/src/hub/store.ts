@@ -373,9 +373,9 @@ interface Actions {
   promoteToMission(): void;
   startMission(id: string): Promise<void>;
   stopMission(id: string): Promise<void>;
+  closeAllMissions(roomId: string): Promise<string[] | null>;
   deleteMission(id: string, force?: boolean): Promise<boolean>;
   fetchMission(id: string): Promise<MissionInfo | null>;
-  acceptMission(id: string, note: string): Promise<boolean>;
   reworkMission(id: string, note: string): Promise<MissionInfo | null>;
   updateMissionContract(id: string, input: MissionCreateInput): Promise<MissionInfo | null>;
   supplementMission(id: string, text: string): Promise<boolean>;
@@ -2758,6 +2758,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       maxAutoRetries: typeof o.maxAutoRetries === "number" ? o.maxAutoRetries : 0,
       autoRetryCount: typeof o.autoRetryCount === "number" ? o.autoRetryCount : 0,
       revision: typeof o.revision === "number" ? o.revision : 0,
+      alreadyExists: o.alreadyExists === true,
     };
   };
 
@@ -5558,7 +5559,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
           ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
         });
         if (get().client !== client) return null;
-        const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
+        const rawMission = (resp.mission as Record<string, unknown>) ?? {};
+        const mission = parseMission({ ...rawMission, alreadyExists: resp.alreadyExists === true || rawMission.alreadyExists === true });
         set({ missions: upsertMission(get().missions, mission), missionError: null });
         return mission;
       } catch (e) {
@@ -5583,7 +5585,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
           ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
         });
         if (get().client !== client) return null;
-        const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
+        const rawMission = (resp.mission as Record<string, unknown>) ?? {};
+        const mission = parseMission({ ...rawMission, alreadyExists: resp.alreadyExists === true || rawMission.alreadyExists === true });
         set({ missions: upsertMission(get().missions, mission), missionError: null });
         // promote 建了绑定房——补拉 room.list，避免新房要等下一次全量刷新
         void client.call("room.list", {}, 30000).then((rl) => {
@@ -5606,7 +5609,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (!sess) return;
       const S = stringsFor(get().lang);
       if (get().missions.some((m) => m.boundSessionId === sess.sessionId &&
-          m.status !== "closed")) {
+          m.status === "active")) {
         set({ chatItems: [...get().chatItems, { kind: "system", at: Date.now(), text: S.promoteBoundExisting, author: "" }] });
         return;
       }
@@ -5666,6 +5669,26 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
+    closeAllMissions: async (roomId: string) => {
+      const client = get().client;
+      if (!client || !client.isConnected) return null;
+      try {
+        const resp = await client.call("mission.closeAll", { roomId });
+        if (get().client !== client) return null;
+        const closed = Array.isArray(resp.closed) ? resp.closed.map((x) => String(x)) : [];
+        const closedSet = new Set(closed);
+        set({
+          missions: get().missions.map((m) => closedSet.has(m.id) ? { ...m, status: "closed" } : m),
+          missionError: null,
+        });
+        void get().refreshMissions();
+        return closed;
+      } catch (e) {
+        if (get().client === client) set({ missionError: String(e) });
+        return null;
+      }
+    },
+
     fetchMission: async (id) => {
       const client = get().client;
       if (!client || !client.isConnected) return null;
@@ -5677,21 +5700,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
         return mission;
       } catch {
         return null;
-      }
-    },
-
-    acceptMission: async (id, note) => {
-      const client = get().client;
-      if (!client || !client.isConnected) return false;
-      try {
-        const resp = await client.call("mission.accept", { id, note });
-        if (get().client !== client) return false;
-        const mission = parseMission((resp.mission as Record<string, unknown>) ?? {});
-        set({ missions: upsertMission(get().missions, mission), missionError: null });
-        return true;
-      } catch (e) {
-        if (get().client === client) set({ missionError: String(e) });
-        return false;
       }
     },
 
