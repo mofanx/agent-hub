@@ -70,6 +70,7 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
 
     LaunchedEffect(Unit) {
         vm.refreshAll()
+        vm.refreshBypass()
     }
 
     BackHandler {
@@ -136,6 +137,36 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 shape = SegmentedButtonDefaults.itemShape(index = i, count = 2),
                             ) { Text(label) }
                         }
+                    }
+                }
+            }
+            // bypass hub 端状态远程开关：语义同构桌面——null 未查询/查询失败退化无态按钮
+            Card(
+                Modifier.fillMaxWidth().padding(vertical = 6.dp),
+                shape = RoundedCornerShape(20.dp),
+                colors = CardDefaults.cardColors(
+                    containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+                ),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text(S.bypassSection, style = MaterialTheme.typography.titleSmall)
+                    Text(
+                        S.bypassDesc,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                        modifier = Modifier.padding(top = 4.dp),
+                    )
+                    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 8.dp)) {
+                        SegmentedButton(
+                            selected = vm.bypassState == true,
+                            onClick = { vm.toggleBypass("on") },
+                            shape = SegmentedButtonDefaults.itemShape(index = 0, count = 2),
+                        ) { Text(S.onLabel) }
+                        SegmentedButton(
+                            selected = vm.bypassState == false,
+                            onClick = { vm.toggleBypass("off") },
+                            shape = SegmentedButtonDefaults.itemShape(index = 1, count = 2),
+                        ) { Text(S.offLabel) }
                     }
                 }
             }

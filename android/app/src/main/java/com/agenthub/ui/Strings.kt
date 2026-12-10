@@ -221,6 +221,10 @@ interface Strings {
     val saveCommand: String
     val bypassEnabled: String
     val bypassDisabled: String
+    val bypassSection: String
+    val bypassDesc: String
+    val onLabel: String
+    val offLabel: String
     val keepAlive: String
     val keepAliveDesc: String
     val batteryOptimization: String
@@ -967,6 +971,10 @@ object ZhStrings : Strings {
     override val saveCommand = "保存当前输入为指令"
     override val bypassEnabled = "已开启工具审批自动通过"
     override val bypassDisabled = "已关闭工具审批自动通过"
+    override val bypassSection = "权限绕过"
+    override val bypassDesc = "开启后自动审批工具调用请求"
+    override val onLabel = "开启"
+    override val offLabel = "关闭"
     override val keepAlive = "后台保活"
     override val keepAliveDesc = "连接后由前台服务保持与 Hub 的长连接，息屏/切后台也能收到回复与审批通知。若通知仍不及时，请关闭电池优化并在系统设置中允许本应用自启动（小米/华为/OPPO 等需单独开启）。"
     override val batteryOptimization = "关闭电池优化"
@@ -1721,6 +1729,10 @@ object EnStrings : Strings {
     override val saveCommand = "Save current input as command"
     override val bypassEnabled = "Tool approval auto-allow enabled"
     override val bypassDisabled = "Tool approval auto-allow disabled"
+    override val bypassSection = "Permission bypass"
+    override val bypassDesc = "Auto-approve tool call requests when enabled"
+    override val onLabel = "On"
+    override val offLabel = "Off"
     override val keepAlive = "Background keep-alive"
     override val keepAliveDesc = "A foreground service keeps the connection to the Hub alive so you get reply and approval notifications even with the screen off. If notifications are still delayed, disable battery optimization and allow auto-start in system settings (required on Xiaomi/Huawei/OPPO etc.)."
     override val batteryOptimization = "Disable battery optimization"

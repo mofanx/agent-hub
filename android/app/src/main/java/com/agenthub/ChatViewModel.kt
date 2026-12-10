@@ -1709,6 +1709,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** hub 端 bypass 当前状态（null=未查询/查询失败），设置页据此渲染开关态——
+     *  bypass 是 hub 全局状态（permission-bypass.json 持久化），客户端仅作远程开关，语义同构桌面 */
+    var bypassState: Boolean? by mutableStateOf(null)
+        private set
+
+    fun refreshBypass() {
+        viewModelScope.launch {
+            try {
+                val result = hubCall("permission.bypass.get", buildJsonObject {})
+                bypassState = result["bypass"]?.jsonPrimitive?.content?.toBoolean() ?: false
+            } catch (_: Exception) {
+                // 旧版 hub 无此方法时保持 null，开关退化为无状态按钮
+                bypassState = null
+            }
+        }
+    }
+
     fun toggleBypass(arg: String? = null) {
         viewModelScope.launch {
             try {
@@ -1721,6 +1738,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (enabled != null) put("enabled", enabled)
                 })
                 val bypass = result["bypass"]?.jsonPrimitive?.content?.toBoolean() ?: false
+                bypassState = bypass
                 val S = stringsFor(lang)
                 chatItems.add(ChatItem.System(++itemSeq, if (bypass) S.bypassEnabled else S.bypassDisabled))
             } catch (e: Exception) {
