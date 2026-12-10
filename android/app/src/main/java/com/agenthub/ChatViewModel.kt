@@ -503,6 +503,7 @@ data class Mission(
     // 旧 Hub 不下发 revision 字段时为 false：此时 revision=0 是缺省值而非真实版本，
     // upsert 守卫不得据此吞掉更新
     val hasRevision: Boolean = false,
+    val alreadyExists: Boolean = false,
 )
 
 data class PendingDecision(
@@ -882,7 +883,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private val preparingScopes = mutableStateListOf<String>()
     private val deliveryFiles = mutableMapOf<String, List<Attachment>>()
     private val recoveryResetBase = mutableMapOf<String, Set<ChatItem>>()
-    private var anchorScopeKey: String? = null
+    /** 锚定浏览态信号：attention/工单深链/搜索命中进入历史位置时非空，回到最新清零；草稿卡据此抑制物化 */
+    var anchorScopeKey: String? by mutableStateOf(null)
+        private set
+    /** 锚定意图标记：open(anchorAt) 同步帧即置位，锚定提交/未提交/普通打开时清除——
+     *  深链第一帧起浏览抑制即真，不等 anchor RPC 返回（对照桌面同步 historySearchContext=anchorAt!=null） */
+    var pendingAnchorKey: String? by mutableStateOf(null)
+        private set
     private val historyMoreCache = mutableMapOf<String, Boolean>()
     private val historyPageCursors = mutableMapOf<String, Pair<Long, Long>>()
     private var historyViewSeq = 0L
@@ -3476,26 +3483,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun acceptMission(id: String, note: String, onDone: (Boolean) -> Unit = {}) {
-        viewModelScope.launch {
-            val gen = missionConnectionGeneration
-            try {
-                val result = hubCall("mission.accept", buildJsonObject {
-                    put("id", id)
-                    put("note", note)
-                })
-                if (gen != missionConnectionGeneration) return@launch
-                upsertMission(parseMission(result["mission"]!!.jsonObject))
-                missionError = null
-                onDone(true)
-            } catch (e: Exception) {
-                if (gen == missionConnectionGeneration) {
-                    missionError = e.message ?: e.toString()
-                    onDone(false)
-                }
-            }
-        }
-    }
 
     fun reworkMission(id: String, note: String, onDone: (Mission?) -> Unit = {}) {
         viewModelScope.launch {
@@ -3665,9 +3652,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     ownerSessionId?.let { put("ownerSessionId", it) }
                 })
                 if (gen != missionConnectionGeneration) return@launch
-                upsertMission(parseMission(result["mission"]!!.jsonObject))
+                val missionObj = JsonObject(result["mission"]!!.jsonObject.toMutableMap().apply {
+                    if ((result["alreadyExists"] as? JsonPrimitive)?.booleanOrNull == true) put("alreadyExists", JsonPrimitive(true))
+                })
+                val mission = parseMission(missionObj)
+                upsertMission(mission)
                 missionError = null
-                onDone(parseMission(result["mission"]!!.jsonObject))
+                onDone(mission)
             } catch (e: Exception) {
                 if (gen == missionConnectionGeneration) {
                     missionError = e.message ?: e.toString()
@@ -3678,11 +3669,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 会话升级工单入口：已绑活跃工单→提示去重；否则向会话发起起草 prompt，
-     *  成员输出 ```mission 块 → MissionDraftCard 确认时走 promoteMission（hub 幂等兜底） */
+     *  成员输出 ```mission 块 → MissionDraftCard 自动物化走 promoteMission（hub 幂等兜底） */
     fun promoteToMission() {
         val s = currentSession ?: return
         if (missions.any { it.boundSessionId == s.sessionId &&
-                it.status != "closed" }) {
+                it.status == "active" }) {
             Toast.makeText(getApplication(), stringsFor(lang).promoteBoundExisting, Toast.LENGTH_SHORT).show()
             return
         }
@@ -3692,8 +3683,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         sendPrompt(stringsFor(lang).promoteDraftPrompt)
     }
 
-    /** 起草回合结算：无 ```mission 块产出（或回合失败）时注入空模板草稿块，
-     *  MissionDraftCard 渲染为可编辑空卡——不静默跳过确认、也不谎称已起草 */
+    /** 起草回合结算：无 ```mission 块产出（或回合失败）时注入空模板草稿块留痕，
+     *  空模板因缺必填字段不物化也不渲染——不谎称已起草 */
     private fun settlePromoteDraft(sid: String, produced: Boolean) {
         if (pendingPromoteDraftSid != sid) return
         pendingPromoteDraftSid = null
@@ -3731,7 +3722,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     ownerSessionId?.let { put("ownerSessionId", it) }
                 })
                 if (gen != missionConnectionGeneration) return@launch
-                upsertMission(parseMission(result["mission"]!!.jsonObject))
+                val missionObj = JsonObject(result["mission"]!!.jsonObject.toMutableMap().apply {
+                    if ((result["alreadyExists"] as? JsonPrimitive)?.booleanOrNull == true) put("alreadyExists", JsonPrimitive(true))
+                })
+                val mission = parseMission(missionObj)
+                upsertMission(mission)
                 missionError = null
                 // promote 新建的 solo 房补进本地列表
                 (result["roomId"] as? JsonPrimitive)?.contentOrNull?.let { rid ->
@@ -3745,7 +3740,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         }
                     }
                 }
-                onDone(parseMission(result["mission"]!!.jsonObject))
+                onDone(mission)
             } catch (e: Exception) {
                 if (gen == missionConnectionGeneration) {
                     missionError = e.message ?: e.toString()
@@ -3809,6 +3804,31 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    fun closeAllMissions(roomId: String, onDone: (List<String>?) -> Unit = {}) {
+        viewModelScope.launch {
+            val gen = missionConnectionGeneration
+            try {
+                val result = hubCall("mission.closeAll", buildJsonObject { put("roomId", roomId) })
+                if (gen != missionConnectionGeneration) return@launch
+                val closed = (result["closed"] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull } ?: emptyList()
+                val closedIds = closed.toSet()
+                for (i in missions.indices) {
+                    val m = missions[i]
+                    if (m.id in closedIds) missions[i] = m.copy(status = "closed")
+                }
+                missionError = null
+                syncRefreshMissions()
+                onDone(closed)
+            } catch (e: Exception) {
+                if (e is kotlinx.coroutines.CancellationException) throw e
+                if (gen == missionConnectionGeneration) {
+                    missionError = e.message ?: e.toString()
+                    onDone(null)
+                }
+            }
+        }
+    }
+
     private fun parseMission(o: JsonObject): Mission {
         val str = { key: String -> (o[key] as? JsonPrimitive)?.contentOrNull }
         val strList = { key: String ->
@@ -3851,6 +3871,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             autoRetryCount = (o["autoRetryCount"] as? JsonPrimitive)?.intOrNull ?: 0,
             revision = revision ?: 0,
             hasRevision = revision != null,
+            alreadyExists = (o["alreadyExists"] as? JsonPrimitive)?.booleanOrNull == true,
         )
     }
 
@@ -4416,6 +4437,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openChat(session: SessionInfo, anchorAt: Long? = null, readOnly: Boolean = false, onOpened: (() -> Unit)? = null) {
         PerfTrace.mark("open.start", "scope=session:${session.sessionId} offline=${session.offline}")
+        // 同步帧锚定意图：深链打开的第一组合帧即抑制草稿物化（anchorScopeKey 待 RPC 返回才置位，单靠它有竞态窗）
+        pendingAnchorKey = if (anchorAt != null) "session:${session.sessionId}" else null
         roomOpenSeq++
         missionExecutionTarget = null
         missionNavMessage = null
@@ -4481,6 +4504,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun openRoom(room: RoomInfo, anchorAt: Long? = null, readOnly: Boolean = false, onOpened: (() -> Unit)? = null) {
         PerfTrace.mark("open.start", "scope=room:${room.roomId}")
+        pendingAnchorKey = if (anchorAt != null) "room:${room.roomId}" else null
         val seq = ++roomOpenSeq
         if (!readOnly) missionExecutionTarget = null
         missionNavMessage = null
@@ -5726,6 +5750,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val genAtStart = missionConnectionGeneration
         val viewSeq = ++historyViewSeq
         historyLoading = true
+        var committed = false
         return viewModelScope.launch {
             try {
                 if (anchorAt == null) {
@@ -5746,6 +5771,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val rows = entries.map { it.jsonObject }
                 if (anchorScopeKey != key) chatCache[key] = compactCacheItems(key, chatItems.toList())
                 anchorScopeKey = key
+                pendingAnchorKey = null
+                committed = true
                 val items = parseRecoveredRows(key, rows, historyReadItems(key), true, requestItems)
                 chatItems.clear()
                 chatItems.addAll(items)
@@ -5759,6 +5786,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 if (scopeKey() == scopeAtStart && roomOpenSeq == seqAtStart && missionConnectionGeneration == genAtStart && historyViewSeq == viewSeq) {
                     historyLoading = false
+                    // 锚定加载未提交（失败/空响应/非新鲜作废不进入此分支）——解除挂起意图回实时语义，防错误态粘滞
+                    if (!committed) pendingAnchorKey = null
                 }
             }
         }

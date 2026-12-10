@@ -584,15 +584,12 @@ interface Strings {
     val missionRoom: String
     val missionOwner: String
     val missionOwnerAuto: String
-    val missionGoal: String
     val missionGoalTurnFmt: String
     val missionExecutionModes: Map<String, String>
     val missionNativeStatuses: Map<String, String>
     val missionNativeReasons: Map<String, String>
     val missionView: String
-    val missionCriteria: String
     val missionScope: String
-    val missionConstraints: String
     val missionStart: String
     val missionStop: String
     val missionStartConfirm: String
@@ -632,11 +629,12 @@ interface Strings {
     val promoteToMission: String
     val promoteDraftPrompt: String
     val promoteBoundExisting: String
-    val missionCreateAndStart: String
-    val missionDismissDraft: String
-    val missionCreatedOk: String
-    val missionExistingActive: String
     val missionOpenExisting: String
+    val missionAlreadyExists: String
+    val missionCleanupTitle: String
+    val missionClose: String
+    val missionCloseAll: String
+    val missionCloseAllConfirm: String
     val exportHistory: String
     val exportJsonlDesc: String
     val exportIncludeThought: String
@@ -650,20 +648,23 @@ interface Strings {
     val exportCancelled: String
     val exportFailedFmt: String
     val exportNoProgress: String
+    val missionAutoCard: String
     val missionAutoCreating: String
     val missionAutoStarted: String
+    val missionAutoFailed: String
+    val missionDraftRoomActive: String
+    val missionDraftStale: String
+    val missionOpenTitle: String
     val missionExpand: String
     val missionDelete: String
     val missionDeleteConfirm: String
     val missionDeleteActiveHint: String
     val missionDeleteBlocked: String
-    val missionAccept: String
     val missionRework: String
     val missionReworkNote: String
     val missionSupplement: String
     val missionSupplementHint: String
     val missionAnchorProgress: String
-    val missionNoteOptional: String
     val missionReworkChipWrong: String
     val missionReworkChipMissing: String
     val missionReworkChipOfftrack: String
@@ -704,7 +705,6 @@ interface Strings {
     val missionIsolatedCheck: String
     val missionExitZero: String
     val missionSnapshotStale: String
-    val missionOwnerLabel: String
     val backToMission: String
     val missionNavUnavailable: String
     val missionNavAnchorMissing: String
@@ -1338,15 +1338,12 @@ object ZhStrings : Strings {
     override val missionRoom = "房间"
     override val missionOwner = "负责人"
     override val missionOwnerAuto = "默认（指挥家/首成员）"
-    override val missionGoal = "目标"
     override val missionGoalTurnFmt = "目标·第 %d 轮"
     override val missionExecutionModes = mapOf("prompt" to "提示词执行", "hub" to "Hub 跨成员协作", "unknown" to "执行方式未记录")
     override val missionNativeStatuses = mapOf("active" to "目标进行中", "complete" to "目标完成", "cleared" to "目标已清除", "unknown" to "目标状态未知")
     override val missionNativeReasons = mapOf("native-goal-reconnect" to "等待重连同步目标状态", "native-goal-replaced" to "后端目标已被其他操作替换", "native-goal-cleared" to "后端目标已清除，请确认执行结果", "native-goal-paused" to "后端目标已暂停", "native-goal-blocked" to "后端目标需要协助", "native-goal-limited" to "后端目标已达到限额", "native-goal-error" to "后端执行异常，需要处理", "native-goal-start-failed" to "原生目标启动失败，未降级重跑")
     override val missionView = "查看工单"
-    override val missionCriteria = "验收标准（每行一条）"
     override val missionScope = "范围"
-    override val missionConstraints = "禁止事项（每行一条）"
     override val missionStart = "启动"
     override val missionStop = "停止"
     override val missionStartConfirm = "确认启动该目标工作单？请核对目标、验收标准与范围，启动后将按房间现有协作模式派发执行。"
@@ -1382,15 +1379,16 @@ object ZhStrings : Strings {
     override val missionFilterAcceptance = "待验收"
     override val missionFilterClosed = "已结束"
     override val missionNew = "新建目标"
-    override val missionDraftCard = "工单草稿（可编辑后确认）"
+    override val missionDraftCard = "工单草稿（可编辑）"
     override val promoteToMission = "升级为目标"
     override val promoteDraftPrompt = "请回顾当前会话内容，将其中的目标整理为目标工单草稿。只输出一个 ```mission JSON 代码块，字段：goal（一句话目标）、acceptanceCriteria（可检验的验收标准数组，至少一条）、scope（范围说明）、constraints（约束数组）、maxAutoRetries（0-3）。"
     override val promoteBoundExisting = "该会话已绑定进行中的目标工单"
-    override val missionCreateAndStart = "创建并启动"
-    override val missionDismissDraft = "忽略"
-    override val missionCreatedOk = "工单已创建"
-    override val missionExistingActive = "当前房间已有进行中的目标工单，不能重复创建"
     override val missionOpenExisting = "查看现有工单"
+    override val missionAlreadyExists = "已存在相同合同的工单；已定位到现有执行"
+    override val missionCleanupTitle = "未结束工单"
+    override val missionClose = "关闭"
+    override val missionCloseAll = "全部关闭"
+    override val missionCloseAllConfirm = "确认关闭该房间全部 %d 个未结束工单？执行中的任务会尽力取消。"
     override val exportHistory = "导出记录"
     override val exportJsonlDesc = "导出为 JSONL；过程信息默认全部包含，可按需关闭"
     override val exportIncludeThought = "思考过程"
@@ -1404,19 +1402,22 @@ object ZhStrings : Strings {
     override val exportCancelled = "导出已取消，文件可能不完整"
     override val exportFailedFmt = "导出失败：%s"
     override val exportNoProgress = "导出分页没有进展"
-    override val missionAutoCreating = "正在自动创建并启动工单…"
-    override val missionAutoStarted = "工单已自动创建并启动"
+    override val missionAutoCard = "目标工单（自动执行）"
+    override val missionAutoCreating = "正在创建；创建后会自动开始执行…"
+    override val missionAutoStarted = "已创建并自动开始执行；可随时停止或补充"
+    override val missionAutoFailed = "自动创建或启动失败；请查看时间线详情"
+    override val missionDraftRoomActive = "当前已有进行中的工单；此草稿未重复创建，可查看或停止当前执行"
+    override val missionDraftStale = "这是历史草稿，不会自动创建；请以最新草稿为准"
+    override val missionOpenTitle = "查看进度/证据"
     override val missionExpand = "展开"
     override val missionDelete = "删除"
     override val missionDeleteConfirm = "确认删除该目标工单？验收记录与轨迹将一并清除，不可恢复。"
     override val missionDeleteActiveHint = "该工单仍在执行中，删除将先停止在途任务。"
     override val missionDeleteBlocked = "当前状态不能直接删除，请先停止或完成验收。"
-    override val missionAccept = "确认验收"
     override val missionRework = "返工"
     override val missionReworkNote = "返工原因（必填）"
     override val missionSupplement = "补充说明"
     override val missionAnchorProgress = "%d 项验收标准"
-    override val missionNoteOptional = "附言（可选）"
     override val missionReworkChipWrong = "结果不对"
     override val missionReworkChipMissing = "缺验证"
     override val missionReworkChipOfftrack = "方向偏"
@@ -1458,7 +1459,6 @@ object ZhStrings : Strings {
     override val missionIsolatedCheck = "Hub 隔离检查"
     override val missionExitZero = "检查进程退出码 0（不代表该标准达标）"
     override val missionSnapshotStale = "快照已过期（工作区已被修改）"
-    override val missionOwnerLabel = "所属工单"
     override val backToMission = "返回工单"
     override val missionNavUnavailable = "工单所属房间不可用"
     override val missionNavAnchorMissing = "未找到工单锚卡（可能已删除）"
@@ -2092,15 +2092,12 @@ object EnStrings : Strings {
     override val missionRoom = "Room"
     override val missionOwner = "Owner"
     override val missionOwnerAuto = "Default (conductor/first member)"
-    override val missionGoal = "Goal"
     override val missionGoalTurnFmt = "Goal · turn %d"
     override val missionExecutionModes = mapOf("prompt" to "Prompt execution", "hub" to "Hub multi-member coordination", "unknown" to "Execution mode not recorded")
     override val missionNativeStatuses = mapOf("active" to "Goal in progress", "complete" to "Goal complete", "cleared" to "Goal cleared", "unknown" to "Goal status unknown")
     override val missionNativeReasons = mapOf("native-goal-reconnect" to "Awaiting goal state after reconnect", "native-goal-replaced" to "The backend goal was replaced outside this mission", "native-goal-cleared" to "Backend goal cleared; confirm the execution outcome", "native-goal-paused" to "Backend goal paused", "native-goal-blocked" to "Backend goal needs assistance", "native-goal-limited" to "Backend goal reached its budget limit", "native-goal-error" to "Backend execution needs attention", "native-goal-start-failed" to "Native goal start failed; no prompt fallback was launched")
     override val missionView = "View mission"
-    override val missionCriteria = "Acceptance criteria (one per line)"
     override val missionScope = "Scope"
-    override val missionConstraints = "Constraints (one per line)"
     override val missionStart = "Start"
     override val missionStop = "Stop"
     override val missionStartConfirm = "Start this mission? Review the goal, acceptance criteria and scope — it will be dispatched using the room's existing collaboration mode."
@@ -2136,15 +2133,16 @@ object EnStrings : Strings {
     override val missionFilterAcceptance = "To accept"
     override val missionFilterClosed = "Closed"
     override val missionNew = "New mission"
-    override val missionDraftCard = "Mission draft (edit, then confirm)"
+    override val missionDraftCard = "Mission draft (editable)"
     override val promoteToMission = "Promote to goal"
     override val promoteDraftPrompt = "Review our conversation and distill the goal into a mission draft. Output exactly one ```mission JSON block with fields: goal (one line), acceptanceCriteria (verifiable array, at least one), scope, constraints (array), maxAutoRetries (0-3)."
     override val promoteBoundExisting = "This session already has an active mission"
-    override val missionCreateAndStart = "Create & start"
-    override val missionDismissDraft = "Dismiss"
-    override val missionCreatedOk = "Mission created"
-    override val missionExistingActive = "This room already has an active mission; duplicate creation is disabled"
     override val missionOpenExisting = "Open existing mission"
+    override val missionAlreadyExists = "A mission with the same contract already exists; the existing run is linked."
+    override val missionCleanupTitle = "Unfinished missions"
+    override val missionClose = "Close"
+    override val missionCloseAll = "Close all"
+    override val missionCloseAllConfirm = "Close all %d unfinished missions in this room? In-flight work will be cancelled best-effort."
     override val exportHistory = "Export history"
     override val exportJsonlDesc = "Export as JSONL; process details are included by default and can be turned off"
     override val exportIncludeThought = "Thoughts"
@@ -2158,19 +2156,22 @@ object EnStrings : Strings {
     override val exportCancelled = "Export cancelled; the file may be incomplete"
     override val exportFailedFmt = "Export failed: %s"
     override val exportNoProgress = "Export pagination made no progress"
-    override val missionAutoCreating = "Auto-creating and starting mission…"
-    override val missionAutoStarted = "Mission auto-created and started"
+    override val missionAutoCard = "Goal mission (auto-run)"
+    override val missionAutoCreating = "Creating; execution will start automatically…"
+    override val missionAutoStarted = "Created and started automatically; you can stop or supplement it anytime"
+    override val missionAutoFailed = "Automatic creation or start failed; see the timeline for details"
+    override val missionDraftRoomActive = "A mission is already running; this draft was not duplicated. View or stop the current run."
+    override val missionDraftStale = "This is an older draft and will not be created automatically; use the latest draft."
+    override val missionOpenTitle = "View progress/evidence"
     override val missionExpand = "Expand"
     override val missionDelete = "Delete"
     override val missionDeleteConfirm = "Delete this mission? Acceptance records and history will be removed and cannot be recovered."
     override val missionDeleteActiveHint = "This mission is still running — deleting will stop in-flight work first."
     override val missionDeleteBlocked = "This mission cannot be deleted in its current state. Stop it or finish acceptance first."
-    override val missionAccept = "Accept"
     override val missionRework = "Rework"
     override val missionReworkNote = "Rework reason (required)"
     override val missionSupplement = "Add supplement"
     override val missionAnchorProgress = "%d criteria"
-    override val missionNoteOptional = "Note (optional)"
     override val missionReworkChipWrong = "Wrong result"
     override val missionReworkChipMissing = "Missing evidence"
     override val missionReworkChipOfftrack = "Off track"
@@ -2212,7 +2213,6 @@ object EnStrings : Strings {
     override val missionIsolatedCheck = "Hub isolated check"
     override val missionExitZero = "Check process exited 0 (does not prove the criterion is met)"
     override val missionSnapshotStale = "Snapshot stale (workspace changed since)"
-    override val missionOwnerLabel = "Mission"
     override val backToMission = "Back to mission"
     override val missionNavUnavailable = "The mission's room is unavailable"
     override val missionNavAnchorMissing = "Mission anchor card not found (may be deleted)"

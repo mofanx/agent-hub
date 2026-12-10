@@ -165,6 +165,100 @@ private fun DecisionBlock(vm: ChatViewModel, S: Strings) {
 }
 
 @Composable
+fun MissionCleanupSection(vm: ChatViewModel, S: Strings) {
+    val groups = vm.missions.filter { it.status != "closed" }
+        .groupBy { it.roomId }
+        .mapValues { (_, list) -> list.sortedWith(compareBy({ it.createdAt }, { it.id })) }
+    if (groups.isEmpty()) return
+    var busyKey by remember { mutableStateOf<String?>(null) }
+    var confirmClose by remember { mutableStateOf<Mission?>(null) }
+    var confirmAll by remember { mutableStateOf<Pair<String, Int>?>(null) }
+    var expanded by rememberSaveable { mutableStateOf(false) }
+    if (!expanded) {
+        Row(
+            Modifier.fillMaxWidth().clickable { expanded = true }.padding(vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                "▸ ${S.missionCleanupTitle} (${groups.values.sumOf { it.size }})",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+    }
+    if (!expanded) return
+    Card(
+        Modifier.fillMaxWidth().padding(vertical = 8.dp),
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f)),
+    ) {
+        Column(Modifier.padding(12.dp)) {
+            Text(
+                "▾ ${S.missionCleanupTitle} (${groups.values.sumOf { it.size }})",
+                style = MaterialTheme.typography.titleSmall,
+                modifier = Modifier.clickable { expanded = false },
+            )
+            groups.forEach { (roomId, missions) ->
+                val roomName = vm.rooms.firstOrNull { it.roomId == roomId }?.name ?: roomId
+                Row(Modifier.fillMaxWidth().padding(vertical = 6.dp), verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(roomName, style = MaterialTheme.typography.bodyMedium)
+                        missions.forEach { m ->
+                            Text(
+                                "${missionStatusLabel(S, m.status)} · ${m.goal}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Row {
+                                TextButton(onClick = { vm.openMission(m.id) }, enabled = busyKey == null) { Text(S.missionOpenExisting) }
+                                TextButton(onClick = { confirmClose = m }, enabled = busyKey == null) { Text(S.missionClose) }
+                            }
+                        }
+                    }
+                    TextButton(
+                        onClick = { confirmAll = roomId to missions.size },
+                        enabled = busyKey == null,
+                    ) { Text(S.missionCloseAll) }
+                }
+            }
+        }
+    }
+    confirmClose?.let { m ->
+        AlertDialog(
+            onDismissRequest = { confirmClose = null },
+            title = { Text(S.missionClose) },
+            text = { Text("${S.missionStopConfirm}\n\n${m.goal}") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmClose = null
+                    busyKey = m.id
+                    vm.stopMission(m.id) { busyKey = null }
+                }) { Text(S.missionClose) }
+            },
+            dismissButton = { TextButton(onClick = { confirmClose = null }) { Text(S.cancel) } },
+        )
+    }
+    confirmAll?.let { target ->
+        val roomId = target.first
+        val count = target.second
+        AlertDialog(
+            onDismissRequest = { confirmAll = null },
+            title = { Text(S.missionCloseAll) },
+            text = { Text(S.missionCloseAllConfirm.format(count)) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmAll = null
+                    busyKey = "all:$roomId"
+                    vm.closeAllMissions(roomId) { busyKey = null }
+                }) { Text(S.missionCloseAll) }
+            },
+            dismissButton = { TextButton(onClick = { confirmAll = null }) { Text(S.cancel) } },
+        )
+    }
+}
+
+@Composable
 fun PendingDecisionSection(vm: ChatViewModel, S: Strings) {
     if (vm.pendingDecisions.isEmpty()) return
     Card(
@@ -174,7 +268,7 @@ fun PendingDecisionSection(vm: ChatViewModel, S: Strings) {
 }
 
 
-// ---- 聊天内工单草稿卡（```mission JSON 块 → 可编辑确认卡） ----
+// ---- 聊天内工单草稿卡（```mission JSON 块 → 自动物化执行卡） ----
 
 private val missionDraftRe = Regex("```mission\\s*([\\s\\S]*?)```")
 
@@ -186,156 +280,132 @@ fun parseMissionDrafts(text: String): List<kotlinx.serialization.json.JsonObject
     }.toList()
 
 @Composable
-fun MissionDraftCards(text: String, vm: ChatViewModel, sourceId: String? = null) {
+fun MissionDraftCards(text: String, vm: ChatViewModel, sourceId: String? = null, at: Long = 0L, actionable: Boolean = true) {
     val drafts = parseMissionDrafts(text)
     if (drafts.isEmpty()) return
     val S = LocalStrings.current
     Column {
-        drafts.forEachIndexed { i, draft -> MissionDraftCard(draft, vm, S, key = i, sourceId = sourceId?.let { "$it:$i" }) }
+        drafts.forEachIndexed { i, draft -> MissionDraftCard(draft, vm, S, key = i, sourceId = sourceId?.let { "$it:$i" }, at = at, actionable = actionable) }
     }
 }
 
+/** 自动物化执行卡（与桌面同语义）：无编辑无创建按钮，zero-click。
+ *  守卫链——fresh（at ≤ now+60s 且 5 分钟内）+ sourceId 必备 + sourceMission 幂等命中即停 +
+ *  occupied（房 active/会话绑定 active 不重复创建）+ missions 已加载（missionChecked 且非 loading）
+ *  + attempted 一次性：失败不重试、不静默重发；hub 侧 sourceId 幂等兜底重复物化。 */
 @Composable
-private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: ChatViewModel, S: Strings, key: Int, sourceId: String?) {
+private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: ChatViewModel, S: Strings, key: Int, sourceId: String?, at: Long, actionable: Boolean) {
     val room = vm.currentRoom
     val session = vm.currentSession
     if (room == null && session == null) return
-    var dismissed by rememberSaveable(key) { mutableStateOf(false) }
-    var created by rememberSaveable(key) { mutableStateOf(false) }
-    if (dismissed) return
     // 畸形草稿兜底：字段值非 string primitive（对象/数组）时 jsonPrimitive 会抛——一律 runCatching 降级为空串
     val prim = { el: kotlinx.serialization.json.JsonElement? ->
         el?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }
     }
-    var goal by rememberSaveable(key) { mutableStateOf(prim(draft["goal"]) ?: "") }
     val arrOrStr = { el: kotlinx.serialization.json.JsonElement? ->
         el?.let {
             runCatching { it.jsonArray.joinToString("\n") { v -> v.jsonPrimitive.content } }.getOrNull()
                 ?: prim(it)
         } ?: ""
     }
-    var criteria by rememberSaveable(key) { mutableStateOf(arrOrStr(draft["acceptanceCriteria"])) }
-    var scopeText by rememberSaveable(key) { mutableStateOf(prim(draft["scope"]) ?: "") }
-    var constraints by rememberSaveable(key) { mutableStateOf(arrOrStr(draft["constraints"])) }
+    val lines = { v: String -> v.split("\n").map { it.trim() }.filter { it.isNotEmpty() } }
+    val goal = prim(draft["goal"])?.trim().orEmpty()
+    val criteria = lines(arrOrStr(draft["acceptanceCriteria"]))
+    val scopeText = prim(draft["scope"])?.trim().orEmpty()
+    val constraints = lines(arrOrStr(draft["constraints"]))
     val retries = (prim(draft["maxAutoRetries"])?.toIntOrNull() ?: 0).coerceIn(0, 3)
     val ownerRaw = prim(draft["owner"])?.trim().orEmpty()
     // 会话场景（room==null）：owner 恒为当前会话；房场景按成员名匹配
     val ownerId = room?.members?.find { it.first == ownerRaw || it.second == ownerRaw }?.first
         ?: session?.sessionId
-    var busy by remember(key) { mutableStateOf(false) }
-    val lines = { v: String -> v.split("\n").map { it.trim() }.filter { it.isNotEmpty() } }
-    // 房→mission.create(roomId)，会话→mission.promote(sessionId 建房+绑定，hub 幂等去重)
-    val create = { start: Boolean, onDone: (Mission?) -> Unit ->
+    val valid = goal.isNotBlank() && criteria.isNotEmpty()
+    if (!valid) return
+    val now = System.currentTimeMillis()
+    val fresh = at > 0 && at <= now + 60_000 && now - at <= 5 * 60_000
+    val sourceMission = sourceId?.let { sid -> vm.missions.firstOrNull { it.sourceId == sid } }
+    val roomActive = room?.let { r -> vm.missions.firstOrNull { it.roomId == r.roomId && it.status == "active" } }
+    val boundActive = if (room == null) {
+        session?.let { s -> vm.missions.firstOrNull { it.boundSessionId == s.sessionId && it.status == "active" } }
+    } else null
+    val blocking = roomActive ?: boundActive
+    var created by remember(key, sourceId) { mutableStateOf<Mission?>(null) }
+    var failed by remember(key, sourceId) { mutableStateOf(false) }
+    var attempted by remember(key, sourceId) { mutableStateOf(false) }
+    var confirmStop by remember(key, sourceId) { mutableStateOf<Mission?>(null) }
+    // 搜索/锚定浏览抑制：浏览历史语境下永不物化（对照桌面 historySearchContext=anchorAt!=null）
+    // anchorScopeKey 覆盖 attention/工单深链与搜索命中进入历史位置、关闭搜索后停留浏览的全部回看路径
+    val browseContext = vm.inChatSearchQuery.isNotBlank() || vm.anchorScopeKey != null || vm.pendingAnchorKey != null
+    val stale = !actionable || browseContext || !fresh
+    // occupied 不在 eligible 内：attempted 先烧、占用后判——占用解除不补物化（防迟到惊吓创建）
+    val eligible = actionable && fresh && !browseContext && sourceId != null && sourceMission == null && created == null &&
+        vm.missionChecked && !vm.missionLoading
+    LaunchedEffect(eligible, sourceId) {
+        if (!eligible || attempted) return@LaunchedEffect
+        attempted = true
+        if (blocking != null) return@LaunchedEffect
+        val done: (Mission?) -> Unit = { m -> if (m != null) created = m else failed = true }
         if (room != null) {
-            vm.createMission(room.roomId, goal.trim(), lines(criteria), scopeText.trim(), lines(constraints), ownerId, retries, sourceId, start, onDone)
+            vm.createMission(room.roomId, goal, criteria, scopeText, constraints, ownerId, retries, sourceId, true, done)
         } else if (session != null) {
-            vm.promoteMission(session.sessionId, goal.trim(), lines(criteria), scopeText.trim(), lines(constraints), ownerId, retries, sourceId, start, onDone)
+            vm.promoteMission(session.sessionId, goal, criteria, scopeText, constraints, ownerId, retries, sourceId, true, done)
         }
     }
-    // auto:true 草稿仅会话内自动执行；retries>0 / 已绑活跃工单 / 草稿缺必填 / 房场景 → 降级普通确认卡
-    val autoRequested = runCatching { draft["auto"]?.jsonPrimitive?.booleanOrNull }.getOrNull() ?: false
-    val boundActive = session?.let { s ->
-        vm.missions.any { it.boundSessionId == s.sessionId && it.status != "closed" }
-    } ?: false
-    val autoRun = autoRequested && room == null && session != null && retries == 0 &&
-        !boundActive && goal.isNotBlank() && lines(criteria).isNotEmpty()
-    var autoState by rememberSaveable(key) { mutableStateOf("idle") }
-    var autoMissionId by rememberSaveable(key) { mutableStateOf<String?>(null) }
-    var confirmAutoStop by rememberSaveable(key) { mutableStateOf(false) }
-    val startApproved = {
-            autoState = "creating"
-            create(true) { m ->
-                if (m != null) {
-                    autoMissionId = m.id
-                    autoState = "done"
-                    // 幂等命中已运行工单时 mission.start 会抛 not-startable——仅 draft 态才启动
-                    if (m.status == "draft") vm.startMission(m.id)
-                } else autoState = "idle" // 创建失败降级为普通卡，用户可手动编辑重试
-            }
-    }
-    if (autoState == "creating" || autoState == "done") {
-        Card(
-            Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
-            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)),
-        ) {
-            Column(Modifier.padding(10.dp)) {
-                Text(goal, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Spacer(Modifier.height(6.dp))
-                if (autoState == "creating") {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        CircularProgressIndicator(Modifier.width(16.dp).height(16.dp), strokeWidth = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text(S.missionAutoCreating, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                } else {
-                    Text("✓ ${S.missionAutoStarted}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-                    Row {
-                        autoMissionId?.let { mid ->
-                            TextButton(onClick = { vm.openMission(mid) }) { Text(S.missionView) }
-                            TextButton(onClick = { confirmAutoStop = true }) { Text(S.missionStop) }
-                        }
-                    }
-                }
-            }
+    val createdLive = created?.let { c -> vm.missions.firstOrNull { it.id == c.id } ?: c }
+    val mission = createdLive ?: sourceMission
+    val visibleMission = mission ?: blocking
+    val statusText = when {
+        mission != null -> when {
+            mission.status == "draft" -> S.missionAutoFailed
+            sourceMission != null || created?.alreadyExists == true -> S.missionAlreadyExists
+            else -> S.missionAutoStarted
         }
-        if (confirmAutoStop) {
-            AlertDialog(
-                onDismissRequest = { confirmAutoStop = false },
-                title = { Text(S.missionStop) },
-                text = { Text("${S.missionStopConfirm}\n\n$goal") },
-                confirmButton = {
-                    TextButton(onClick = {
-                        confirmAutoStop = false
-                        autoMissionId?.let { vm.stopMission(it) }
-                    }) { Text(S.missionStop) }
-                },
-                dismissButton = { TextButton(onClick = { confirmAutoStop = false }) { Text(S.cancel) } },
-            )
-        }
-        return
+        stale -> S.missionDraftStale
+        blocking != null -> S.missionDraftRoomActive
+        failed -> S.missionAutoFailed
+        else -> S.missionAutoCreating
     }
     Card(
         Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f)),
     ) {
         Column(Modifier.padding(10.dp)) {
-            if (created) {
-                Text("✓ ${S.missionCreatedOk}", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
-                return@Column
-            }
-            Text(S.missionDraftCard, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            val existingRoomMission = room?.let { r ->
-                vm.missions.filter { it.roomId == r.roomId && it.status != "closed" && it.status != "failed" }
-                    .minByOrNull { it.createdAt }
-            }
-            if (existingRoomMission != null) {
-                Text(S.missionExistingActive, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                TextButton(onClick = { vm.openMission(existingRoomMission.id) }) { Text(S.missionOpenExisting) }
-                return@Column
-            }
-            OutlinedTextField(value = goal, onValueChange = { goal = it }, label = { Text(S.missionGoal) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = criteria, onValueChange = { criteria = it }, label = { Text(S.missionCriteria) }, modifier = Modifier.fillMaxWidth())
-            OutlinedTextField(value = scopeText, onValueChange = { scopeText = it }, label = { Text(S.missionScope) }, modifier = Modifier.fillMaxWidth(), singleLine = true)
-            OutlinedTextField(value = constraints, onValueChange = { constraints = it }, label = { Text(S.missionConstraints) }, modifier = Modifier.fillMaxWidth())
+            Text(S.missionAutoCard, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(goal, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            Spacer(Modifier.height(6.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = { dismissed = true }, enabled = !busy) { Text(S.missionDismissDraft) }
-                Spacer(Modifier.weight(1f))
-                TextButton(
-                    enabled = !busy && goal.isNotBlank() && lines(criteria).isNotEmpty(),
-                    onClick = {
-                        if (autoRun) { startApproved(); return@TextButton }
-                        busy = true
-                        create(true) { m ->
-                            busy = false
-                            if (m != null) {
-                                created = true
-                                if (m.status == "draft") vm.startMission(m.id)
-                            }
-                        }
-                    },
-                ) { Text(S.missionCreateAndStart) }
+                if (mission == null && !stale && blocking == null && !failed) {
+                    CircularProgressIndicator(Modifier.width(14.dp).height(14.dp), strokeWidth = 2.dp)
+                    Spacer(Modifier.width(6.dp))
+                }
+                Text(
+                    (visibleMission?.let { "${missionStatusLabel(S, it.status)} · " } ?: "") + statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (visibleMission != null) {
+                Row {
+                    TextButton(onClick = { vm.openMission(visibleMission.id) }) { Text(S.missionOpenTitle) }
+                    if (visibleMission.status == "active") {
+                        TextButton(onClick = { confirmStop = visibleMission }) { Text(S.missionStop) }
+                    }
+                }
             }
         }
+    }
+    confirmStop?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmStop = null },
+            title = { Text(S.missionStop) },
+            text = { Text("${S.missionStopConfirm}\n\n${target.goal}") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmStop = null
+                    vm.stopMission(target.id)
+                }) { Text(S.missionStop) }
+            },
+            dismissButton = { TextButton(onClick = { confirmStop = null }) { Text(S.cancel) } },
+        )
     }
 }
 
@@ -344,7 +414,7 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
 /** 融合卡=工单唯一时间线表面。分层：头=类型+状态徽标+reasonCode+返工 lineage；
  *  goal 2 行截断点击展开；验收标准默认折叠；执行进度节按 flowId join 房间实时
  *  flow（快照兜底），active 默认展开、含进度条+任务列表+重试/中断；footer 按
- *  status 语境化（draft=启动 / active=补充·停止 / review=验收主按钮+返工），
+ *  status 语境化（draft=启动 / active=补充·停止 / review=返工），
  *  低频操作收 ⋯；closed 整卡塌缩单行，点击展开只读详情。 */
 @Composable
 fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
@@ -363,8 +433,6 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
     var detailOpen by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var flowOpenChoice by rememberSaveable(item.missionId) { mutableStateOf<Boolean?>(null) }
     var shownTasks by remember(item.missionId) { mutableStateOf(20) }
-    var showNote by rememberSaveable(item.missionId) { mutableStateOf(false) }
-    var note by rememberSaveable(item.missionId) { mutableStateOf("") }
     var showRework by rememberSaveable(item.missionId) { mutableStateOf(false) }
     var reworkNote by rememberSaveable(item.missionId) { mutableStateOf("") }
     var showSupp by rememberSaveable(item.missionId) { mutableStateOf(false) }
@@ -527,16 +595,6 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
             androidx.compose.foundation.layout.FlowRow {
                 when (status) {
                     "review" -> {
-                        Button(
-                            enabled = canAct && !busy,
-                            onClick = {
-                                busy = true
-                                vm.acceptMission(item.missionId, note.trim()) { ok ->
-                                    busy = false
-                                    cardError = if (ok) null else vm.missionError
-                                }
-                            },
-                        ) { Text(S.missionAccept) }
                         TextButton(onClick = { showRework = !showRework }, enabled = canAct) { Text(S.missionRework) }
                     }
                     "draft" -> {
@@ -577,23 +635,6 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                             menu = false; confirmDelete = true
                         }, enabled = canAct)
                     }
-                }
-            }
-            if (status == "review") {
-                if (!showNote) {
-                    Text(
-                        S.missionNoteOptional,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.clickable { showNote = true }.padding(vertical = 2.dp),
-                    )
-                } else {
-                    OutlinedTextField(
-                        value = note,
-                        onValueChange = { note = it },
-                        label = { Text(S.missionNoteOptional) },
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
             }
             if (status == "active" && showSupp) {

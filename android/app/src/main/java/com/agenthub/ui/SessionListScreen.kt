@@ -738,6 +738,7 @@ fun SessionListScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                     if (!inBatchMode) {
                         item {
                             PendingDecisionSection(vm, S)
+                            MissionCleanupSection(vm, S)
                         }
                     }
                     if (inBatchMode) {

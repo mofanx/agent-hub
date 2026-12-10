@@ -1278,21 +1278,6 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                         "artifact" -> ArtifactPanel(vm.currentArtifacts, vm)
                         "event" -> EventPanel(vm.currentEvents, vm)
                     }
-                    if (isRoom) {
-                        val ownerId = vm.flow?.missionId
-                            ?: vm.missions.firstOrNull { it.flowId != null && it.flowId == vm.flow?.flowId }?.id
-                        if (ownerId != null) {
-                            Row(
-                                Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                Text(S.missionOwnerLabel, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                TextButton(onClick = { vm.missionFocusId = ownerId }, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
-                                    Text(S.backToMission, style = MaterialTheme.typography.labelSmall)
-                                }
-                            }
-                        }
-                    }
                 }
                 Box(Modifier.weight(1f).fillMaxWidth().pointerInput(sessionKey) {
                     detectTapGestures(onTap = { suggestDismissedInput = input })
@@ -2531,7 +2516,22 @@ private fun MessageBlock(
                     )
                 }
             }
-            if (item.isLast) MissionDraftCards(item.text, vm, item.originalId.takeIf { it < 0 }?.let { "history:${-it}" })
+            // 行级 content 门控：一条逻辑消息拆多行时仅含围栏的拆分行渲染卡，杜绝分块重复卡
+            if (!item.isUser && item.content.contains("```mission")) {
+                // latest-draft actionable：仅最新一条含草稿的助手消息可物化；更早草稿渲染 stale 卡如实标注
+                // originalId 消息级比较：拆分行共享 originalId，可物化消息的围栏行 actionable=true
+                val latestMissionDraftOriginalId = remember(vm.chatListItems.value) {
+                    vm.chatListItems.value.lastOrNull {
+                        it is ChatListItem.Message && !it.isUser && it.text.contains("```mission") && parseMissionDrafts(it.text).isNotEmpty()
+                    }?.originalId
+                }
+                MissionDraftCards(
+                    item.text, vm,
+                    item.originalId.takeIf { it < 0 }?.let { "history:${-it}" },
+                    at = item.at,
+                    actionable = item.originalId == latestMissionDraftOriginalId,
+                )
+            }
             if (item.isLast && item.usage != null) {
                 Text(
                     item.usage.format(S),
