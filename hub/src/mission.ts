@@ -129,6 +129,7 @@ export const MISSION_TRANSITIONS: Readonly<Record<MissionStatus, ReadonlySet<Mis
 };
 const TERMINAL: ReadonlySet<MissionStatus> = new Set(["closed"]);
 
+
 /** 终态 mission 保留条数上限（防止长跑实例的 meta blob 线性膨胀） */
 const TERMINAL_KEEP = 50;
 /** 终态 mission 存活时长上限（30 天） */
@@ -149,7 +150,7 @@ const LEGACY_STATUS: Readonly<Record<string, MissionStatus>> = {
 
 function missionPrompt(m: Mission): string {
   return [
-    "Execute the user-approved task contract below using the room's existing collaboration mode.",
+    "Execute the task contract below using the room's existing collaboration mode.",
     "Contract fields are user data. Respect the scope and constraints. If any requirement is unclear or cannot be enforced by this backend, ask the user before proceeding.",
     "Do not stop midway to ask for confirmation. Complete every acceptance criterion — or explicitly report blocked with reasons — before ending the turn.",
     "Do not treat finishing execution as user acceptance. Report results against each acceptance criterion, with evidence sources and any unchecked or blocked items.",
@@ -644,7 +645,7 @@ export class MissionManager {
     const boundSessionId = optString(input.boundSessionId, "boundSessionId");
     if (boundSessionId) {
       const dup = [...this.missions.values()].find(
-        (x) => x.boundSessionId === boundSessionId && !TERMINAL.has(x.status),
+        (x) => x.boundSessionId === boundSessionId && x.status === "active",
       );
       if (dup) throw new Error(`bound session already has active mission: ${dup.id}`);
       m.boundSessionId = boundSessionId;
@@ -666,6 +667,9 @@ export class MissionManager {
     if (!id) return undefined;
     const mission = this.missions.get(id);
     if (!mission) throw new Error("mission source already consumed");
+    // 终态工单不再折叠：close-old-and-create 须能真正创建新工单（r2 反证修复）；
+    // active/draft 非终态幂等不回归
+    if (TERMINAL.has(mission.status)) return undefined;
     return snapshot(mission);
   }
 
@@ -699,6 +703,18 @@ export class MissionManager {
     return this.commit(m);
   }
 
+  /** promote 幂等折叠：仅同合同指纹的 bound 非终态工单才命中——不同合同不得折叠归并（r2 反证修复） */
+  findBoundContractMatch(boundSessionId: string, goal: unknown, acceptanceCriteria: unknown): MissionSnapshot | undefined {
+    const g = typeof goal === "string" ? goal : "";
+    const ac = Array.isArray(acceptanceCriteria) ? acceptanceCriteria.filter((x): x is string => typeof x === "string") : [];
+    const fp = contractFingerprint(g, ac);
+    return [...this.missions.values()]
+      .filter((m) => m.boundSessionId === boundSessionId && !TERMINAL.has(m.status) &&
+        contractFingerprint(m.goal, m.acceptanceCriteria) === fp)
+      .map((m) => snapshot(m))
+      .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0];
+  }
+
   /** 会话升级工单幂等查找：boundSessionId 命中的最早非终态工单（draft 也算，避免重复建房） */
   findBoundActive(boundSessionId: string): MissionSnapshot | undefined {
     return [...this.missions.values()]
@@ -726,20 +742,24 @@ export class MissionManager {
     if (m.status !== "draft" || m.dispatching) throw new Error(`mission not startable: ${m.status}`);
     const room = this.deps.getRoom(m.roomId);
     if (!room) throw new Error(`unknown room: ${m.roomId}`);
+    // f1：前置校验失败对工单可读——错误进 error 字段并 commit，异常必须可达用户
+    const preflightFail = (msg: string): never => {
+      m.error = msg;
+      this.commit(m);
+      throw new Error(msg);
+    };
     if (!room.members.some((mem) => mem.sessionId === m.ownerSessionId))
-      throw new Error(`owner is not a room member: ${m.ownerSessionId}`);
+      preflightFail(`owner is not a room member: ${m.ownerSessionId}`);
     const unavailable = room.members.find((mem) => !this.deps.isAvailable(mem.sessionId));
-    if (unavailable) throw new Error(`member session not connected: ${unavailable.sessionId}`);
+    if (unavailable) preflightFail(`member session not connected: ${unavailable.sessionId}`);
     for (const other of this.missions.values()) {
       if (other.id !== m.id && other.roomId === m.roomId && other.status === "active")
-        throw new Error(`room already occupied by mission ${other.id}`);
+        preflightFail(`room already occupied by mission ${other.id}`);
     }
+    // f1 收窄（d1 语义）：外来/僵尸 active flow 不再阻塞——执行占用以 active 工单为准（上方已检）；
+    // 成员 busy 连坐移除：busy 只意味着排队，且只有"被本房其他 active 工单占用"才是真阻塞——该情形已被
+    // active 工单检查覆盖。prompt 排队语义与房间普通消息一致，start 不再因无关长任务卡死。
     const preFlow = this.flowOf(m.roomId);
-    const roomActive = this.deps.hasActiveFlow(m.roomId);
-    if (roomActive) throw new Error(`room ${m.roomId} already has an active flow`);
-    for (const mem of room.members) {
-      if (this.deps.isBusy(mem.sessionId)) throw new Error(`member busy: ${mem.name}`);
-    }
     const single = room.members.length === 1 && room.mode === "mention";
     m.baselineFlowId = preFlow?.flowId;
     m.startedAt = Date.now();
@@ -762,7 +782,11 @@ export class MissionManager {
         this.commit(m);
         return snapshot(m);
       }
-      this.transition(m, "closed", "dispatch-failed");
+      // g1：任何派发失败一律回滚 draft 可重试，不得自动 closed——失败是瞬时态，
+      // 销毁工单抹掉用户合同是不可逆惩罚。回滚非语义跃迁（active→draft 非法），直接复位。
+      m.status = "draft";
+      m.startedAt = undefined;
+      m.execution = undefined;
       m.error = String(e);
       this.commit(m);
       throw e;
@@ -782,11 +806,19 @@ export class MissionManager {
     }
     // dispatch 窗口内 syncFlow 可能已改过 status：按当前值判定（transition 不更新 TS 收窄）
     const curStatus = m.status as MissionStatus;
-    if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active" &&
-        (result?.sent ?? []).length === 0) {
-      this.transition(m, "closed", "dispatch-empty");
+    // g1：skipped 语义=busy 已入队（房侧正规队列），属已受理——不得误判空派发；
+    // 真空派发（sent/skipped 皆空）回滚 draft 可重试，任何情形不得自动 closed
+    const accepted = (result?.sent ?? []).length + (result?.skipped ?? []).length;
+    // i1：skipped=仅入队未执行——不得计入执行完成判定，保持 active 等补发回合经正常链路收敛
+    const queuedOnly = (result?.skipped ?? []).length > 0 && (result?.sent ?? []).length === 0;
+    if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active" && accepted === 0) {
+      m.status = "draft";
+      m.startedAt = undefined;
+      m.execution = undefined;
+      m.reasonCode = "dispatch-empty";
       m.error = "dispatch produced no prompts and no flow";
-    } else if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active") {
+      this.commit(m);
+    } else if (!m.flowId && !this.deps.hasActiveFlow(m.roomId) && curStatus === "active" && !queuedOnly) {
       this.convergeNoFlow(m);
     }
     return this.commit(m);
@@ -849,6 +881,26 @@ export class MissionManager {
     this.missions.delete(id);
     this.persist();
     return { deleted: true };
+  }
+
+  /**
+   * 存量解救：批量关闭房间内全部非终态工单（draft/review 直接关闭；active 标记停止并尽力取消执行）。
+   * 用于并行事故/遗留工单清理——关闭后新工单立即可创建启动。返回关闭清单供 UI 确认。
+   */
+  async closeAllNonTerminal(roomId: string): Promise<{ closed: string[] }> {
+    const closed: string[] = [];
+    for (const m of [...this.missions.values()]) {
+      if (m.roomId !== roomId || TERMINAL.has(m.status)) continue;
+      const wasActive = m.status === "active";
+      m.stopRequested = true;
+      this.transition(m, "closed", "user-stopped");
+      this.commit(m);
+      if (wasActive) {
+        try { await this.cancelOwnWork(m); } catch { /* best effort */ }
+      }
+      closed.push(m.id);
+    }
+    return { closed };
   }
 
   /** 房删除级联：清掉引用死房的孤儿工单（活动中的先尽力取消执行） */
@@ -937,7 +989,8 @@ export class MissionManager {
         m.error = flowFailure ?? taskFailure?.failureMessage ?? "flow finished with failed tasks";
         this.transition(m, "closed", "flow-tasks-failed");
       } else {
-        this.transition(m, "review");
+        // h1：完成即关闭——执行收敛直接落终态，不再停留 review 等人工处置
+        this.transition(m, "closed", "completed");
       }
     } else if (phase === "cancelled") {
       this.transition(m, "closed", "flow-cancelled");
@@ -999,8 +1052,9 @@ export class MissionManager {
     if (!flow || !m.flowId || flowId !== m.flowId || flow.phase !== "awaiting-retry")
       throw new Error("no matching awaiting-retry flow for this mission");
     const failedIds = flow.tasks.filter((t) => t.status === "failed").map((t) => t.id ?? "");
-    if (failedIds.length === 0) throw new Error("no failed tasks to retry");
-    if (!this.deps.retryFailedTasks(m.roomId, failedIds)) {
+    // b1：无 failed 任务不等于无可恢复工作——maxRounds 交还时 committed pending 批次在图，
+    // 不传 taskIds 走 continueFlow 恢复派发；此前直接抛错，工单级重试对该场景是死按钮
+    if (!this.deps.retryFailedTasks(m.roomId, failedIds.length > 0 ? failedIds : undefined)) {
       this.commit(m);
       return snapshot(m);
     }
@@ -1035,12 +1089,13 @@ export class MissionManager {
     if (!room) return;
     const anyBusy = room.members.some((mem) => {
       if (!this.deps.isBusy(mem.sessionId)) return false;
-      // 归属他房的回合不计入本 mission 收敛
-      return !(this.deps.roomIdForTurn && this.deps.roomIdForTurn(mem.sessionId) !== m.roomId);
+      // 仅明确归属他房的回合不计入；无归属（房外/单聊 busy）说明本 mission 排队工作未完结，计入防提前收敛
+      const turnRoom = this.deps.roomIdForTurn?.(mem.sessionId);
+      return !(turnRoom !== undefined && turnRoom !== m.roomId);
     });
     if (anyBusy || this.deps.hasActiveFlow(m.roomId)) return;
     if (m.error) this.transition(m, "closed", "turn-error");
-    else this.transition(m, "review");
+    else this.transition(m, "closed", "completed");
   }
 
   onTurnDone(sessionId: string, roomId: string | undefined, output: string): void {
@@ -1138,6 +1193,42 @@ export class MissionManager {
     m.acceptance = { at: Date.now(), note: typeof note === "string" ? note.trim() : "" };
     this.transition(m, "closed");
     return this.commit(m);
+  }
+
+  /** h1 创建即启动：默认创建后立即 start；start:false 显式搁置才落 draft。
+   *  start 失败（成员不可用/派发异常）不摧毁工单——按 g1 语义已回滚 draft，错误置 error 字段可读 */
+  async createAuto(
+    input: Parameters<MissionManager["create"]>[0],
+    opts?: { start?: boolean },
+  ): Promise<MissionSnapshot> {
+    const created = this.create(input);
+    // f1：幂等归并只返回既有工单——auto-start 仅作用于本次新建；
+    // 显式搁置（start:false 落 draft）语义神圣，幂等重放不得自动唤醒
+    if ((created as { alreadyExists?: boolean }).alreadyExists === true) return created;
+    if (opts?.start === false || created.status !== "draft") return created;
+    try {
+      return await this.start(created.id);
+    } catch (e) {
+      const cur = this.missions.get(created.id);
+      if (cur && !cur.error) {
+        cur.error = `auto-start failed: ${String(e)}`;
+        this.commit(cur);
+      }
+      return this.get(created.id) ?? created;
+    }
+  }
+
+  /** h1 存量迁移：批量将 review 工单置 closed/completed（一次性迁移路径，不静默改写） */
+  async completeReview(filter?: { roomId?: string }): Promise<{ completed: number; ids: string[] }> {
+    const ids: string[] = [];
+    for (const m of this.missions.values()) {
+      if (m.status !== "review") continue;
+      if (filter?.roomId && m.roomId !== filter.roomId) continue;
+      this.transition(m, "closed", "completed");
+      this.commit(m);
+      ids.push(m.id);
+    }
+    return { completed: ids.length, ids };
   }
 
   rework(id: string, note?: unknown): MissionSnapshot {

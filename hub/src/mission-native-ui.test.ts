@@ -39,9 +39,10 @@ test("goal 徽标：执行模式、状态与轮次文案中英齐全，完成与
   }
 });
 
-test("draft UI: 关闭/创建后的提前返回不能跳过 React Hook", () => {
+test("draft UI: 无效草稿的提前返回不能跳过 React Hook", () => {
   const source = fs.readFileSync(new URL("../../desktop/src/screens/MissionPanel.tsx", import.meta.url), "utf8");
   const start = source.indexOf("function MissionDraftCard(");
   const component = source.slice(start);
-  assert.ok(component.indexOf("if (dismissed) return") > component.lastIndexOf("= useState"));
+  assert.ok(component.indexOf("if (!valid) return null") > component.indexOf("useEffect("));
+  assert.equal(component.includes("if (dismissed) return"), false);
 });

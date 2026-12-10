@@ -55,10 +55,17 @@ function makeHarness(
     { sessionId: "s2", name: "coder" },
   ],
   mode: "mention" | "conductor" | "auto" = "mention",
+  seed: Array<Record<string, unknown>> = [],
 ): Harness {
   const { dir, store } = tmpStore();
   const rooms = new RoomManager();
   const room = rooms.create("t", members, mode, { conductorId: "s1" });
+  if (seed.length > 0) {
+    store.setMeta("missions.v1", JSON.stringify(seed.map((s) => ({
+      goal: "legacy", acceptanceCriteria: ["done"], ownerSessionId: "s1", scope: "", constraints: [],
+      createdAt: 1, updatedAt: 2, supplements: [], roomId: room.roomId, ...s,
+    }))));
+  }
   const broadcasts: Broadcast[] = [];
   const busy = new Set<string>();
   const dispatched: { text: string; note?: string }[] = [];
@@ -168,7 +175,8 @@ function pushFlow(h: Harness, phase: string, tasks: Record<string, unknown>[] = 
 function driveToReview(h: Harness, missionId: string) {
   h.state.activeFlow = false;
   pushFlow(h, "done", [{ id: "t1", status: "done", output: "shipped" }]);
-  assert.equal(h.manager.get(missionId)?.status, "review");
+  // h1：flow done 收敛直连 closed/completed（helper 名保留兼容各调用点）
+  assert.equal(h.manager.get(missionId)?.status, "closed");
 }
 
 const KEBAB = /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/;
@@ -198,14 +206,13 @@ describe("迁移表合法边（3 态机现状钉住，重构不得回归）", ()
     assert.equal(h.manager.get(m.id)?.reasonCode, undefined);
   });
 
-  it("active→review→closed（验收）；active→closed（失败任务）", async () => {
+  it("active→closed/completed（h1 完成即关闭）；active→closed（失败任务）", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     driveToReview(h, m.id);
-    h.manager.accept(m.id);
     assert.equal(h.manager.get(m.id)?.status, "closed");
-    assert.ok(h.manager.get(m.id)?.acceptance !== undefined);
+    assert.equal(h.manager.get(m.id)?.reasonCode, "completed", "h1：收敛直连终态不经过 review");
 
     const h2 = makeHarness(undefined, "conductor");
     const m2 = makeMission(h2);
@@ -234,17 +241,15 @@ describe("迁移表合法边（3 态机现状钉住，重构不得回归）", ()
     assert.equal(h2.manager.get(m2.id)?.reasonCode, "user-stopped");
   });
 
-  it("徽标等待中 flow done → review / 失败 → closed；review→closed（stop）", async () => {
+  it("徽标等待中 flow done → closed/completed / 失败 → closed/flow-tasks-failed", async () => {
     const h = makeHarness(undefined, "conductor");
     const m = makeMission(h);
     await startWithFlow(h, m.id);
     pushFlow(h, "awaiting-input");
     h.state.activeFlow = false;
     pushFlow(h, "done", [{ id: "t1", status: "done", output: "ok" }]);
-    assert.equal(h.manager.get(m.id)?.status, "review");
-    await h.manager.stop(m.id);
     assert.equal(h.manager.get(m.id)?.status, "closed");
-    assert.equal(h.manager.get(m.id)?.reasonCode, "user-stopped");
+    assert.equal(h.manager.get(m.id)?.reasonCode, "completed");
 
     const h2 = makeHarness(undefined, "conductor");
     const m2 = makeMission(h2);
@@ -458,11 +463,9 @@ describe("history.search missionId 过滤", () => {
 
 describe("review 不占房", () => {
   it("review 状态下同房间可开新工单", async () => {
-    const h = makeHarness(undefined, "conductor");
-    const m = makeMission(h);
-    await startWithFlow(h, m.id);
-    driveToReview(h, m.id);
-    assert.equal(h.manager.get(m.id)?.status, "review");
+    // h1 后 review 仅见于遗留数据：种子注入存量 review 工单验证其不占房
+    const h = makeHarness(undefined, "conductor", [{ id: "msrh1", status: "review" }]);
+    assert.equal(h.manager.get("msrh1")?.status, "review");
     const m2 = makeMission(h, { goal: "second" });
     const snap = await startWithFlow(h, m2.id);
     assert.equal(snap.status, "active");
@@ -544,27 +547,23 @@ describe("closed 五路径 reasonCode", () => {
   });
 
   it("closed-for-rework：母单随 rework 关闭", async () => {
-    const h = makeHarness(undefined, "conductor");
-    const m = makeMission(h);
-    await startWithFlow(h, m.id);
-    driveToReview(h, m.id);
-    const child = h.manager.rework(m.id, "验收不通过");
-    assert.equal(reasonOf(h, m.id), "closed-for-rework");
-    assert.equal(h.manager.get(m.id)?.status, "closed");
-    assert.equal(child.parentMissionId, m.id);
+    // h1 后 review 仅见于遗留数据：种子注入验证存量母单返工关闭语义
+    const h = makeHarness(undefined, "conductor", [{ id: "msrh2", status: "review" }]);
+    const child = h.manager.rework("msrh2", "验收不通过");
+    assert.equal(reasonOf(h, "msrh2"), "closed-for-rework");
+    assert.equal(h.manager.get("msrh2")?.status, "closed");
+    assert.equal(child.parentMissionId, "msrh2");
   });
 });
 
 describe("TDD-red：accept() 固化 finishedAt", () => {
   it("finishedAt 取验收时刻而非 flow done 时刻", async () => {
-    const h = makeHarness(undefined, "conductor");
-    const m = makeMission(h);
-    await startWithFlow(h, m.id);
-    driveToReview(h, m.id);
-    const flowDoneAt = h.manager.get(m.id)?.finishedAt;
-    assert.ok(typeof flowDoneAt === "number");
+    // h1 后 review 仅见于遗留数据：种子注入存量 review（finishedAt 为 flow 完成时刻）
+    const h = makeHarness(undefined, "conductor", [{ id: "msrh3", status: "review", finishedAt: 1000 }]);
+    const flowDoneAt = h.manager.get("msrh3")?.finishedAt;
+    assert.equal(flowDoneAt, 1000);
     await new Promise((r) => setTimeout(r, 10));
-    const snap = h.manager.accept(m.id);
+    const snap = h.manager.accept("msrh3");
     assert.ok(snap.finishedAt !== undefined && snap.finishedAt >= snap.acceptance!.at);
     assert.ok(snap.finishedAt! > flowDoneAt!, "accept 应把 finishedAt 推进到验收时刻");
   });
@@ -596,7 +595,8 @@ describe("P0：reconcile 按归属重绑续跑", () => {
     const r = restoredManager(h, flowView("f1", "done", [{ id: "t1", status: "done" }], m.id), false);
     r.reconcile();
     const rec = r.get(m.id) as { status: string; reasonCode?: string } | undefined;
-    assert.equal(rec?.status, "review");
+    assert.equal(rec?.status, "closed", "h1：bound done flow  reconcile 映射为 completed 终态");
+    assert.equal(rec?.reasonCode, "completed");
     assert.notEqual(rec?.reasonCode, "interrupted-restart");
   });
 

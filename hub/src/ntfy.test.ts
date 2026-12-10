@@ -62,3 +62,52 @@ test("notifyIfOffline: fetch 异常吞掉不炸 hub", async () => {
   );
   assert.equal(await pusher.notifyIfOffline("r1", "房甲", "task.done", 0), false);
 });
+
+test("f1: 中文 detail 的 Title header 必须 ASCII 安全（ByteString 不抛错），中文内容留 body", async () => {
+  const calls: { headers: Record<string, string>; body: string }[] = [];
+  const spy = (async (_url: RequestInfo | URL, init?: RequestInit) => {
+    calls.push({
+      headers: (init?.headers ?? {}) as Record<string, string>,
+      body: String(init?.body ?? ""),
+    });
+    return new Response("ok", { status: 200 });
+  }) as typeof fetch;
+  const pusher = new NtfyPusher({ enabled: true, url: "http://n.local", topic: "t", maxPerHour: 6 }, spy);
+  const sent = await pusher.notifyIfOffline("r1", "房甲", "attention", 0, "等待输入");
+  assert.equal(sent, true);
+  const title = calls[0]!.headers.Title ?? "";
+  // ByteString 约束：header 值不得含 >U+00FF 字符（undici 直接抛 TypeError）
+  for (const ch of title) assert.ok(ch.codePointAt(0)! <= 0xff, `Title 含非 latin1 字符: ${JSON.stringify(title)}`);
+  // 中文语义不丢：body 携带完整中文标签
+  assert.match(calls[0]!.body, /等待输入/);
+});
+
+test("f1: 真实 undici fetch 最小复现——中文 Title 修复后端到端投递成功不抛 ByteString", async () => {
+  const { createServer } = await import("node:http");
+  const received: { title: string | undefined; body: string }[] = [];
+  const server = createServer((req, res) => {
+    let body = "";
+    req.on("data", (c) => body += c);
+    req.on("end", () => {
+      received.push({ title: req.headers.title as string | undefined, body });
+      res.writeHead(200).end("ok");
+    });
+  });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as { port: number }).port;
+  try {
+    // 基线对照：中文 header 直传 undici 必抛 ByteString（r1 最小复现钉死）
+    await assert.rejects(
+      () => fetch(`http://127.0.0.1:${port}`, { method: "POST", headers: { Title: "[agent-hub] 有待你处理事项·等待输入" } }),
+      /ByteString/,
+    );
+    // 修复后：走 NtfyPusher 真实 fetch（不注入 spy）——端到端投递成功
+    const pusher = new NtfyPusher({ enabled: true, url: `http://127.0.0.1:${port}`, topic: "t", maxPerHour: 6 });
+    const sent = await pusher.notifyIfOffline("r1", "房甲", "attention", 0, "等待输入");
+    assert.equal(sent, true, "修复后真实 fetch 投递成功");
+    assert.equal(received.length, 1);
+    assert.match(received[0]!.body, /房甲：有待你处理事项·等待输入/);
+  } finally {
+    server.close();
+  }
+});

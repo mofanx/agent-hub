@@ -1579,6 +1579,17 @@ export class RoomModeManager {
       return this.handleMention(room, text, mergedOptions);
     }
 
+    // g1①僵尸 flow 收割：mission 派发遇外来 flow 时，若房内无任何成员在执行（busy），
+    // 该 flow 是编排已死/掉线的残余——收割后按无 flow 正常派发；确有成员在执行才走归属保护
+    const missionDispatchId = options?.missionId;
+    if (missionDispatchId && this.hasActiveFlow(room.roomId)) {
+      const f = this.getFlow(room.roomId);
+      if (f?.missionId !== missionDispatchId &&
+          !room.members.some((mem) => this.agent.isBusy(mem.sessionId))) {
+        await this.cancelActive(room.roomId, "清理无活跃成员的残余 flow");
+        this.emitFlowUpdate(room.roomId);
+      }
+    }
     // 活跃流程中的新消息默认视为补充/答复，不再取消编排；显式取消词或 /stop 除外
     if (this.hasActiveFlow(room.roomId)) {
       // 归属预检：mission 派发遇任何非本 mission 的活跃 flow（含无标记）→ 显式失败；

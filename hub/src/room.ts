@@ -434,9 +434,7 @@ function shouldSkipFile(name: string): boolean {
 }
 
 const MISSION_DRAFT_GUIDE =
-  "目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可），客户端会渲染成可编辑确认卡，由用户点击创建——不要直接声称已创建。用户说『启动工单 X』时，提示其在工单卡/面板上点启动（mission.start 是客户端操作，成员无此工具）。";
-const MISSION_DRAFT_GUIDE_AUTO =
-  "当用户消息含明确可交付目标且验收语义清晰、你有把握直接成稿时，可在 mission 块 JSON 顶层加 \"auto\": true——它仅是给客户端的提示（草稿卡据此可一步创建并启动）；hub 不解析不执行该字段，mission.start 仍是客户端操作。仅在单会话上下文、确有把握时使用。";
+  "目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息足够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可）——客户端对最新草稿块零点击自动创建并启动执行（输出即创建，无需用户确认或点击）；创建与启动结果以时间线工单卡为准，不要自行声称已创建或已启动。若用户明确表示『先别做/先记着/暂缓』，不要输出 mission 块——用普通文字记录要点，待用户确认要做时再输出。用户说『启动工单 X』时，提示其在工单卡上点启动（mission.start 是客户端操作，成员无此工具）。";
 
 export class RoomManager {
   private rooms = new Map<string, Room>();
@@ -454,9 +452,9 @@ export class RoomManager {
   private hasBoundMission?: (sessionId: string) => boolean;
   private hasRoomMission?: (roomId: string) => boolean;
 
-  /** mission 起草引导文案：已绑活跃工单的会话摘除 auto 子句。房路径与单会话路径共用 */
+  /** mission 起草引导文案：已绑活跃工单的会话整体摘除引导（客户端占用守卫下起草必空转）。房路径与单会话路径共用 */
   missionDraftGuidanceFor(sessionId: string): string {
-    return MISSION_DRAFT_GUIDE + (this.hasBoundMission?.(sessionId) ? "" : MISSION_DRAFT_GUIDE_AUTO);
+    return this.hasBoundMission?.(sessionId) ? "" : MISSION_DRAFT_GUIDE;
   }
 
   setRoleResolver(getPersona: (roleId: string) => string | undefined): void {

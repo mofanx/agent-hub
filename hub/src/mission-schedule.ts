@@ -166,7 +166,7 @@ export async function runMissionTask(
     throw new Error("mission template target mismatch");
   const room = deps.getRoom(tpl.roomId);
   if (!room) throw new Error(`unknown room: ${tpl.roomId}`);
-  if (task.missionAutoStart && !allMembersAvailable(room, deps.isAvailable))
+  if (task.missionAutoStart !== false && !allMembersAvailable(room, deps.isAvailable))
     throw new Error(`room ${room.roomId} has unavailable members; auto start skipped`);
   const occupied =
     deps.hasActiveFlow(room.roomId) ||
@@ -185,7 +185,8 @@ export async function runMissionTask(
     maxAutoRetries: tpl.maxAutoRetries,
     contractDedupeExcludeMissionId: tpl.sourceMissionId,
   });
-  if (task.missionAutoStart) {
+  // h1 创建即启动：默认自动启动，仅显式 missionAutoStart===false 落 draft
+  if (task.missionAutoStart !== false) {
     await deps.startMission(draft.id);
     return "started";
   }

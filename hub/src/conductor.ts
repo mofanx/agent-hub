@@ -2722,13 +2722,25 @@ export class ConductorOrchestrator {
       return;
     }
     if (decision?.decision === "continue" && decision.tasks.length > 0) {
-      // 跟进轮次预算：超限不再派新批次，置 awaiting-retry 交还用户
+      // 跟进轮次预算：超限置 awaiting-retry 交还用户。
+      // b1：决策任务不得丢弃——先入图为 pending（用户在编排卡可见、轮次按承诺计入），
+      // 恢复时经 working 恢复点由 scheduleTasks 真正派发；此前决策被静默吞掉，
+      // 重试空转 scheduleTasks 无可派发节点直进汇总（用户点多少次都一样）。
       if (flow.maxRounds !== null && flow.rounds >= flow.maxRounds) {
-        flow.phase = "awaiting-retry";
+        const added = this.appendTasks(flow, room, decision.tasks);
+        if (added > 0 && flow.phase !== "awaiting-retry") {
+          flow.iteration += 1;
+          flow.rounds += 1;
+          flow.reviewReason = decision.reason;
+        }
+        if (flow.phase !== "awaiting-retry") {
+          flow.blockedStage = "working";
+          flow.phase = "awaiting-retry";
+        }
         this.emitFlow?.(flow.roomId);
         this.notice({
           roomId: flow.roomId,
-          message: `跟进轮次已达上限（${flow.rounds}/${flow.maxRounds}），编排已暂停等待你接手：发送新消息继续处理`,
+          message: `跟进轮次已达上限（${flow.rounds}/${flow.maxRounds}），编排已暂停等待你接手：发送新消息或点击重试继续处理`,
         });
         return;
       }
@@ -2898,8 +2910,13 @@ export class ConductorOrchestrator {
     } else {
       delete flow.failureMessage;
       delete flow.blockedStage;
-      if (flow.maxIterations !== null && flow.iteration >= flow.maxIterations) flow.maxIterations = flow.iteration + 1;
-      if (flow.maxRounds !== null && flow.rounds >= flow.maxRounds) flow.maxRounds = flow.rounds + 1;
+      // b1：预算放宽仅在无 committed pending 批次时——pending 在图说明轮次已于决策入图时计入，
+      // 再放宽会让下一批次免审批泄漏一轮（double-pay）
+      const hasCommittedPending = [...flow.tasks.values()].some((t) => t.status === "pending");
+      if (!hasCommittedPending) {
+        if (flow.maxIterations !== null && flow.iteration >= flow.maxIterations) flow.maxIterations = flow.iteration + 1;
+        if (flow.maxRounds !== null && flow.rounds >= flow.maxRounds) flow.maxRounds = flow.rounds + 1;
+      }
       flow.phase = "working";
       this.emitFlow?.(roomId);
       const resume = stage === "summarizing"

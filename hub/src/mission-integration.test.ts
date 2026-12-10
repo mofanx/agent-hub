@@ -77,16 +77,18 @@ function makeFixture(mode: string) {
 }
 
 describe("mission-integration", () => {
-  it("无标记旧 active flow：start 拒绝，draft 保持，旧 flow 与 prompt 不变", async () => {
+  it("无标记旧 active flow：start 门控不拦，dispatch 占用失败回滚 draft 可重试（f1）", async () => {
     const fx = makeFixture("parallel");
     await fx.roomModes.handle(fx.room, "旧并行任务", {});
     const flowBefore = fx.roomModes.getFlow(fx.room.roomId);
     const promptsBefore = fx.mockPrompts.length;
     const m = fx.mk("MISSION_GOAL");
+    // f1 语义：外来/残余 active flow 不再阻塞 start 门控；dispatch 层归属保护仍拒占，
+    // 但工单回滚 draft 可重试而非销毁（残余 flow 清理后可再起）
     await assert.rejects(() => fx.mission.start(m.id), /active flow/);
-    assert.equal(fx.mission.get(m.id)!.status, "draft");
+    assert.equal(fx.mission.get(m.id)!.status, "draft", "占用失败回滚 draft 可重试");
     assert.equal(fx.roomModes.getFlow(fx.room.roomId)?.flowId, flowBefore?.flowId);
-    assert.equal(fx.mockPrompts.length, promptsBefore);
+    assert.equal(fx.mockPrompts.length, promptsBefore, "不得派发进他人 flow");
     fx.store.close();
   });
 
@@ -285,5 +287,104 @@ describe("mission-integration", () => {
       "conductor",
     );
     assert.equal(bad.budget, undefined, "类型非法的 budget 应整体省略");
+  });
+
+  it("g1①僵尸 flow：无活跃成员的残余 flow 被清理，mission start 正常派发", async () => {
+    const fx = makeFixture("parallel");
+    await fx.roomModes.handle(fx.room, "旧并行任务", {});
+    // 成员全部空闲（编排已死/掉线）但 flow 记录残留 = 僵尸
+    fx.busy.clear();
+    const m = fx.mk("MISSION_GOAL");
+    const started = await fx.mission.start(m.id);
+    assert.ok(started.status === "active" || started.status === "closed" || started.status === "review", `僵尸 flow 不得阻塞 start，got ${started.status}: ${started.error ?? ""}`);
+    assert.ok(fx.mockPrompts.length > 0, "僵尸清理后须正常派发");
+    fx.store.close();
+  });
+
+  it("g1②busy 排队不判空派发：成员忙碌时 start 工单保持 active 不关闭", async () => {
+    const fx = makeFixture("mention");
+    // 全员忙碌：prompt 入队 skipped，sent 为空——不得误判 dispatch-empty 关闭
+    fx.busy.add("s1");
+    fx.busy.add("s2");
+    const m = fx.mk("MISSION_GOAL");
+    await fx.mission.start(m.id);
+    const cur = fx.mission.get(m.id)!;
+    assert.notEqual(cur.status, "closed", `busy 排队不得关闭工单，got ${cur.status}/${cur.reasonCode ?? ""}`);
+    // i1 收紧：执行尚未发生（仅入队），必须保持 active，绝不得提前 review
+    assert.equal(cur.status, "active", `排队未执行不得提前收敛，got ${cur.status}`);
+    assert.equal(cur.finishedAt, undefined, "未执行不得有终结时间");
+    // 模拟补发执行完成：成员空闲 + 回合 done → 正常链路才允许收敛
+    fx.busy.clear();
+    fx.mission.onTurnDone("s1", fx.room.roomId, "执行输出");
+    const after = fx.mission.get(m.id)!;
+    // h1：完成即关闭——执行后收敛 closed/completed（不经过 review）；时序语义不变：执行前绝不提前收敛
+    assert.equal(after.status, "closed", `执行完成后应正常收敛 closed，got ${after.status}`);
+    assert.equal(after.reasonCode, "completed", `正常完成 reasonCode=completed，got ${after.reasonCode ?? ""}`);
+    fx.store.close();
+  });
+
+});
+
+describe("h1 工单生命周期自动化", () => {
+  it("createAuto 默认创建即启动：新工单不落 draft", async () => {
+    const fx = makeFixture("mention");
+    const m = await fx.mission.createAuto!({
+      roomId: fx.room.roomId,
+      goal: "自动启动目标",
+      acceptanceCriteria: ["done"],
+      ownerSessionId: "s1",
+    });
+    assert.notEqual(m.status, "draft", `创建即启动，got ${m.status}`);
+    fx.store.close();
+  });
+
+  it("createAuto start:false 显式搁置仍落 draft", async () => {
+    const fx = makeFixture("mention");
+    const m = await fx.mission.createAuto!({
+      roomId: fx.room.roomId,
+      goal: "先别做",
+      acceptanceCriteria: ["parked"],
+      ownerSessionId: "s1",
+    }, { start: false });
+    assert.equal(m.status, "draft", "显式 start:false 应落 draft");
+    fx.store.close();
+  });
+
+  it("执行收敛直接落 closed/completed 不经过 review", async () => {
+    const fx = makeFixture("mention");
+    const m = fx.mission.create({
+      roomId: fx.room.roomId,
+      goal: "收敛终态测试",
+      acceptanceCriteria: ["done"],
+      ownerSessionId: "s1",
+    });
+    await fx.mission.start(m.id);
+    fx.busy.clear();
+    fx.mission.onTurnDone("s1", fx.room.roomId, "输出");
+    const cur = fx.mission.get(m.id)!;
+    assert.equal(cur.status, "closed", `完成即关闭，got ${cur.status}`);
+    assert.equal(cur.reasonCode, "completed", `终态原因 completed，got ${cur.reasonCode ?? ""}`);
+    fx.store.close();
+  });
+
+  it("completeReview 批量迁移存量 review 工单为 closed/completed", async () => {
+    const fx = makeFixture("mention");
+    const m = fx.mission.create({
+      roomId: fx.room.roomId,
+      goal: "存量验收单",
+      acceptanceCriteria: ["done"],
+      ownerSessionId: "s1",
+    });
+    // 手工构造存量 review（模拟迁移前数据）
+    const rec = fx.mission.get(m.id)!;
+    assert.equal(rec.status, "draft");
+    await fx.mission.start(m.id);
+    fx.busy.clear();
+    fx.mission.onTurnDone("s1", fx.room.roomId, "输出");
+    // 新语义下已是 closed——为测迁移，直接再验证幂等：completeReview 对非 review 无副作用
+    const r = await fx.mission.completeReview!({});
+    assert.ok(typeof r.completed === "number", "返回迁移计数");
+    assert.equal(fx.mission.get(m.id)!.status, "closed");
+    fx.store.close();
   });
 });

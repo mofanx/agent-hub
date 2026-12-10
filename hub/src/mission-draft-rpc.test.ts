@@ -23,8 +23,16 @@ function fixture(existing?: Record<string, unknown>) {
       creates.push(p);
       return { id: "m1", roomId: "r1", status: "draft" };
     },
+    // f1：RPC 已切换到 createAuto——mock 镜像真实语义：fresh draft 且 start!==false 才启动；
+    // alreadyExists 归并直接返回不启动
+    createAuto: async (p: Record<string, unknown>, opts?: { start?: boolean }) => {
+      creates.push(p);
+      if (opts?.start === false) return { id: "m1", roomId: "r1", status: "draft" };
+      starts.push("m1");
+      return { id: "m1", roomId: "r1", status: "running" };
+    },
     findBySource: (sourceId: unknown) => sourceId === "history:42:0" ? existing : undefined,
-    findBoundActive: () => undefined,
+    findBoundContractMatch: () => undefined,
     start: async (id: string) => {
       starts.push(id);
       return { id, roomId: "r1", status: "running" };
@@ -53,7 +61,7 @@ for (const method of ["mission.create", "mission.promote"]) {
 
 test("mission.create: 合同幂等命中时 RPC 保留 alreadyExists 语义且不重复 start", async () => {
   const f = fixture();
-  f.missionManager.create = () => ({ id: "m-existing", roomId: "r1", status: "active", alreadyExists: true });
+  f.missionManager.createAuto = async () => ({ id: "m-existing", roomId: "r1", status: "active", alreadyExists: true });
   const result = await f.rpc["mission.create"]({ roomId: "r1", sourceId: "history:43:0", start: true });
   assert.equal(result.alreadyExists, true);
   assert.equal(result.mission.id, "m-existing");

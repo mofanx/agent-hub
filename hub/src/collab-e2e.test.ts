@@ -2856,7 +2856,7 @@ describe("collab-e2e", () => {
     }
   });
 
-  it("mission 集成：conductor 全生命周期 → awaiting-acceptance，worker done 不提前终结", async () => {
+  it("mission 集成：conductor 全生命周期 → completed 终态，worker done 不提前终结", async () => {
     const h = makeHarness(
       [
         { sessionId: "s1", name: "leader" },
@@ -2895,7 +2895,7 @@ describe("collab-e2e", () => {
         acceptanceCriteria: ["实现完成且经独立验证"],
       });
       await missions.start(m.id);
-      assert.match(h.lastPrompt("s1")!.text, /Execute the user-approved task contract/);
+      assert.match(h.lastPrompt("s1")!.text, /Execute the task contract/);
       assert.match(h.lastPrompt("s1")!.text, /"missionId"/);
       assert.equal(missions.get(m.id)?.status, "active");
 
@@ -2928,19 +2928,20 @@ describe("collab-e2e", () => {
       await turnDone("s1", "最终答复：已完成实现并通过独立验证");
       await tick();
       const cur = missions.get(m.id)!;
-      assert.equal(cur.status, "review", "flow done 后等待用户验收");
-      assert.equal(cur.acceptance, undefined, "flow done 不等于验收");
+      assert.equal(cur.status, "closed", "h1：flow done 收敛即完成关闭");
+      assert.equal(cur.reasonCode, "completed");
+      assert.equal(cur.acceptance, undefined, "自动完成无人工验收痕迹");
       assert.equal(h.manager.hasActiveFlow(h.room.roomId), false);
       // 终态后迟到事件不复活
       await turnDone("s2", "迟到输出");
-      assert.equal(missions.get(m.id)?.status, "review");
+      assert.equal(missions.get(m.id)?.status, "closed");
     } finally {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 
-  it("mission 集成：mention 无 flow 模式 → 全部成员 done 才 review", async () => {
+  it("mission 集成：mention 无 flow 模式 → 全部成员 done 才收敛完成", async () => {
     const members = [
       { sessionId: "s1", name: "a" },
       { sessionId: "s2", name: "b" },
@@ -2996,12 +2997,12 @@ describe("collab-e2e", () => {
         ["s1", "s2"],
         "mention 无 @ 回退全体成员",
       );
-      assert.match(prompts[0]!.text, /Execute the user-approved task contract/);
+      assert.match(prompts[0]!.text, /Execute the task contract/);
       await turnDone("s1", "a 的评估");
       assert.equal(missions.get(m.id)?.status, "active", "b 未完成不终结");
       await turnDone("s2", "b 的评估");
       const cur = missions.get(m.id)!;
-      assert.equal(cur.status, "review");
+      assert.equal(cur.status, "closed");
     } finally {
       store.close();
       fs.rmSync(dir, { recursive: true, force: true });
@@ -3082,13 +3083,13 @@ describe("mission e2e v3", () => {
       assert.equal(h.missions.get(m.id)!.status, "active");
       // 决策回合完成 → 不应终结 mission；self 应答 prompt 续派
       await h.turnDone("s1", AUTO_SELF);
-      assert.notEqual(h.missions.get(m.id)!.status, "review", "auto 决策回合不得终结");
+      assert.notEqual(h.missions.get(m.id)!.status, "closed", "auto 决策回合不得终结");
       const selfPrompt = h.prompts.filter((p) => p.sessionId === "s1").length;
       assert.equal(selfPrompt, 2, "self 模式下应续派主持人执行 prompt");
-      // self 工作完成 → review
+      // self 工作完成 → closed/completed（h1）
       await h.turnDone("s1", "方案评估完成：选 A");
       const cur = h.missions.get(m.id)!;
-      assert.equal(cur.status, "review");
+      assert.equal(cur.status, "closed");
     } finally {
       h.cleanup();
     }
@@ -3115,7 +3116,7 @@ describe("mission e2e v3", () => {
       assert.equal(h.missions.get(m.id)!.status, "active");
       await h.turnDone("s2", "修复完成，回归通过");
       const cur = h.missions.get(m.id)!;
-      assert.equal(cur.status, "review");
+      assert.equal(cur.status, "closed");
       // stop 取消应覆盖 relay worker（此处已终态，改用运行态验证交给单测）
     } finally {
       h.cleanup();

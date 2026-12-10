@@ -276,14 +276,18 @@ describe("room", () => {
     assert.ok(!prompt.includes("@s2"));
   });
 
-  it("buildPrompt 房间 direct prompt 保留 manual 起草引导但不含 auto 语义", () => {
+  it("buildPrompt 房间 direct prompt 保留起草引导且为零点击语义，无过时确认/auto 措辞", () => {
     const rooms = new RoomManager();
     const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }]);
     const prompt = rooms.buildPrompt(room.roomId, "帮我把 X 做出来并验收", "s1");
     assert.ok(prompt.includes("目标工单起草"));
-    assert.ok(!prompt.includes('"auto": true'));
+    assert.ok(prompt.includes("零点击自动创建并启动"));
     assert.ok(prompt.includes("mission.start 是客户端操作"));
-    assert.ok(rooms.missionDraftGuidanceFor("s1").includes('"auto": true'));
+    for (const stale of ['"auto": true', "可编辑确认卡", "点击创建", "一步创建"]) {
+      assert.ok(!prompt.includes(stale), `direct prompt 不应含过时措辞: ${stale}`);
+      assert.ok(!rooms.missionDraftGuidanceFor("s1").includes(stale), `会话引导不应含过时措辞: ${stale}`);
+    }
+    assert.ok(rooms.missionDraftGuidanceFor("s1").includes("零点击自动创建并启动"));
   });
 
   it("buildPrompt 房间已有非终态工单时 suppress 起草引导；编排上下文不注入", () => {
@@ -302,8 +306,8 @@ describe("room", () => {
     assert.ok(direct.includes("目标工单起草"));
     assert.ok(!direct.includes('"auto": true'));
     rooms.setMissionBoundChecker((sid) => sid === "s1");
-    assert.ok(!rooms.missionDraftGuidanceFor("s1").includes('"auto": true'));
-    assert.ok(rooms.missionDraftGuidanceFor("s2").includes('"auto": true'));
+    assert.ok(!rooms.missionDraftGuidanceFor("s1").includes("目标工单起草"), "已绑活跃工单会话应整体摘除引导");
+    assert.ok(rooms.missionDraftGuidanceFor("s2").includes("目标工单起草"), "未绑定会话保留引导");
   });
 
   it("buildPrompt 按 dependsOn 只注入上游 task 的 artifact", () => {

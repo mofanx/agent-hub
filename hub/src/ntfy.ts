@@ -32,6 +32,16 @@ const KIND_LABEL: Record<NtfyKind, string> = {
   "task.done": "任务已完成",
 };
 
+/** f1：HTTP header 值受 ByteString 约束（>U+00FF 直接抛 TypeError，中文通知曾被静默吞掉）。
+ *  RFC 2047 base64 编码为纯 ASCII——ntfy 服务端解码还原中文标题；正文不受影响始终是 UTF-8。 */
+export function headerSafe(value: string): string {
+  for (const ch of value) {
+    const cp = ch.codePointAt(0)!;
+    if (cp > 0xff) return `=?UTF-8?B?${Buffer.from(value, "utf8").toString("base64")}?=`;
+  }
+  return value;
+}
+
 /** 滑动小时窗限频：每房每小时 maxPerHour 条 */
 export class NtfyRateLimiter {
   private windows = new Map<string, number[]>();
@@ -74,7 +84,7 @@ export class NtfyPusher {
       const res = await this.fetchFn(`${this.config.url}/${this.config.topic}`, {
         method: "POST",
         headers: {
-          Title: `[agent-hub] ${label}`,
+          Title: headerSafe(`[agent-hub] ${label}`),
           Priority: "4",
           Tags: kind === "attention" ? "bell" : "white_check_mark",
           Click: `agenthub://attention?roomId=${encodeURIComponent(roomId)}${clickQuery ?? ""}`,

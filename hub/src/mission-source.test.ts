@@ -29,9 +29,10 @@ test("mission source: 同一来源跨客户端和停止后重放返回原工单"
   const first = f.create();
   assert.equal(f.create().id, first.id);
   await f.manager.stop(first.id);
-  assert.equal(f.create().id, first.id);
-  assert.equal(f.create().status, "closed");
-  assert.equal(f.manager.list().length, 1);
+  // f1 语义变更：closed 工单不再经 sourceId 折叠——close-and-recreate 真新建（r2 反证闭环）
+  const reborn = f.create();
+  assert.notEqual(reborn.id, first.id);
+  assert.equal(reborn.status, "draft");
 });
 
 test("mission source: 重启后来源去重仍有效，不重新启动终态工单", async () => {
@@ -39,8 +40,8 @@ test("mission source: 重启后来源去重仍有效，不重新启动终态工�
   const first = f.create();
   await f.manager.stop(first.id);
   const restored = fixture(f.meta);
-  assert.equal(restored.create().id, first.id);
-  assert.equal(restored.create().status, "closed");
+  // f1 语义变更：终态不再折叠，跨重启重建为新工单
+  assert.notEqual(restored.create().id, first.id);
 });
 
 test("mission source: 删除工单后来源仍已消费，不能由旧卡重建", async () => {

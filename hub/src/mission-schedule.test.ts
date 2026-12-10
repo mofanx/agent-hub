@@ -101,23 +101,25 @@ describe("mission schedule", () => {
     assert.throws(() => missionTemplateFrom(m, "room", "other"), /does not match/);
   });
 
-  it("默认触发只生成待确认 draft；显式 autoStart 才启动", async () => {
+  it("h1 语义翻转：默认触发自动启动；显式 autoStart:false 才落 draft", async () => {
     const h = makeMissionHarness();
     const tpl = missionTemplateFrom(h.mission(), "room", h.room.roomId);
     const r1 = await runMissionTask(h.task({ missionTemplate: tpl }), h.deps);
-    assert.equal(r1, "draft");
-    const drafts = h.manager.list().filter((x) => x.status === "draft" && x.id !== tpl.sourceMissionId);
-    assert.equal(drafts.length, 1);
-    assert.equal(drafts[0]!.parentMissionId, undefined);
-    const rRepeat = await runMissionTask(h.task({ missionTemplate: tpl }), h.deps);
-    assert.equal(rRepeat, "draft");
-    assert.equal(h.manager.list().filter((x) => x.status === "draft" && x.id !== tpl.sourceMissionId).length, 1, "重复触发应归并到首个派生 draft，不堆积同合同草稿");
+    assert.equal(r1, "started", "h1：默认创建即启动");
+    const derived = h.manager.list().filter((x) => x.id !== tpl.sourceMissionId);
+    assert.equal(derived.length, 1);
+    assert.notEqual(derived[0]!.status, "draft", "默认不得滞留 draft");
+    // 重复触发：首个派生工单仍 active → occupied 跳过（防堆积的正确语义）；
+    // 若已完成则归并窗口内折叠——两种路径都不得产生第二个派生工单
+    await runMissionTask(h.task({ missionTemplate: tpl }), h.deps).catch(() => "occupied-skipped");
+    assert.equal(h.manager.list().filter((x) => x.id !== tpl.sourceMissionId).length, 1, "重复触发应归并不堆积");
+    // 显式 autoStart:false → 落 draft 搁置
     const h2 = makeMissionHarness();
     const tpl2 = missionTemplateFrom(h2.mission(), "room", h2.room.roomId);
-    const r2 = await runMissionTask(h2.task({ missionTemplate: tpl2, missionAutoStart: true }), h2.deps);
-    assert.equal(r2, "started");
-    const started = h2.manager.list().find((x) => x.status === "active");
-    assert.ok(started);
+    const r2 = await runMissionTask(h2.task({ missionTemplate: tpl2, missionAutoStart: false }), h2.deps);
+    assert.equal(r2, "draft", "显式 autoStart:false 落 draft");
+    const drafts = h2.manager.list().filter((x) => x.status === "draft" && x.id !== tpl2.sourceMissionId);
+    assert.equal(drafts.length, 1);
   });
 
   it("房间被占用/flow/成员忙时跳过不堆 draft", async () => {

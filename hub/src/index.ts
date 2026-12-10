@@ -824,24 +824,24 @@ const missionManager = new MissionManager({
     broadcast({ method, params } as HubEvent);
     // mission 进入终态 → "task.done" 事件唤醒（roomId 取自 mission 快照）
     if (method === "mission.update") {
-      const m = (params as { mission?: { id?: string; roomId?: string; status?: string; reasonCode?: string; acceptance?: unknown } }).mission;
+      const m = (params as { mission?: { id?: string; roomId?: string; status?: string; reasonCode?: string; acceptance?: unknown; error?: string } }).mission;
       if (!m?.roomId) return;
       if (m.status === "closed") {
         fireEventTasks(m.roomId, "task.done", { status: m.status });
         if (m.acceptance !== undefined) notifyOffline(m.roomId, "task.done");
+        // h1：正常完成（completed）零打扰——仅 task.done 离线通知，不进 attention
+        else if (m.reasonCode === "completed") notifyOffline(m.roomId, "task.done");
         // 系统原因失败/中断对用户可见（user-stopped/closed-for-rework 是用户自己点的）
         else if (m.reasonCode !== undefined && m.reasonCode !== "user-stopped" && m.reasonCode !== "closed-for-rework")
           pushMissionAttention(m);
       } else if (m.status === "active" && m.reasonCode !== undefined) {
         // waiting 降徽标位：active+reasonCode（awaiting-input/retry）仍需用户关注
         pushMissionAttention(m);
+      } else if (m.status === "draft" && typeof m.error === "string" && m.error) {
+        // f1：auto-start 前置失败回滚 draft——异常态必须可达用户，进 attention 通道
+        pushMissionAttention(m, "启动失败");
       } else if (m.id) {
         lastMissionAttention.delete(m.id);
-      }
-      // 待验收挂起提醒定时器：进入排一次，离开取消
-      if (m.id) {
-        if (m.status === "review") scheduleAaReminder(m.id, m.roomId);
-        else clearAaReminder(m.id);
       }
     }
   },
@@ -853,7 +853,8 @@ function roomIdForSessionTurn(sessionId: string): string | undefined {
 }
 // 已绑活跃工单的会话不再注入 mission auto 引导——防同会话重复起草
 rooms.setMissionBoundChecker((sid) => missionManager.findBoundActive(sid) !== undefined);
-rooms.setRoomMissionChecker((roomId) => missionManager.list(roomId).some((m) => m.status !== "closed"));
+// suppress 收窄（h1）：仅 active 执行态才抑制起草引导——draft/review 不消耗执行资源，不应永久阻塞新工单入口
+rooms.setRoomMissionChecker((roomId) => missionManager.list(roomId).some((m) => m.status === "active"));
 
 // 编排卡：flowUpdate 离散点同步房史 kind:"flow" 条目（append → hash 脏检查覆写 → 终态定稿），
 // 广播复用 room.process 信封，客户端按 historyId/flowId 配对原位更新
@@ -995,10 +996,6 @@ restoreRuntime
     try {
       missionManager.reconcile();
       persistState();
-      // aaReminders 为内存态：重启后对存量 awaiting-acceptance 单补排一次性提醒
-      for (const snap of missionManager.list()) {
-        if (snap.status === "review") scheduleAaReminder(snap.id, snap.roomId);
-      }
     } catch (err) {
       logError("post-restore reconcile", err);
     }
@@ -1100,42 +1097,21 @@ const REASON_LABEL: Record<string, string> = {
   "closed-for-rework": "返工关闭",
   "awaiting-acceptance": "等待验收",
   "review": "等待验收",
+  "completed": "已完成",
 };
 const reasonLabel = (code: string | undefined): string | undefined =>
   code === undefined ? undefined : (REASON_LABEL[code] ?? code);
 
-/** awaiting-acceptance 挂起提醒：进入时排一次性定时器（不自动过期），离开即取消 */
-const AWAITING_ACCEPTANCE_REMINDER_MS = 30 * 60 * 1000;
-const aaReminders = new Map<string, ReturnType<typeof setTimeout>>();
-
 /** mission attention 推送签名去重：同 status+reasonCode 已推过则跳过，防 commit 重复打扰离线用户 */
 const lastMissionAttention = new Map<string, string>();
 
-function pushMissionAttention(m: { id?: string; roomId?: string; status?: string; reasonCode?: string }): void {
-  const sig = `${String(m.status)}:${m.reasonCode ?? ""}`;
+function pushMissionAttention(m: { id?: string; roomId?: string; status?: string; reasonCode?: string; error?: string }, detail?: string): void {
+  const sig = `${String(m.status)}:${m.reasonCode ?? ""}:${(m.error ?? "").slice(0, 120)}`;
   if (m.id && lastMissionAttention.get(m.id) === sig) return;
   if (m.id) lastMissionAttention.set(m.id, sig);
-  if (m.roomId) notifyOffline(m.roomId, "attention", reasonLabel(m.reasonCode), m.id);
+  if (m.roomId) notifyOffline(m.roomId, "attention", detail ?? reasonLabel(m.reasonCode), m.id);
 }
 
-function scheduleAaReminder(id: string, roomId: string): void {
-  if (aaReminders.has(id)) return;
-  const t = setTimeout(() => {
-    aaReminders.delete(id);
-    if (missionManager.get(id)?.status === "review")
-      notifyOffline(roomId, "attention", reasonLabel("review"), id);
-  }, AWAITING_ACCEPTANCE_REMINDER_MS);
-  t.unref?.();
-  aaReminders.set(id, t);
-}
-
-function clearAaReminder(id: string): void {
-  const t = aaReminders.get(id);
-  if (t !== undefined) {
-    clearTimeout(t);
-    aaReminders.delete(id);
-  }
-}
 
 /** 廉价决策层拦截计数（观测：被谓词省掉的唤醒次数，auto 路由复用同一 wakeGateAllows） */
 const wakeGateStats = new WakeGateStats();
@@ -2212,27 +2188,35 @@ type RequestMessage = {
 const missionIdOf = (p: Record<string, unknown>) => String(p.id ?? p.missionId ?? "");
 const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Promise<unknown>> = {
   "mission.create": async (p) => {
-    const created = missionManager.create({
+    // h1 创建即启动：默认创建后立即执行；仅显式 start:false 落 draft 搁置。
+    // 幂等命中（alreadyExists）不自动启动——尊重既有工单当前状态；auto-start 失败不摧毁工单（回滚 draft 可读错误）
+    const input = {
       roomId: p.roomId, goal: p.goal, acceptanceCriteria: p.acceptanceCriteria,
       scope: p.scope, constraints: p.constraints,
       ownerSessionId: p.ownerSessionId, maxAutoRetries: p.maxAutoRetries,
       boundSessionId: p.boundSessionId,
       sourceId: p.sourceId,
-    });
-    const mission = p.start === true && created.status === "draft" ? await missionManager.start(created.id) : created;
-    return {
-      mission: created.alreadyExists ? { ...mission, alreadyExists: true } : mission,
-      ...(created.alreadyExists ? { alreadyExists: true } : {}),
     };
+    const mission = await missionManager.createAuto(input, { start: p.start !== false });
+    if ((mission as { alreadyExists?: boolean }).alreadyExists === true) return { mission, alreadyExists: true };
+    return { mission };
   },
   "mission.list": (p) => {
     const str = (v: unknown) => (typeof v === "string" && v.trim() ? v.trim() : undefined);
     return { missions: missionManager.list(str(p.roomId), str(p.status)) };
   },
+  "mission.closeAll": async (p) => {
+    const roomId = String(p.roomId ?? "");
+    if (!roomId) throw new Error("roomId required");
+    return missionManager.closeAllNonTerminal(roomId);
+  },
+  "mission.completeReview": async (p) => {
+    const roomId = typeof p.roomId === "string" && p.roomId.trim() ? p.roomId.trim() : undefined;
+    return missionManager.completeReview(roomId ? { roomId } : undefined);
+  },
   "mission.delete": async (p) => {
     const id = missionIdOf(p);
     const result = await missionManager.delete(id, p.force === true);
-    clearAaReminder(id);
     lastMissionAttention.delete(id);
     return result;
   },
@@ -2264,10 +2248,10 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
     const sourced = missionManager.findBySource(p.sourceId);
     if (sourced) {
       if (sourced.boundSessionId !== sessionId) throw new Error("sourceId belongs to another session");
-      const mission = p.start === true && sourced.status === "draft" ? await missionManager.start(sourced.id) : sourced;
-      return { mission, roomId: mission.roomId, alreadyExists: true };
+      // f1：幂等归并只返回既有工单——显式搁置（draft）不得被重放自动唤醒；重启走显式 mission.start
+      return { mission: sourced, roomId: sourced.roomId, alreadyExists: true };
     }
-    const existing = missionManager.findBoundActive(sessionId);
+    const existing = missionManager.findBoundContractMatch(sessionId, p.goal, p.acceptanceCriteria);
     if (existing) {
       return { mission: existing, roomId: existing.roomId, alreadyExists: true };
     }
@@ -2280,7 +2264,7 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
     );
     let mission;
     try {
-      mission = missionManager.create({
+      mission = await missionManager.createAuto({
         roomId: room.roomId,
         goal: p.goal,
         acceptanceCriteria: p.acceptanceCriteria,
@@ -2290,14 +2274,14 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
         maxAutoRetries: p.maxAutoRetries,
         boundSessionId: sessionId,
         sourceId: p.sourceId,
-      });
+      }, { start: p.start !== false });
     } catch (e) {
       try {
         rooms.delete(room.roomId);
       } catch { /* 回滚失败静默——孤儿房比吞错可接受 */ }
       throw e;
     }
-    return { mission: p.start === true ? await missionManager.start(mission.id) : mission, roomId: room.roomId };
+    return { mission, roomId: room.roomId };
   },
 };
 const MISSION_RPC_READONLY: ReadonlySet<string> = new Set(["mission.list", "mission.get"]);
