@@ -123,6 +123,8 @@ adb install app/build/outputs/apk/debug/app-debug.apk
 
 历史教训：v0.14.12/v0.14.13 两次 bump 只改了前 2 处，Windows 客户端安装后设置页显示 0.14.11、exe 属性显示 0.9.1。
 
+**发版必须创建 GitHub Release**（v0.14.16 起恢复，此前 tag 止于 v0.9.1 导致 Releases 页面停滞）：版本 bump commit 推送后，用 gh 创建带 APK 附件的 Release——`gh release create v<x.y.z> android/app/build/outputs/apk/release/app-release.apk --title "v<x.y.z>" --notes "<本次更新内容+APK sha256>"`。仅 push commit 不会让 GitHub Releases 页面出现新版本。
+
 `adb install` 返回 Success 只代表安装成功，不代表应用可用。**版本号提升与 tag/push 之前必须实测 App 能正常启动**，避免把"构建通过但打开即崩"的版本推给用户。
 
 ```bash
