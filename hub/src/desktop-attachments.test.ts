@@ -8,6 +8,24 @@ const { filesFromClipboard, readAttachmentBatch, readNativePasteFile, selectAtta
 const bitmap = (name = "image.png", type = "image/png") => new File(["pixels"], name, { type });
 const item = (file: File | null) => ({ kind: "file", type: file?.type ?? "image/png", getAsFile: () => file });
 
+test("Explorer paste accepts Office, archive, source and unknown binary files without losing names or bytes", async () => {
+  const names = ["报表 1.XLSX", "slides.pptx", "project.zip", "index.ts", "sample.bin"];
+  const files = names.map((name) => new File([Uint8Array.of(0, 255, 42)], name));
+  const pasted = filesFromClipboard({ items: files.map(item), files });
+  const { accepted, rejected } = selectAttachmentFiles(pasted, 0, drafts.attachmentMime);
+  assert.deepEqual(rejected, []);
+  assert.deepEqual(accepted.map((file) => file.name), names);
+  assert.deepEqual(accepted.map(drafts.attachmentMime), [
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/zip", "text/plain", "application/octet-stream",
+  ]);
+  assert.deepEqual(new Uint8Array(await accepted[4]!.arrayBuffer()), Uint8Array.of(0, 255, 42));
+  assert.equal(drafts.attachmentName("C:\\temp\\报表 1.XLSX"), names[0]);
+  assert.equal(drafts.attachmentName("/tmp/project.zip"), names[2]);
+  assert.equal(filesFromClipboard({ files: [bitmap("diagram.png")] })[0]?.name, "diagram.png");
+});
+
 test("clipboard bitmap items become uniquely named attachments without duplicating mirrored files", () => {
   const first = bitmap();
   const second = bitmap("image.jpeg", "image/jpeg");
@@ -47,9 +65,9 @@ test("native PNG bytes become a named file; empty or late clipboard results are 
 test("batch count includes existing and in-flight attachments and skips oversized or unsupported files", () => {
   const ok = bitmap("ok.png");
   const next = new File(["notes"], "notes.md", { type: "text/plain" });
-  const tooBig = new File([new Uint8Array(21 * 1024 * 1024)], "large.txt", { type: "text/plain" });
+  const tooBig = new File([new Uint8Array(51 * 1024 * 1024)], "large.txt", { type: "text/plain" });
   const bad = new File(["x"], "bad.exe");
-  const result = selectAttachmentFiles([tooBig, ok, bad, next], 4, (file) => file === bad ? "" : file.type);
+  const result = selectAttachmentFiles([tooBig, ok, bad, next], 9, (file) => file === bad ? "" : file.type);
   assert.deepEqual(result.accepted, [ok]);
   assert.deepEqual(result.rejected, ["large.txt", "bad.exe", "notes.md"]);
 });
@@ -72,7 +90,7 @@ test("Linux and WebView use shared pre-read caps without raising the final attac
   assert.equal(drafts.ATTACHMENT_FILE_MIB, limits.fileMiB);
   assert.equal(drafts.attachmentReadLimit("text/plain"), limits.fileMiB * mib);
   assert.equal(drafts.attachmentReadLimit("image/png"), limits.imageReadMiB * mib);
-  const compressible = new File([new Uint8Array(21 * mib)], "large.png");
+  const compressible = new File([new Uint8Array(51 * mib)], "large.png");
   assert.deepEqual(selectAttachmentFiles([compressible], 0, () => "image/png").accepted, [compressible]);
 });
 
@@ -173,6 +191,6 @@ test("a failed file does not lose later files and the decoded aggregate limit is
   await readAttachmentBatch([first, second, third], controller.signal, async (file) => {
     if (file === first) throw new Error("read failed");
     return { name: file.name, mimeType: file.type, base64: file === second ? "YWJj".repeat(4) : "YQ==" };
-  }, (file, result) => results.push([file.name, result?.base64]), () => 32 * 1024 * 1024 - 1);
+  }, (file, result) => results.push([file.name, result?.base64]), () => 100 * 1024 * 1024 - 1);
   assert.deepEqual(results, [["broken.png", undefined], ["large.png", undefined], ["last.png", "YQ=="]]);
 });

@@ -12,11 +12,16 @@ import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Base64InputStream
+import android.util.Base64OutputStream
 import android.util.Log
 import android.widget.Toast
 import androidx.core.content.FileProvider
 import java.io.File
+import java.io.InputStream
+import java.security.MessageDigest
 import java.io.OutputStreamWriter
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -32,6 +37,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -66,6 +72,7 @@ data class Attachment(
     val name: String = "",
     /** base64 源文件（cacheDir）；非空时大附件不驻内存，发送/渲染按需读盘 */
     val localPath: String? = null,
+    val decodedSize: Long? = null,
 ) {
     fun readBase64(): String =
         if (base64.isNotEmpty()) base64
@@ -73,7 +80,7 @@ data class Attachment(
 
     /** 估算解码后字节数：内存态按 base64 长度，落盘态按 .b64 文件长度（同为 base64 文本） */
     val byteSize: Long
-        get() = (if (base64.isNotEmpty()) base64.length.toLong()
+        get() = decodedSize ?: (if (base64.isNotEmpty()) base64.length.toLong()
             else localPath?.let { runCatching { java.io.File(it).length() }.getOrNull() } ?: 0L) * 3L / 4
 }
 
@@ -161,7 +168,7 @@ sealed class ChatItem {
         val dedupText: String? = null,
     ) : ChatItem()
     data class Assistant(override val id: Long, override val text: String, override val author: String, val usage: TokenUsage? = null, override val at: Long = java.lang.System.currentTimeMillis(), val replyText: String? = null, val birthHistoryId: Long = 0L) : ChatItem()
-    data class Thought(override val id: Long, override val text: String, override val author: String, override val at: Long = java.lang.System.currentTimeMillis(), val birthHistoryId: Long = 0L) : ChatItem()
+    data class Thought(override val id: Long, override val text: String, override val author: String, override val at: Long = java.lang.System.currentTimeMillis(), val birthHistoryId: Long = 0L, val liveSessionId: String? = null) : ChatItem()
     data class Tool(
         override val id: Long,
         val toolCallId: String,
@@ -169,6 +176,8 @@ sealed class ChatItem {
         val status: String,
         override val author: String,
         override val at: Long = java.lang.System.currentTimeMillis(),
+        val birthHistoryId: Long = 0L,
+        val liveSessionId: String? = null,
     ) : ChatItem() {
         override val text: String get() = "[$title] $status"
     }
@@ -177,6 +186,8 @@ sealed class ChatItem {
         val entries: List<String>,
         override val author: String,
         override val at: Long = java.lang.System.currentTimeMillis(),
+        val birthHistoryId: Long = 0L,
+        val liveSessionId: String? = null,
     ) : ChatItem() {
         override val text: String get() = entries.joinToString("\n")
     }
@@ -371,6 +382,8 @@ data class SessionInfo(
 
 /** 能力契约（渲染契约）：null=未知字段宽容回退旧判定，false=诚实空态，true=支持 */
 data class SessionCaps(
+    val image: Boolean? = null,
+    val embeddedContext: Boolean? = null,
     val resume: Boolean? = null,
     val configOptions: Boolean? = null,
     val toolCall: Boolean? = null,
@@ -400,6 +413,8 @@ fun parseSessionCaps(el: JsonElement?): SessionCaps? {
     val o = el as? JsonObject ?: return null
     fun bool(key: String) = o[key]?.jsonPrimitive?.booleanOrNull
     return SessionCaps(
+        image = bool("image"),
+        embeddedContext = bool("embeddedContext"),
         resume = bool("resume"),
         configOptions = bool("configOptions"),
         toolCall = bool("toolCall"),
@@ -881,6 +896,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private var deliveryMaxAgeMs = 24 * 3600_000L
     private var warmupSeq = 0
     private val preparingScopes = mutableStateListOf<String>()
+    private var chunkedAttachments = false
+    private val uploadProgress = mutableStateMapOf<String, Int>()
+    private val uploadJobs = mutableMapOf<String, Job>()
+    fun attachmentProgress() = uploadProgress[composerKey()]
+    fun cancelUpload() { uploadJobs[composerKey()]?.cancel() }
     private val deliveryFiles = mutableMapOf<String, List<Attachment>>()
     private val recoveryResetBase = mutableMapOf<String, Set<ChatItem>>()
     /** 锚定浏览态信号：attention/工单深链/搜索命中进入历史位置时非空，回到最新清零 */
@@ -2464,6 +2484,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         deliveryHubId = id
         deliveryProtocol = protocol
+        chunkedAttachments = (info["attachments"] as? JsonObject)?.get("version")?.jsonPrimitive?.intOrNull == 1
         deliveryMaxAgeMs = minOf(maxAge, 24 * 3600_000L)
         delivery.bind(id, protocol, deliveryMaxAgeMs)
         delivery.records.filter { currentDelivery(it) }.forEach { recordDelivery(it) }
@@ -2639,10 +2660,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         var deliveryOrigin = ""
         var deliveryHubId: String? = null
         var deliveryProtocol = 0
+        var chunkedAttachments = false
         var deliveryMaxAgeMs = 24 * 3600_000L
         var deliveryFiles = mapOf<String, List<Attachment>>()
         var recoveryResetBase = mapOf<String, Set<ChatItem>>()
-        var preparingScopes = listOf<String>()
         var anchorScopeKey: String? = null
         var latestServerAt = 0L
         var latestServerAtAt = 0L
@@ -2750,10 +2771,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         slot.deliveryOrigin = deliveryOrigin
         slot.deliveryHubId = deliveryHubId
         slot.deliveryProtocol = deliveryProtocol
+        slot.chunkedAttachments = chunkedAttachments
         slot.deliveryMaxAgeMs = deliveryMaxAgeMs
         slot.deliveryFiles = deliveryFiles.toMap()
         slot.recoveryResetBase = recoveryResetBase.toMap()
-        slot.preparingScopes = preparingScopes.toList()
         slot.anchorScopeKey = anchorScopeKey
         slot.latestServerAt = latestServerAt
         slot.latestServerAtAt = latestServerAtAt
@@ -2945,10 +2966,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         deliveryError = slot.deliveryError
         deliveryHubId = slot.deliveryHubId
         deliveryProtocol = slot.deliveryProtocol
+        chunkedAttachments = slot.chunkedAttachments
         deliveryMaxAgeMs = slot.deliveryMaxAgeMs
         deliveryFiles.putAll(slot.deliveryFiles)
         recoveryResetBase.putAll(slot.recoveryResetBase)
-        preparingScopes.addAll(slot.preparingScopes)
         anchorScopeKey = slot.anchorScopeKey
         latestServerAt = slot.latestServerAt
         latestServerAtAt = slot.latestServerAtAt
@@ -3027,6 +3048,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         deliveryOrigin = ""
         deliveryHubId = null
         deliveryProtocol = 0
+        chunkedAttachments = false
         anchorScopeKey = null
         recoveryResetBase.clear()
         profileEpoch++
@@ -5579,11 +5601,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (b > 0) return (historyIdOf(h) ?: 0L) > b
             return h.at <= 0L || t.at <= 0L || normAtOf(t) <= h.at
         }
-        fun absorbedByProcess(t: ChatItem): Boolean = historyIdOf(t) == null && hist.any {
-            it is ChatItem.Process && sameChatAuthor(it.author, t.author) &&
-                birthOf(t).let { b -> if (b > 0) (historyIdOf(it) ?: 0L) > b else it.at >= normAtOf(t) }
+        fun absorbedByProcess(t: ChatItem, sid: String?): Boolean = hist.any {
+            it is ChatItem.Process && it.cardType.isEmpty() && it.status != "running" &&
+                (if (sid != null && it.sessionId.isNotEmpty()) sid == it.sessionId else sameChatAuthor(it.author, t.author)) &&
+                earlierLive(it, t)
         }
+        val fragments = tail.filterIsInstance<ChatItem.Assistant>().filter { it.id > 0 && it.replyText == null }
+            .groupBy { it.author }.values.filter { group ->
+                if (group.size < 2) return@filter false
+                val ordered = group.sortedBy { it.id }
+                val first = ordered.first()
+                val text = ordered.joinToString("") { it.text }
+                hist.any { it is ChatItem.Assistant && !draftRow(it) && sameChatAuthor(it.author, first.author) &&
+                    (historyIdOf(it) ?: 0L) > first.birthHistoryId && it.text == text }
+            }.flatten().mapTo(mutableSetOf()) { it.id }
         return tail.filter { t ->
+            if (historyIdOf(t) != null) return@filter true
+            if (t.id in fragments) return@filter false
             when (t) {
                 is ChatItem.User ->
                     hist.none { it is ChatItem.User && if (it.clientMessageId != null || t.clientMessageId != null) {
@@ -5602,12 +5636,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     // 全文相等或互为前缀（含持久化截断为前缀）；已定稿 replyText 与落库条目
                     // 是同一条——断线/迟到恢复时 client at 可大于 server at，不再受时间门控
                     hist.none { it is ChatItem.Assistant && sameChatAuthor(it.author, t.author) && (t.replyText != null || earlierLive(it, t)) && (it.text == (t.replyText ?: t.text) || it.text.startsWith(t.replyText ?: t.text) || (t.replyText ?: t.text).startsWith(it.text)) }
-                is ChatItem.Thought -> !absorbedByProcess(t) &&
+                is ChatItem.Thought -> !absorbedByProcess(t, t.liveSessionId) &&
                     hist.none { it is ChatItem.Thought && sameChatAuthor(it.author, t.author) && earlierLive(it, t) && (it.text == t.text || it.text.startsWith(t.text) || t.text.startsWith(it.text)) }
-                is ChatItem.Tool -> !absorbedByProcess(t) &&
-                    hist.none { it is ChatItem.Tool && t.toolCallId.isNotEmpty() && it.toolCallId == t.toolCallId && sameChatAuthor(it.author, t.author) }
-                is ChatItem.Plan -> !absorbedByProcess(t) &&
-                    hist.none { it is ChatItem.Plan && sameChatAuthor(it.author, t.author) && it.entries == t.entries }
+                is ChatItem.Tool -> !absorbedByProcess(t, t.liveSessionId) &&
+                    hist.none { it is ChatItem.Tool && earlierLive(it, t) && t.toolCallId.isNotEmpty() && it.toolCallId == t.toolCallId && sameChatAuthor(it.author, t.author) }
+                is ChatItem.Plan -> !absorbedByProcess(t, t.liveSessionId) &&
+                    hist.none { it is ChatItem.Plan && earlierLive(it, t) && sameChatAuthor(it.author, t.author) && it.entries == t.entries }
                 is ChatItem.Error ->
                     hist.none { it is ChatItem.Error && sameWindow(it, t) && sameChatAuthor(it.author, t.author) && it.text == t.text }
                 is ChatItem.Process ->
@@ -6263,6 +6297,90 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    private fun attachmentStream(a: Attachment): InputStream = Base64InputStream(
+        if (a.base64.isNotEmpty()) a.base64.byteInputStream() else File(requireNotNull(a.localPath)).inputStream(),
+        Base64.DEFAULT,
+    ).buffered()
+
+    private suspend fun uploadContent(text: String, files: List<Attachment>, scope: String, key: String): JsonArray {
+        val epoch = profileEpoch
+        val generation = missionConnectionGeneration
+        val target = hub
+        fun checkTarget() {
+            if (epoch != profileEpoch || target !== hub || !currentConnection(epoch, generation)) throw CancellationException()
+        }
+        suspend fun rpc(method: String, params: JsonObject): JsonObject {
+            checkTarget()
+            return try { target.call(method, params) }
+            catch (e: Exception) {
+                if (e is CancellationException && !kotlinx.coroutines.currentCoroutineContext().isActive) throw e
+                checkTarget()
+                target.call(method, params)
+            }
+        }
+        require(files.size <= attachMaxCount)
+        val blocks = mutableListOf<JsonElement>()
+        if (text.isNotBlank()) blocks.add(buildJsonObject { put("type", "text"); put("text", text) })
+        val total = files.sumOf { it.byteSize }.coerceAtLeast(1)
+        var sent = 0L
+        val chunk = ByteArray(512 * 1024)
+        for (a in files) {
+            val (size, hash) = withContext(Dispatchers.IO) {
+                val digest = MessageDigest.getInstance("SHA-256")
+                var bytes = 0L
+                attachmentStream(a).use { input ->
+                    while (true) {
+                        val n = input.read(chunk)
+                        if (n < 0) break
+                        bytes += n
+                        require(bytes <= attachMaxBytes && bytes + sent <= attachMaxTotal)
+                        digest.update(chunk, 0, n)
+                    }
+                }
+                bytes to digest.digest().joinToString("") { "%02x".format(it) }
+            }
+            val start = rpc("attachment.begin", buildJsonObject {
+                put("scope", scope); put("name", a.name); put("mimeType", a.mimeType)
+                put("size", size); put("sha256", hash)
+            })
+            val id = start.getValue("id").jsonPrimitive.content
+            var offset = start.getValue("offset").jsonPrimitive.content.toLong()
+            require(offset in 0L..size)
+            if (offset < size) withContext(Dispatchers.IO) {
+                attachmentStream(a).use { input ->
+                    var position = 0L
+                    while (position < offset) {
+                        val n = input.read(chunk, 0, minOf(offset - position, chunk.size.toLong()).toInt())
+                        require(n > 0)
+                        position += n
+                    }
+                    while (position < size) {
+                        val count = minOf(size - position, chunk.size.toLong()).toInt()
+                        var n = 0
+                        while (n < count) {
+                            val read = input.read(chunk, n, count - n)
+                            require(read > 0)
+                            n += read
+                        }
+                        val params = buildJsonObject {
+                            put("scope", scope); put("id", id); put("offset", position)
+                            put("data", Base64.encodeToString(chunk, 0, n, Base64.NO_WRAP))
+                        }
+                        val ack = withContext(Dispatchers.Main) { rpc("attachment.chunk", params) }
+                        position += n
+                        offset = ack.getValue("offset").jsonPrimitive.content.toLong()
+                        require(offset == position)
+                        withContext(Dispatchers.Main) { uploadProgress[key] = ((sent + position) * 100 / total).toInt() }
+                    }
+                }
+            }
+            sent += size
+            blocks.add(buildJsonObject { put("type", "attachment"); put("id", id) })
+        }
+        checkTarget()
+        return JsonArray(blocks)
+    }
+
     private suspend fun prepareMessageContent(text: String, attachments: List<Attachment>, S: Strings): JsonArray =
         withContext(Dispatchers.IO) {
             require(attachments.size <= 5)
@@ -6274,7 +6392,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     val bytes = Base64.decode(encoded, Base64.DEFAULT)
                     require(bytes.size <= attachMaxBytes)
                     total += bytes.size
-                    require(total <= attachMaxTotal)
+                    require(total <= minOf(attachMaxTotal, 10L * 1024 * 1024))
                     val decoded = if (attachTextLike(a.mimeType, a.name)) runCatching {
                         Charsets.UTF_8.newDecoder().decode(java.nio.ByteBuffer.wrap(bytes)).toString().takeIf { '\u0000' !in it }
                     }.getOrNull() else null
@@ -6339,7 +6457,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val state = deliveryFlowState(originalFlow, originalRoom?.subMode)
                 val expectedState = if (waitUntilIdle && reply == null && state == "active") "terminal" else state
                 val fullText = if (room == null && q != null) S.quoteHeaderFmt.format(q.first, q.second) + "\n" + text else text
-                val content = prepareMessageContent(fullText, attachments, S)
+                val content = if (attachments.isNotEmpty() && chunkedAttachments) {
+                    uploadJobs[key] = coroutineContext[Job]!!
+                    uploadProgress[key] = 0
+                    try { uploadContent(fullText, attachments, scope, key) }
+                    finally {
+                        uploadJobs.remove(key)
+                        uploadProgress.remove(key)
+                    }
+                } else {
+                    if (attachments.size > 5 || attachments.sumOf { it.byteSize } > 10L * 1024 * 1024 ||
+                        attachments.any { attachTextLike(it.mimeType, it.name) && it.byteSize > 65536 }) {
+                        attachError = S.attachmentUpgrade
+                        return@launch
+                    }
+                    prepareMessageContent(fullText, attachments, S)
+                }
                 if (origin != deliveryOrigin || hubId != deliveryHubId) { deliveryError = "context"; return@launch }
                 val method = if (room != null) "room.message" else "prompt.send"
                 val params = buildJsonObject {
@@ -6398,7 +6531,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 onAccepted?.invoke()
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
-                if (origin == deliveryOrigin && hubId == deliveryHubId) deliveryError = if (attachments.isNotEmpty()) "attachments" else "sync"
+                if (origin == deliveryOrigin && hubId == deliveryHubId) {
+                    if (attachments.isNotEmpty()) attachError = S.uploadFailed else deliveryError = "sync"
+                }
             } finally {
                 preparingScopes.remove(key)
             }
@@ -7134,8 +7269,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         "vue","lua","r","m","pl","dockerfile","gitignore","env","pdf",
         "png","jpg","jpeg","gif","webp","svg","bmp",
     )
-    private val attachMaxBytes = 20 * 1024 * 1024L
-    private val attachMaxTotal = 32 * 1024 * 1024L
+    private val attachMaxBytes = 50 * 1024 * 1024L
+    private val attachMaxTotal = 100 * 1024 * 1024L
     /** 图片原始输入硬顶：压缩前先全量读入内存，防爆顶；正式上限对压缩后字节执行 */
     private val attachImageInputCeiling = 64 * 1024 * 1024L
     private val imageCompressMaxEdge = 2048
@@ -7188,7 +7323,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             compressed to "image/webp"
         }.getOrNull()
     }
-    private val attachMaxCount = 5
+    private val attachMaxCount = 10
 
     // 发送分流：仅可判文本型走 text 内联，二进制/未知走 resource blob（防乱码注入）
     private fun attachTextLike(mime: String, name: String): Boolean =
@@ -7203,13 +7338,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val cr = getApplication<Application>().contentResolver
-                val name = uri.lastPathSegment ?: ""
+                val key = composerKey()
+                val name = withContext(Dispatchers.IO) {
+                    cr.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
+                        if (it.moveToFirst()) it.getString(0) else null
+                    }
+                } ?: uri.lastPathSegment?.substringAfterLast('/') ?: "file"
                 val ext = name.substringAfterLast('.', "").lowercase()
-                val mime = cr.getType(uri) ?: inferMimeType(uri)
-                val allowed = ext in attachAllowedExt ||
-                    mime.startsWith("image/") || mime.startsWith("text/") ||
-                    mime == "application/pdf"
-                if (!allowed) { attachError = S.attachTypeNotAllowed; return@launch }
+                val mime = if (ext in attachAllowedExt && ext !in setOf("pdf", "png", "jpg", "jpeg", "gif", "webp", "svg", "bmp"))
+                    "text/plain" else cr.getType(uri) ?: inferMimeType(uri)
+                if (composerKey() != key) return@launch
                 if (pendingAttachments.size >= attachMaxCount) {
                     attachError = S.attachTooMany.format(attachMaxCount); return@launch
                 }
@@ -7220,26 +7358,45 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 // 非图片按原上限预拒；图片放宽到输入硬顶——压缩后再执行正式上限
                 val preLimit = if (isImage) attachImageInputCeiling else attachMaxBytes
                 if (size > preLimit) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
-                val rawBytes = withContext(Dispatchers.IO) {
-                    cr.openInputStream(uri)?.use { it.readBytes() } ?: byteArrayOf()
+                val attFile = File.createTempFile("att_", ".b64", getApplication<Application>().cacheDir)
+                var added = false
+                try {
+                    val attachment = withContext(Dispatchers.IO) {
+                        var bytes = 0L
+                        var compressed: Pair<ByteArray, String>? = null
+                        requireNotNull(cr.openInputStream(uri)).use { input ->
+                            Base64OutputStream(attFile.outputStream(), Base64.NO_WRAP).use { out ->
+                                val image = if (isImage) java.io.ByteArrayOutputStream() else null
+                                val buf = ByteArray(64 * 1024)
+                                while (true) {
+                                    val n = input.read(buf)
+                                    if (n < 0) break
+                                    bytes += n
+                                    require(bytes <= preLimit) { S.attachTooLarge.format(attachMaxBytes / 1024 / 1024) }
+                                    (image ?: out).write(buf, 0, n)
+                                }
+                                require(bytes > 0) { S.attachFailed }
+                                if (image != null) {
+                                    val raw = image.toByteArray()
+                                    compressed = compressImageIfUseful(raw, mime)
+                                    val ready = compressed?.first ?: raw
+                                    bytes = ready.size.toLong()
+                                    out.write(ready)
+                                }
+                            }
+                        }
+                        val finalName = if (compressed != null) name.replace(Regex("\\.[^.]+$"), "") + ".webp" else name
+                        Attachment(compressed?.second ?: mime, "", finalName, attFile.absolutePath, bytes)
+                    }
+                    if (key != composerKey()) return@launch
+                    if (pendingAttachments.size >= attachMaxCount) { attachError = S.attachTooMany.format(attachMaxCount); return@launch }
+                    if (attachment.byteSize > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
+                    if (pendingAttachments.sumOf { it.byteSize } + attachment.byteSize > attachMaxTotal) { attachError = S.attachTotalTooLarge; return@launch }
+                    pendingAttachments.add(attachment)
+                    added = true
+                } finally {
+                    if (!added) attFile.delete()
                 }
-                if (rawBytes.isEmpty()) throw Exception("empty file")
-                // 图片压缩：收益存在则换用压缩字节+webp 命名；失败/无收益静默回退原图
-                val compressed = compressImageIfUseful(rawBytes, mime)
-                val bytes = compressed?.first ?: rawBytes
-                val finalMime = compressed?.second ?: mime
-                val finalName = if (compressed != null)
-                    name.replace(Regex("\\.[^.]+$"), "") + ".webp"
-                else name
-                if (bytes.size > attachMaxBytes) { attachError = S.attachTooLarge.format(attachMaxBytes / 1024 / 1024); return@launch }
-                val total = pendingAttachments.sumOf { it.byteSize } + bytes.size
-                if (total > attachMaxTotal) { attachError = S.attachTotalTooLarge; return@launch }
-                val attFile = java.io.File(
-                    getApplication<Application>().cacheDir,
-                    "att_${System.nanoTime()}_${name.hashCode()}.b64",
-                )
-                attFile.writeText(Base64.encodeToString(bytes, Base64.NO_WRAP))
-                pendingAttachments.add(Attachment(finalMime, "", finalName, attFile.absolutePath))
                 attachError = null
             } catch (e: Exception) {
                 attachError = e.message ?: S.attachFailed
@@ -7250,6 +7407,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     fun clearAttachError() { attachError = null }
 
     fun removeAttachment(attachment: Attachment) {
+        if (preparingDelivery()) return
         attachment.localPath?.let { runCatching { java.io.File(it).delete() } }
         pendingAttachments.remove(attachment)
     }
@@ -7262,7 +7420,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             "gif" -> "image/gif"
             "webp" -> "image/webp"
             "svg" -> "image/svg+xml"
-            else -> "image/*"
+            "pdf" -> "application/pdf"
+            else -> "application/octet-stream"
         }
     }
 
@@ -7454,6 +7613,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     private fun handleEventNow(obj: JsonObject) {
+        if (obj["method"]?.jsonPrimitive?.content != "session.update") flushStreamChunks()
         val params = obj["params"] as? JsonObject
         val roomId = (params?.get("roomId") as? JsonPrimitive)?.contentOrNull
         val scopedId = (params?.get("id") as? JsonPrimitive)?.contentOrNull
@@ -7463,12 +7623,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             deliveryRecovery.changed(key)
             if (scopeKey() == key || chatCache.containsKey(key) || deliveryRecords.any { currentDelivery(it) && it.scopeKey == key }) {
                 (params?.get("entry") as? JsonObject)?.let {
-                    applyRecoveredRows(key, listOf(it), false, true)
                     deliveryRecovery.remember(key, listOf(it))
+                    applyRecoveredRows(key, listOf(it), false, true)
                 }
             }
         }
-        if (obj["method"]?.jsonPrimitive?.content != "session.update") flushStreamChunks()
         when (obj["method"]?.jsonPrimitive?.content) {
             "agent.status" -> {
                 val p = obj["params"]!!.jsonObject
@@ -7828,6 +7987,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun birthOf(it: ChatItem) = when (it) {
         is ChatItem.Assistant -> it.birthHistoryId
         is ChatItem.Thought -> it.birthHistoryId
+        is ChatItem.Tool -> it.birthHistoryId
+        is ChatItem.Plan -> it.birthHistoryId
         else -> 0L
     }
     private fun scheduleTailRecover() {
@@ -7882,12 +8043,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             if (text.isEmpty()) continue
             val last = chatItems.lastOrNull()
             if (run.kind == "t") {
-                if (last is ChatItem.Thought && sameChatAuthor(last.author, author) && streamingTail?.second == last.id) {
+                if (last is ChatItem.Thought && last.liveSessionId == run.sessionId && streamingTail?.second == last.id) {
                     chatItems[chatItems.lastIndex] = last.copy(text = last.text + text)
                     streamingTail = run.sessionId to last.id
                 } else {
                     val id = ++itemSeq
-                    chatItems.add(ChatItem.Thought(id, text, author, birthHistoryId = maxHistIdSeen))
+                    chatItems.add(ChatItem.Thought(id, text, author, birthHistoryId = maxHistIdSeen, liveSessionId = run.sessionId))
                     streamingTail = run.sessionId to id
                 }
             } else {
@@ -7925,13 +8086,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         u["title"]?.jsonPrimitive?.content ?: "tool",
                         u["status"]?.jsonPrimitive?.content ?: "pending",
                         author,
+                        birthHistoryId = maxHistIdSeen,
+                        liveSessionId = sessionId,
                     )
                 )
             }
             "tool_call_update" -> {
                 flushStreamChunks()
                 val id = u["toolCallId"]!!.jsonPrimitive.content
-                val idx = chatItems.indexOfLast { it is ChatItem.Tool && it.toolCallId == id && sameChatAuthor(it.author, author) }
+                val idx = chatItems.indexOfLast { it is ChatItem.Tool && it.toolCallId == id && it.liveSessionId == sessionId }
                 if (idx >= 0) {
                     val t = chatItems[idx] as ChatItem.Tool
                     chatItems[idx] = t.copy(
@@ -7948,7 +8111,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     val content = e["content"]?.jsonPrimitive?.content ?: ""
                     "[$status] $content"
                 } ?: return
-                chatItems.add(ChatItem.Plan(++itemSeq, entries, author))
+                chatItems.add(ChatItem.Plan(++itemSeq, entries, author, birthHistoryId = maxHistIdSeen, liveSessionId = sessionId))
             }
         }
     }

@@ -1006,7 +1006,12 @@ export class RoomModeManager {
     const unguard = this.noteTurnGuard(sessionId, roomId, content);
     try {
       // queueIfBusy:false——竞态窗内变 busy 抛错转房侧队列，不错误落入 agent 层无 guard 队列
-      return await this.agent.prompt(sessionId, content, { ...opts, queueIfBusy: false });
+      return await this.agent.prompt(sessionId, content, { ...opts, queueIfBusy: false,
+        ...(Array.isArray(content) && content.some((b) => b.type === "attachment") ? {
+          attachmentCurrent: () => this.turnTicketCurrent(sessionId, ticket) && !budget?.stopped &&
+            !!this.rooms.get(roomId)?.members.some((m) => m.sessionId === sessionId),
+        } : {}),
+      });
     } catch (err) {
       if (isSessionBusyError(err)) {
         if (budget) budget.usedCalls--;
@@ -1430,6 +1435,8 @@ export class RoomModeManager {
   ): string[] | undefined {
     const roomId = room.roomId;
 
+    const attachments = options?.content?.filter((b) => b.type !== "text") ?? [];
+    this.conductor.addAttachments(roomId, attachments);
     const pendingClar = this.conductor.pendingClarification(roomId);
     if (pendingClar) {
       const intent = helpAnswerIntent(text, options?.params);
@@ -1499,18 +1506,21 @@ export class RoomModeManager {
     // 3. 其他编排模式：作为 extras 注入后续 prompt（done 快照不再吸收）
     const pFlow = this.parallelFlows.get(roomId);
     if (pFlow && !pFlow.done && !pFlow.summarizing) {
+      if (attachments.length) (pFlow.content ??= []).push(...attachments);
       (pFlow.extras ??= []).push(text);
       this.notice({ roomId, message: `📝 补充信息已记录，将在汇总时纳入：${text.slice(0, 80)}` });
       return [];
     }
     const pipe = this.pipelineFlows.get(roomId);
     if (pipe && !pipe.done) {
+      if (attachments.length) (pipe.content ??= []).push(...attachments);
       (pipe.extras ??= []).push(text);
       this.notice({ roomId, message: `📝 补充信息已记录，将在后续阶段纳入：${text.slice(0, 80)}` });
       return [];
     }
     const debate = this.debateFlows.get(roomId);
     if (debate && !debate.done && !debate.summarizing) {
+      if (attachments.length) (debate.content ??= []).push(...attachments);
       (debate.extras ??= []).push(text);
       this.notice({ roomId, message: `📝 补充信息已记录，将在后续发言中纳入：${text.slice(0, 80)}` });
       return [];
@@ -1519,6 +1529,7 @@ export class RoomModeManager {
     // 4. auto 决策进行中：并入决策上下文
     const autoCtx = this.autoDecisions.get(roomId);
     if (autoCtx && autoCtx.roomId === roomId) {
+      if (attachments.length) (autoCtx.content ??= []).push(...attachments);
       autoCtx.note = autoCtx.note ? `${autoCtx.note}\n\n用户补充：${text}` : `用户补充：${text}`;
       this.notice({ roomId, message: `📝 补充信息已并入本轮决策：${text.slice(0, 80)}` });
       return [];
@@ -1611,7 +1622,10 @@ export class RoomModeManager {
         return { sent: [], mentioned: [], skipped: [] };
       }
       if (!mid && executionContinuation(text, true) && this.rooms.route(room.roomId, text).mentioned.length === 0 &&
-          !Array.isArray(options?.params?.targets) && this.conductor.continueFlow(room.roomId, text, () => this.renewBudgetIfStopped(room.roomId))) {
+          !Array.isArray(options?.params?.targets) && this.conductor.continueFlow(room.roomId, text, () => {
+            this.conductor.addAttachments(room.roomId, options?.content?.filter((b) => b.type !== "text") ?? []);
+            this.renewBudgetIfStopped(room.roomId);
+          })) {
         this.setSubMode(room.roomId, "conductor", room.conductorId, undefined);
         this.excuseRoomTurns(room.roomId);
         this.emitFlowUpdate(room.roomId);
@@ -1646,6 +1660,7 @@ export class RoomModeManager {
     if (
       this.relevanceFilter &&
       !options?.bypassFilter &&
+      !options?.content?.some((block) => block.type !== "text") &&
       (room.mode === "auto" || room.mode === "mention")
     ) {
       const explicit =
@@ -2464,7 +2479,8 @@ export class RoomModeManager {
     const rawCriteria = options?.acceptanceCriteria ?? options?.params?.acceptanceCriteria;
     const acceptanceCriteria = Array.isArray(rawCriteria)
       ? rawCriteria.filter((s): s is string => typeof s === "string" && !!s.trim()).map((s) => s.trim()) : undefined;
-    const contract = { goal, acceptanceCriteria, requireTasks: executionContinuation(text) };
+    const contract = { goal, acceptanceCriteria, requireTasks: executionContinuation(text),
+      attachments: options?.content?.filter((b) => b.type !== "text") };
 
     let task = text;
     if (options?.note) task = `${options.note}\n\n${task}`;
@@ -2642,7 +2658,7 @@ export class RoomModeManager {
       return `- @${this.nameFor(roomId, sid)} [roomId=${roomId} sessionId=${sid} flowId=${flow.id} outputLen=${out.length}]: ${out.trim().replace(/\s+/g, " ").slice(0, 400)}`;
     });
     const promptText = parallelSummarizerPrompt({ roomName: room.name, lines, extras: flow.extras });
-    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
+    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
     // 汇总期间保留活跃快照（summarizing），汇总者完成后才转 done
     flow.summarizing = true;
     this.emitFlowUpdate(roomId);
@@ -2892,7 +2908,7 @@ export class RoomModeManager {
       return `- 第 ${o.round} 轮 ${side} [roomId=${room.roomId} sessionId=${osid ?? ""} flowId=${flow.id} outputLen=${o.text.length}]：${o.text.trim().replace(/\s+/g, " ").slice(0, 400)}`;
     });
     const text = debateJudgePrompt({ topic: flow.topic, lines, extras: flow.extras });
-    return this.buildPromptContent(room, text, flow.judge, { artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
+    return this.buildPromptContent(room, text, flow.judge, { content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
   }
 
   private async handleSelf(

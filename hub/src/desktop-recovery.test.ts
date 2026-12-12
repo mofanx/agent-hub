@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Store } from "./store.js";
+import { Attachments, attachmentLimits } from "./attachments.js";
 
 const requireDesktop = createRequire(new URL("../../desktop/package.json", import.meta.url));
 const esbuild = createRequire(createRequire(import.meta.url).resolve("tsx/package.json"))("esbuild");
@@ -317,6 +318,62 @@ for (const scope of ["session", "room"] as const) {
     assert.deepEqual(ids(), [100, 200]);
   });
 }
+
+for (const scope of ["room", "session"]) {
+  test(`${scope}: 定稿先于合帧计时器时只保留落库过程和结论`, async (t) => {
+    const e = await environment(t);
+    await e.connect();
+    if (scope === "room") await e.view();
+    else e.set({ currentRoom: null, currentSession: session, chatItems: [] });
+    const emit = (method: string, params: Obj) => e.sockets[0]!.emit({ method, params });
+    const entry = (value: Obj) => scope === "room"
+      ? emit("room.process", { roomId: "r1", entry: value })
+      : emit("session.entry", { scope, id: "s1", entry: value });
+    const update = (sessionUpdate: string, data: Obj) =>
+      emit("session.update", { sessionId: "s1", update: { sessionUpdate, ...data } });
+    const tool = { toolCallId: "call", title: "build", status: "completed" };
+    emit("session.generating", { sessionId: "s1", stoppable: true });
+    update("agent_message_chunk", { content: { type: "text", text: "intro " } });
+    update("tool_call", tool);
+    update("plan", { entries: [{ status: "done", content: "build" }] });
+    update("agent_thought_chunk", { content: { type: "text", text: "thinking" } });
+    update("agent_message_chunk", { content: { type: "text", text: "summary" } });
+    const card = row(202, JSON.stringify({ processId: "p", sessionId: "s1", flowId: "f1", status: "done" }), { kind: "process" });
+    if (scope === "room") entry(card);
+    else {
+      entry(row(202, JSON.stringify(tool), { kind: "tool" }));
+      entry(row(203, JSON.stringify({ entries: ["[done] build"] }), { kind: "plan" }));
+      entry(row(204, "thinking", { kind: "thought" }));
+    }
+    entry(row(201, "intro summary", { at: 205 }));
+    emit("session.generating", { sessionId: "s1", stoppable: false });
+    emit("prompt.done", { sessionId: "s1", output: "intro summary" });
+    const ids = () => Array.from(e.get().chatItems, (it: Obj) => it.historyId);
+    assert.deepEqual(ids(), scope === "room" ? [100, 202, 201] : [202, 203, 204, 201]);
+    emit("session.generating", { sessionId: "s1", stoppable: true });
+    update("tool_call", tool);
+    entry(scope === "room" ? card : row(202, JSON.stringify(tool), { kind: "tool" }));
+    assert.equal(e.get().chatItems.filter((it: Obj) => it.kind === "tool" && !it.historyId).length, 1);
+  });
+}
+
+test("同名并行成员复用工具 ID 时只吸收结算成员的过程", async (t) => {
+  const e = await environment(t);
+  await e.connect();
+  e.set({ currentRoom: { ...room, members: [["s1", "Worker"], ["s2", "Worker"]] }, chatItems: [] });
+  for (const sid of ["s1", "s2"]) {
+    e.get().applyUpdate(sid, { sessionUpdate: "tool_call", toolCallId: "1", title: sid });
+  }
+  const card = (id: number, type?: string) => e.sockets[0]!.emit({ method: "room.process", params: {
+    roomId: "r1", entry: row(id, JSON.stringify({ type, processId: `p${id}`, sessionId: "s1" }), { kind: "process" }),
+  } });
+  card(200, "dispatch");
+  card(201, "compaction");
+  const tools = () => Array.from(e.get().chatItems.filter((it: Obj) => it.kind === "tool"), (it: Obj) => it.title);
+  assert.deepEqual(tools(), ["s1", "s2"]);
+  card(202);
+  assert.deepEqual(tools(), ["s2"]);
+});
 
 test("迟到过程卡位于正在输出的结论之前且不拆断后续 chunk", async (t) => {
   const e = await environment(t);
@@ -835,6 +892,78 @@ test("持久化：发送前 attempted/sending 持久化失败无 room.message", 
   e.get().checkOutgoing((e.get().chatItems.find((c: Obj) => c.kind === "user") as Obj).clientMessageId);
   await new Promise((r) => setTimeout(r, 50));
   assert.equal(e.calls.filter((r) => r.method === "room.message").length, 0);
+});
+
+for (const method of ["room.message", "prompt.send"]) {
+  test(`${method}: 分片确认后才派发引用，重复分片不会污染文件`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "hub-upload-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const hub = new Attachments(root);
+    const e = await environment(t);
+    let lost = true;
+    e.route((req) => {
+      if (req.method === "agent.info") return { ...e.base(req), attachments: attachmentLimits };
+      if (req.method.startsWith("attachment.")) {
+        const result = hub.request(req.method, req.params);
+        if (req.method === "attachment.chunk" && lost) { lost = false; throw Error("lost ack"); }
+        return result;
+      }
+      return e.base(req);
+    });
+    await e.connect();
+    if (method === "room.message") await e.view();
+    else e.set({ currentSession: session, currentRoom: null, chatItems: [] });
+    const bytes = Buffer.alloc(attachmentLimits.chunkBytes + 7, 240);
+    e.set({ pendingAttachments: [{ name: "report.zip", mimeType: "application/zip", base64: bytes.toString("base64") }] });
+    assert.equal(method === "room.message" ? e.get().sendRoomMessage("") : e.get().sendPrompt(""), true);
+    await until(() => e.calls.some((call) => call.method === method));
+    const chunks = e.calls.filter((r) => r.method === "attachment.chunk");
+    assert.deepEqual(chunks.map((r) => r.params.offset), [0, 0, attachmentLimits.chunkBytes]);
+    const request = e.calls.find((r) => r.method === method)!;
+    assert.ok(JSON.stringify(request).length < 1024);
+    assert.deepEqual(request.params.content, [{ type: "attachment", id: chunks[0]!.params.id }]);
+    hub.validate(chunks[0]!.params.scope, request.params.content);
+    const [block] = await hub.prompt(request.params.content, { embeddedContext: false });
+    const location = JSON.parse(String(block!.text).split("file at ")[1]!.split(". If")[0]!);
+    assert.deepEqual(fs.readFileSync(location), bytes);
+  });
+
+  test(`${method}: 只发剪贴板文件也保留资源名、类型和原始内容`, async (t) => {
+    const e = await environment(t);
+    await e.connect();
+    if (method === "room.message") await e.view();
+    else e.set({ currentSession: session, currentRoom: null, chatItems: [] });
+    const file = { name: "资料.zip", mimeType: "application/zip", base64: "AP8q" };
+    e.set({ pendingAttachments: [file] });
+    assert.equal(method === "room.message" ? e.get().sendRoomMessage("") : e.get().sendPrompt(""), true);
+    await until(() => e.calls.some((call) => call.method === method));
+    const params = e.calls.find((call) => call.method === method)!.params;
+    assert.equal(params.content.length, 1);
+    assert.equal(params.content[0].type, "resource");
+    assert.deepEqual({ ...params.content[0].resource }, { uri: file.name, mimeType: file.mimeType, blob: file.base64 });
+  });
+}
+
+test("取消正在上传的文件不会继续发消息或阻塞下一条", async (t) => {
+  const e = await environment(t);
+  const ack = gate();
+  e.route((req) => {
+    if (req.method === "agent.info") return { ...e.base(req), attachments: attachmentLimits };
+    if (req.method === "attachment.begin") return { id: "a", offset: 0 };
+    if (req.method === "attachment.chunk") return ack.promise;
+    return e.base(req);
+  });
+  await e.connect();
+  await e.view();
+  e.set({ pendingAttachments: [{ name: "a.zip", mimeType: "application/zip", base64: "QUJD" }] });
+  assert.equal(e.get().sendRoomMessage("cancel"), true);
+  await until(() => e.calls.some((req) => req.method === "attachment.chunk"));
+  const id = e.get().chatItems.find((i: Obj) => i.text === "cancel").clientMessageId;
+  e.get().dismissOutgoing(id);
+  ack.resolve({ id: "a", offset: 3, complete: true });
+  assert.equal(e.get().sendRoomMessage("next"), true);
+  await until(() => e.calls.some((req) => req.method === "room.message"));
+  assert.deepEqual(e.calls.filter((req) => req.method === "room.message").map((r) => r.params.text), ["next"]);
 });
 
 test("持久化：附件 tombstone 磁盘无 base64；重启仅查不发", async (t) => {

@@ -382,16 +382,19 @@ internal sealed class ChatItem {
     data class Assistant(override val id: Long, override val text: String, override val author: String,
         override val at: Long = 0, val replyText: String? = null, val birthHistoryId: Long = 0) : ChatItem()
     data class Thought(override val id: Long, override val text: String, override val author: String, override val at: Long = 0,
-        val birthHistoryId: Long = 0) : ChatItem()
+        val birthHistoryId: Long = 0, val liveSessionId: String? = null) : ChatItem()
     data class User(override val id: Long, override val at: Long = 0, val historyId: Long? = null,
         val historyAt: Long? = null, val clientMessageId: String? = null, val sendStatus: String? = null) : ChatItem()
     data class System(override val id: Long, override val text: String = "", override val at: Long = 0,
         val dedupText: String? = null) : ChatItem()
     data class Error(override val id: Long) : ChatItem()
-    data class Tool(override val id: Long, override val at: Long = 0, val toolCallId: String = "", val status: String = "completed", val title: String = "", override val author: String = "") : ChatItem()
-    data class Plan(override val id: Long, override val at: Long = 0, val entries: List<String> = emptyList()) : ChatItem()
+    data class Tool(override val id: Long, override val at: Long = 0, val toolCallId: String = "", val status: String = "completed", val title: String = "", override val author: String = "",
+        val birthHistoryId: Long = 0, val liveSessionId: String? = null) : ChatItem()
+    data class Plan(override val id: Long, override val at: Long = 0, val entries: List<String> = emptyList(),
+        val birthHistoryId: Long = 0, val liveSessionId: String? = null) : ChatItem()
     data class Process(override val id: Long, override val at: Long = 0,
-        val turnStartAt: Long = 0, val turnEndAt: Long = 0, val processId: String = "", val status: String = "") : ChatItem()
+        val turnStartAt: Long = 0, val turnEndAt: Long = 0, val processId: String = "", val status: String = "",
+        val sessionId: String = "", val cardType: String = "") : ChatItem()
     data class Flow(override val id: Long, val flowId: String, val snapshot: FlowInfo,
         override val author: String = "", override val at: Long = 0) : ChatItem()
     data class Permission(override val id: Long, val requestId: String) : ChatItem()
@@ -1230,13 +1233,23 @@ fun main() = runBlocking {
         check(b.chatItems.map { it.at } == listOf(1000L, 3000L, 3001L)) { "late flow anchored at persisted tail" }
         b.chatItems.clear()
         b.chatItems.addAll(listOf(ChatItem.Assistant(1, "first", "worker", 100), ChatItem.Assistant(2, "second", "worker", 110)))
-        b.finish("firstsecond")
         val final = ChatItem.Assistant(-500, "firstsecond", "worker", 200)
+        check(b.order(listOf(final), b.chatItems) == listOf(final))
+        b.finish("firstsecond")
         check(b.order(listOf(final), b.chatItems) == listOf(final)) { "fragment suffix survived history reconciliation" }
         b.chatItems.add(ChatItem.Assistant(3, "next", "worker", 210))
         b.finish("next")
         check((b.chatItems[0] as ChatItem.Assistant).replyText == "firstsecond")
         check((b.chatItems[2] as ChatItem.Assistant).replyText == "next")
+        val card = ChatItem.Process(-502, at = 199, sessionId = "s1", status = "done")
+        val tool = ChatItem.Tool(4, at = 9999, birthHistoryId = 490, liveSessionId = "s1")
+        val live = listOf(tool, ChatItem.Plan(5, birthHistoryId = 490, liveSessionId = "s1"),
+            ChatItem.Thought(6, "thinking", "alias", birthHistoryId = 490, liveSessionId = "s1"))
+        check(b.order(listOf(final, card), live) == listOf(card, final))
+        check(b.order(listOf(card.copy(cardType = "dispatch")), live).drop(1) == live)
+        val other = tool.copy(id = 7, liveSessionId = "s2")
+        val next = tool.copy(id = 8, birthHistoryId = 502)
+        check(b.order(listOf(card), listOf(tool, other, next)) == listOf(card, other, next))
     }
     scenario("timeline_flowcard_barrier") {
         // B4 回归：中段陈旧在途项不构成屏障——卡落在尾部连续在途段之前、最后落库行之后

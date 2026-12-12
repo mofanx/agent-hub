@@ -62,7 +62,7 @@ test("quick bar config controls are dynamic session.configOptions rather than ha
 });
 
 test("store persists recent models and confirms model switches with a server readback", () => {
-  assert.match(store, /modelRecents,\n\s+last: defaultConfig\.last/);
+  assert.match(store, /modelRecents,\r?\n\s+last: defaultConfig\.last/);
   assert.match(store, /modelRecents: cfg\.modelRecents \?\? \{\}/);
   assert.match(store, /rememberModelUse\(recentBackend/);
   const single = store.indexOf("switchModel: async");

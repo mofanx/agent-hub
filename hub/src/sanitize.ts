@@ -6,6 +6,17 @@ const BREAKS = /[\r\n\u2028\u2029\u0085\v\f]+/g;
 /** 单行化：一切换行分隔符→空格，行首永不出现 - /用户消息：/[群聊 等保留行头 */
 export const sanitizeInline = (t: string): string => t.replace(BREAKS, " ").trim();
 
+export function contentHistoryText(blocks: Record<string, unknown>[]): string {
+  return blocks.map((block) => {
+    if (block.type === "text") return String(block.text ?? "");
+    if (block.type === "attachment") return `[附件: ${sanitizeInline(String(block.name)).replace(/@/g, "＠")}]`;
+    if (block.type !== "resource") return "[图片]";
+    const uri = (block.resource as { uri?: unknown } | undefined)?.uri;
+    const name = typeof uri === "string" ? sanitizeInline(uri.split(/[\\/]/).pop() ?? "").slice(0, 255) : "";
+    return name ? `[附件: ${name}]` : "[附件]";
+  }).join("") || "（图片）";
+}
+
 /** 多行：分隔符归一为 \n，续行强制缩进 2 空格——行首无法伪造保留前缀 */
 export const sanitizeBlock = (t: string): string =>
   t

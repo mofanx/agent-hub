@@ -23,6 +23,7 @@ import type { AgentCaps } from "./agent-defs.js";
 
 /** prompt 发送可选参数：busy 时是否允许入 agent 层队列、ACK 看门狗预算覆盖 */
 export type PromptOpts = {
+  attachmentCurrent?: () => boolean;
   queueIfBusy?: boolean;
   ackTimeoutMs?: number;
   /**
@@ -747,6 +748,7 @@ export class AcpAgent {
   private cachedConfigOptions: unknown[] | null = null;
   private sessionConfigOptions = new Map<string, unknown[]>();
   private supportsSessionFork = false;
+  private promptCaps: AgentCaps = {};
   private supportsMidTurnPrompts = false;
   private supportsSessionClose = false;
   private resumeUnsupported = false;
@@ -796,6 +798,7 @@ export class AcpAgent {
     if (!this.ready) return base ? { ...base } : {};
     return {
       ...base,
+      ...this.promptCaps,
       fork: this.supportsSessionFork,
       close: this.supportsSessionClose,
       steer: this.supportsSteering,
@@ -887,6 +890,11 @@ export class AcpAgent {
     });
     console.log(`[agent] ${this.name} initialized:`, JSON.stringify(init));
     this.supportsSessionFork = init.agentCapabilities?.sessionCapabilities?.fork != null;
+    const promptCaps = init.agentCapabilities?.promptCapabilities;
+    this.promptCaps = {
+      image: promptCaps?.image === true,
+      embeddedContext: promptCaps?.embeddedContext === true,
+    };
     this.supportsMidTurnPrompts =
       (init.agentCapabilities?._meta as Record<string, unknown> | undefined)?.["cognition.ai/midTurnPrompts"] === true;
     this.supportsSessionClose = init.agentCapabilities?.sessionCapabilities?.close != null;

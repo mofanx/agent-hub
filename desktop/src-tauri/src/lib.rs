@@ -2,10 +2,8 @@ use std::{fs, path::PathBuf};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
-#[cfg(target_os = "linux")]
-type DroppedFiles = std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>;
+type PendingFiles = std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>;
 
-#[cfg(target_os = "linux")]
 #[derive(serde::Deserialize)]
 struct AttachmentLimits {
     #[serde(rename = "fileMiB")]
@@ -14,7 +12,6 @@ struct AttachmentLimits {
     image_read_mib: u64,
 }
 
-#[cfg(target_os = "linux")]
 impl AttachmentLimits {
     fn read_bytes(image: bool) -> Result<u64, serde_json::Error> {
         let limits: Self = serde_json::from_str(include_str!("../attachment-limits.json"))?;
@@ -27,7 +24,7 @@ impl AttachmentLimits {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 #[test]
 fn attachment_limits_use_shared_configuration() {
     let file = AttachmentLimits::read_bytes(false).unwrap();
@@ -132,33 +129,69 @@ async fn read_clipboard_png(window: tauri::WebviewWindow) -> Result<tauri::ipc::
 }
 
 #[tauri::command]
+async fn clipboard_file_paths(window: tauri::WebviewWindow) -> Result<Vec<PathBuf>, String> {
+    if window.label() != "main" || !window.is_focused().map_err(|err| err.to_string())? {
+        return Err("clipboard is only available in the focused main window".into());
+    }
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    let paths = tauri::async_runtime::spawn_blocking(|| {
+        let mut clipboard = arboard::Clipboard::new().map_err(|err| err.to_string())?;
+        match clipboard.get().file_list() {
+            Ok(files) => Ok(files),
+            Err(arboard::Error::ContentNotAvailable) => Ok(Vec::new()),
+            Err(err) => Err(err.to_string()),
+        }
+    })
+    .await
+    .map_err(|err| err.to_string())??;
+    #[cfg(target_os = "linux")]
+    let paths = {
+        let (tx, mut rx) = tauri::async_runtime::channel(1);
+        window.run_on_main_thread(move || {
+            let clipboard = gtk::Clipboard::get(&gtk::gdk::SELECTION_CLIPBOARD);
+            let files = clipboard
+                .wait_for_uris()
+                .iter()
+                .filter_map(|uri| tauri::Url::parse(uri).ok()?.to_file_path().ok())
+                .collect::<Vec<_>>();
+            let _ = tx.try_send(files);
+        })
+        .map_err(|err| err.to_string())?;
+        rx.recv().await.ok_or("clipboard read cancelled")?
+    };
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    let paths: Vec<PathBuf> = Vec::new();
+    let files: Vec<_> = paths.into_iter().filter(|p| p.is_absolute()).take(13).collect();
+    if !files.is_empty() {
+        let state = window.state::<PendingFiles>();
+        *state.lock().map_err(|err| err.to_string())? =
+            Some((std::time::Instant::now(), files.clone()));
+    }
+    Ok(files)
+}
+
+#[tauri::command]
 async fn read_dropped_attachment(
     window: tauri::WebviewWindow,
     path: PathBuf,
     image: bool,
 ) -> Result<tauri::ipc::Response, String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (window, path, image);
-        Err("native drop unavailable".into())
-    }
-    #[cfg(target_os = "linux")]
     {
         use std::io::Read;
         if window.label() != "main" {
             return Err("native drop only available in main".into());
         }
         {
-            let state = window.state::<DroppedFiles>();
+            let state = window.state::<PendingFiles>();
             let mut guard = state.lock().map_err(|err| err.to_string())?;
             let (_, paths) = guard
                 .as_mut()
                 .filter(|(at, _)| at.elapsed().as_secs() < 15)
-                .ok_or("no recent native drop")?;
+                .ok_or("no recent file selection")?;
             let index = paths
                 .iter()
                 .position(|candidate| *candidate == path)
-                .ok_or("file was not dropped")?;
+                .ok_or("file was not selected")?;
             paths.swap_remove(index);
         }
         let bytes = tauri::async_runtime::spawn_blocking(move || -> Result<Vec<u8>, String> {
@@ -286,6 +319,7 @@ pub fn run() {
             load_config,
             save_config,
             read_clipboard_png,
+            clipboard_file_paths,
             read_dropped_attachment,
             show_notification,
             is_notification_permission_granted,
@@ -298,8 +332,7 @@ pub fn run() {
             set_tray_menu
         ])
         .setup(|app| {
-            #[cfg(target_os = "linux")]
-            app.manage(DroppedFiles::default());
+            app.manage(PendingFiles::default());
             #[cfg(desktop)]
             {
                 let menu = tauri::menu::MenuBuilder::new(app)
@@ -354,7 +387,7 @@ pub fn run() {
             #[cfg(target_os = "linux")]
             if window.label() == "main" {
                 if let WindowEvent::DragDrop(tauri::DragDropEvent::Drop { paths, .. }) = event {
-                    if let Ok(mut pending) = window.state::<DroppedFiles>().lock() {
+                    if let Ok(mut pending) = window.state::<PendingFiles>().lock() {
                         *pending = Some((std::time::Instant::now(), paths.clone()));
                     }
                 }

@@ -179,6 +179,25 @@ describe("conductor", () => {
     assert.ok(test);
   });
 
+  it("编排规划和工单都带附件，快照不包含二进制正文", async () => {
+    const rooms = new RoomManager();
+    const room = rooms.create("attached", [{ sessionId: "c", name: "leader" }, { sessionId: "w", name: "coder" }],
+      "conductor", { conductorId: "c" });
+    const file = { type: "attachment", scope: `room:${room.roomId}`, id: "file-id" };
+    const prompts: unknown[] = [];
+    const orch = new ConductorOrchestrator({
+      prompt: async (id, content) => { prompts.push([id, Array.isArray(content) && content.slice(1)]); },
+      isBusy: () => false,
+    }, rooms, () => {});
+    const legacy = { type: "image", mimeType: "image/png", data: "QUJD" };
+    await orch.start(room, "分析附件", undefined, undefined, undefined, undefined, { attachments: [file, legacy] });
+    await orch.onPromptDone("c", '```json\n{"tasks":[{"to":"w","task":"分析数据"}]}\n```');
+    assert.deepEqual(prompts, [["c", [file, legacy]], ["w", [file, legacy]]]);
+    const snapshot = JSON.stringify(orch.export());
+    assert.match(snapshot, /file-id/);
+    assert.doesNotMatch(snapshot, /QUJD/);
+  });
+
   it("长计划使用完整内部输出派工，公开事件仍保持截断", async () => {
     const rooms = new RoomManager();
     const conductorRoom = rooms.create(

@@ -3,6 +3,7 @@ import { WebSocket } from "ws";
 import * as acp from "@agentclientprotocol/sdk";
 import type { Stream } from "@agentclientprotocol/sdk";
 import { webSocketStream } from "./stream.js";
+import { workerReceiver } from "./attachments.js";
 import { getAgentDef, spawnAgentProcess } from "./agent-defs.js";
 
 const HUB_URL = process.env.HUB_URL;
@@ -25,6 +26,7 @@ function buildUrl(): string {
   const url = new URL(HUB_URL!);
   url.searchParams.set("token", TOKEN!);
   url.searchParams.set("agent", AGENT);
+  url.searchParams.set("attachments", "1");
   return url.toString();
 }
 
@@ -35,7 +37,8 @@ let retryDelay = 1000;
 function runOnce(localStream: Stream): Promise<{ code: number; permanent: boolean }> {
   return new Promise((resolve) => {
     const ws = new WebSocket(buildUrl());
-    const hubStream = webSocketStream(ws);
+    const files = workerReceiver(ws);
+    const hubStream = webSocketStream(ws, files.receive, files.response);
     const abort = new AbortController();
     let finished = false;
     let bridgeDone: Promise<void> = Promise.resolve();

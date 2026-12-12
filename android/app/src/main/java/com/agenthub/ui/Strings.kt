@@ -122,6 +122,9 @@ interface Strings {
     val attachTooMany: String
     val attachTotalTooLarge: String
     val attachFailed: String
+    val uploadProgress: String
+    val uploadFailed: String
+    val attachmentUpgrade: String
     val decisionScopeOnce: String
     val decisionScopeTask: String
     val decisionScopeAlways: String
@@ -847,10 +850,13 @@ object ZhStrings : Strings {
     override val originLocal = "本地"
     override val originRemote = "远程"
     override val attachTypeNotAllowed = "不支持的附件类型"
-    override val attachTooLarge = "附件过大（上限 %dMB）"
+    override val attachTooLarge = "附件过大（上限 %d MiB）"
     override val attachTooMany = "附件过多（最多 %d 个）"
-    override val attachTotalTooLarge = "附件总大小超限"
+    override val attachTotalTooLarge = "附件合计不能超过 100 MiB"
     override val attachFailed = "附件添加失败"
+    override val uploadProgress = "正在上传附件 %d%%"
+    override val uploadFailed = "附件上传失败，消息未发送，请重试"
+    override val attachmentUpgrade = "当前 Hub 不支持分片上传，请升级 Hub 或改发小文件。"
     override val decisionScopeOnce = "仅一次"
     override val decisionScopeTask = "本任务"
     override val decisionScopeAlways = "始终"
@@ -1606,10 +1612,13 @@ object EnStrings : Strings {
     override val originLocal = "local"
     override val originRemote = "remote"
     override val attachTypeNotAllowed = "Unsupported attachment type"
-    override val attachTooLarge = "Attachment too large (max %dMB)"
+    override val attachTooLarge = "Attachment too large (max %d MiB)"
     override val attachTooMany = "Too many attachments (max %d)"
-    override val attachTotalTooLarge = "Attachments exceed total size limit"
+    override val attachTotalTooLarge = "Attachments exceed the 100 MiB total limit"
     override val attachFailed = "Failed to add attachment"
+    override val uploadProgress = "Uploading attachments %d%%"
+    override val uploadFailed = "Upload failed. Message not sent. Please retry."
+    override val attachmentUpgrade = "This Hub does not support chunked uploads. Upgrade the Hub or send smaller files."
     override val decisionScopeOnce = "Once"
     override val decisionScopeTask = "This task"
     override val decisionScopeAlways = "Always"
@@ -2302,4 +2311,3 @@ fun flowMessageHint(phase: String, mode: String, S: Strings): String? {
     }
     return if (phase in phases) S.sendAsSupplement else null
 }
-

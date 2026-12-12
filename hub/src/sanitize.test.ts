@@ -1,6 +1,14 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { sanitizeInline, sanitizeBlock, truncateUtf8, truncateTextBlocks, TEXT_BLOCK_MAX_BYTES } from "./sanitize.js";
+import { contentHistoryText, sanitizeInline, sanitizeBlock, truncateUtf8, truncateTextBlocks, TEXT_BLOCK_MAX_BYTES } from "./sanitize.js";
+
+it("binary attachment history includes the filename, not the local path or payload", () => {
+  assert.equal(contentHistoryText([
+    { type: "text", text: "review" },
+    { type: "resource", resource: { uri: "D:\\docs\\data.xlsx", blob: "QUJD" } },
+    { type: "image" },
+  ]), "review[附件: data.xlsx][图片]");
+});
 
 describe("truncateUtf8", () => {
   it("未超限原样返回", () => {

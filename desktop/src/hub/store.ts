@@ -46,6 +46,7 @@ import type {
 } from "./types";
 import { KNOWN_AGENT_TYPES } from "./types";
 import { HubClient, HubRpcCancelledError, HubRpcError } from "./client";
+import { attachmentBytes, uploadAttachments } from "./drafts";
 import {
   loadConfig,
   saveConfig,
@@ -99,7 +100,7 @@ interface State {
   deliveryHubId: string | null;
   deliveryOrigin: string | null;
   deliveryMaxAge?: number;
-  outboxError: "corrupt" | "storage" | "full" | "attachments" | "unsupported" | "unavailable" | null;
+  outboxError: "corrupt" | "storage" | "full" | "attachments" | "unsupported" | "unavailable" | "upgrade" | null;
   /** 未送达外发计数（pending/sending/uncertain） */
   outboxPending: number;
   outboxEntries: OutboxSummary[];
@@ -512,6 +513,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       historyCache: { ...get().historyCache },
       historyCacheKeys: [...get().historyCacheKeys],
       seenCache: { ...get().seenCache },
+      maxHistIdSeen,
       scopeWatermarks: new Map(scopeWatermarks),
       scopePageCursors: new Map(scopePageCursors),
       scopeDrafts: new Map([...scopeDrafts].map(([k, v]) => [k, new Map(v)])),
@@ -537,6 +539,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     if (profile?.token !== token) return;
     const snapshot = profileRuntimeSnapshots.get(address);
     if (!snapshot) return;
+    maxHistIdSeen = snapshot.maxHistIdSeen;
     restoreMap(scopeWatermarks, snapshot.scopeWatermarks);
     restoreMap(scopePageCursors, snapshot.scopePageCursors);
     scopeDrafts.clear();
@@ -880,7 +883,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     if (it.kind === "user" && it.clientMessageId) return `user:${it.clientMessageId}`;
     switch (it.kind) {
       case "tool":
-        return `tool|${it.toolCallId}`;
+        return `tool|${it.liveSessionId ?? it.author}|${it.toolCallId}`;
       case "process":
         // 空 processId 不配对：退回 at+author，避免不同过程卡互吞
         return it.processId
@@ -891,7 +894,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       case "elicitation":
         return `elicit|${it.requestId}`;
       case "plan":
-        return `plan|${it.author}|${it.entries.join("\n")}`;
+        return `plan|${it.liveSessionId ?? it.author}|${it.entries.join("\n")}`;
       case "flow":
         return `flow|${it.flowId}`;
       case "mission":
@@ -911,6 +914,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
     (it.author ?? "").startsWith(`${h.author} (`);
 
   const isCoveredByHistory = (it: ChatItem, hist: ChatItem[]): boolean => {
+    if (it.kind === "thought" || it.kind === "tool" || it.kind === "plan") {
+      if (it.birthHistoryId != null) {
+        const birth = it.birthHistoryId;
+        hist = hist.filter((h) => h.historyId != null && h.historyId > birth);
+      }
+      if (hist.some((h) => h.kind === "process" && !h.processType && h.dispatchCount == null &&
+          h.status !== "running" && (it.liveSessionId && h.sessionId
+            ? it.liveSessionId === h.sessionId : sameAuthor(h, it)))) return true;
+    }
     const near = hist.filter(
       (h) =>
         h.at == null ||
@@ -951,7 +963,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       case "tool":
         return hist.some(
           (h) =>
-            h.kind === "tool" && !!it.toolCallId && h.toolCallId === it.toolCallId,
+            h.kind === "tool" && sameAuthor(h, it) && !!it.toolCallId && h.toolCallId === it.toolCallId,
         );
       case "plan":
         return hist.some(
@@ -1306,6 +1318,22 @@ export const useHubStore = create<State & Actions>((set, get) => {
     }
     const hist = rawHist.filter((it) =>
       it.kind !== "user" || !it.clientMessageId || canonicalUsers.get(it.clientMessageId) === it);
+    const fragments = new Map<string, Extract<ChatItem, { kind: "assistant" }>[]>();
+    for (const it of live.values()) {
+      if (it.kind !== "assistant" || !it.streaming) continue;
+      const group = fragments.get(it.author) ?? [];
+      group.push(it);
+      fragments.set(it.author, group);
+    }
+    for (const group of fragments.values()) {
+      if (group.length < 2) continue;
+      const first = group.sort((a, b) => a.id - b.id)[0]!;
+      const text = group.map((it) => it.text).join("");
+      if (hist.some((h) => h.kind === "assistant" && !h.streaming && sameAuthor(h, first) &&
+          (h.historyId ?? 0) > (first.birthHistoryId ?? 0) && h.text === text)) {
+        for (const it of group) live.delete(liveKeyOf(it));
+      }
+    }
     const result = [...hist];
     for (const it of live.values()) {
       if (it.kind === "user" && it.clientMessageId &&
@@ -1481,12 +1509,14 @@ export const useHubStore = create<State & Actions>((set, get) => {
       if (!text) continue;
       const kind = u.sessionUpdate === "agent_thought_chunk" ? "thought" : "assistant";
       const last = items[items.length - 1];
-      if (last?.kind === kind && sameAuthor(last, { author }) && last.streaming) {
+      if (last?.kind === kind && sameAuthor(last, { author }) && last.streaming &&
+          (last.kind !== "thought" || last.liveSessionId === sessionId)) {
         items[items.length - 1] = {
           ...last, text: last.text + text, streaming: true, at: last.historyId == null ? Date.now() : last.at,
         };
       } else {
-        items.push({ kind, at: Date.now(), id: ++seq, text, author, streaming: true, birthHistoryId: maxHistIdSeen });
+        items.push({ kind, at: Date.now(), id: ++seq, text, author, streaming: true, birthHistoryId: maxHistIdSeen,
+          ...(kind === "thought" ? { liveSessionId: sessionId } : {}) });
       }
     }
     set({ chatItems: items, itemSeq: seq });
@@ -1785,6 +1815,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const roomId = String(params.roomId ?? "");
         const room = get().currentRoom;
         if (!room || room.roomId !== roomId) break;
+        flushAllStreams();
         // Hub 广播 {roomId, entry:{id,at,kind,author,text}}，meta JSON 在 entry.text
         const entryRaw = (params.entry ?? params) as Record<string, unknown>;
         const item = entryToChatItem(entryRaw);
@@ -1826,6 +1857,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const sid = String(params.id ?? "");
         const entryRaw = params.entry as Record<string, unknown> | undefined;
         if (!sid || !entryRaw || !get().inScope(sid)) break;
+        if (get().currentSession?.sessionId === sid) applyStreamBatch(sid);
         applyHistoryRows("session", sid, [entryRaw], { advanceWatermark: true });
         break;
       }
@@ -2052,7 +2084,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
     flowPhase: string | null;
     deferred: boolean;
     error?: string;
-    sendError?: "context" | "expired";
+    sendError?: "context" | "expired" | "upload";
+    upload?: boolean;
     replayable: boolean;
     bubble?: Extract<ChatItem, { kind: "user" }>;
     attachmentNames?: string[];
@@ -2184,11 +2217,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
   const newClientMessageId = () => crypto.randomUUID();
 
   /** 标记 user 气泡的发送状态（按 clientMessageId 定位最近一条） */
-  const markUserSendStatus = (cmId: string, status: NonNullable<OutboxItem["status"]>, historyId?: number, sendError?: "context" | "expired") => {
+  const markUserSendStatus = (cmId: string, status: NonNullable<OutboxItem["status"]>, historyId?: number, sendError?: OutboxItem["sendError"], uploadPercent?: number) => {
     if (historyId != null && historyId > maxHistIdSeen) maxHistIdSeen = historyId;
     const update = (items: ChatItem[]) => items.map((it) =>
       it.kind === "user" && it.clientMessageId === cmId
-        ? { ...it, sendStatus: status,
+        ? { ...it, sendStatus: status, uploadPercent, sendError,
             // 补 historyId 的同时把 at 平移到服务端域（serverAtOf 对已是服务端域的项幂等）：
             // 此后该气泡不再算客户端时戳，排序/分页游标/覆盖比较统一服务端口径
             ...(historyId ? { historyId, at: serverAtOf(it) ?? (Date.now() + serverOffset()) } : {}),
@@ -2438,6 +2471,29 @@ export const useHubStore = create<State & Actions>((set, get) => {
       return "blocked";
     }
     if (stale() || (item.deferred && get().deliveryProtocol !== 1)) return "blocked";
+    if (item.upload) {
+      try {
+        let lastPercent = -1;
+        const refs = await uploadAttachments(item.bubble!.attachments!, item.scopeKey,
+          (method, params) => client.call(method, params, 30000), stale, (percent) => {
+            if (percent === lastPercent) return;
+            lastPercent = percent;
+            markUserSendStatus(item.clientMessageId, "pending", undefined, undefined, percent);
+          });
+        if (stale()) return "blocked";
+        item.params.content = [...(item.params.content as unknown[]), ...refs];
+        item.upload = false;
+      } catch {
+        if (!stale()) {
+          item.status = "failed";
+          item.sendError = "upload";
+          markUserSendStatus(item.clientMessageId, "failed", undefined, "upload");
+          saveOutbox();
+          syncOutboxPending();
+        }
+        return "blocked";
+      }
+    }
     const prevAttempted = item.attempted;
     const prevStatus = item.status;
     item.status = "sending";
@@ -2481,6 +2537,20 @@ export const useHubStore = create<State & Actions>((set, get) => {
     syncOutboxPending();
   };
 
+  const attachmentBlocks = (files: Attachment[]): Record<string, unknown>[] => {
+    if (get().client?.attachmentVersion === 1) return [];
+    return files.map(({ name, mimeType, base64 }) => {
+      if (mimeType.startsWith("image/")) return { type: "image", mimeType, data: base64 };
+      if (attachTextLike(mimeType) && base64.length < 90000) {
+        try {
+          const text = decodeURIComponent(escape(atob(base64)));
+          if (text && !text.includes("\0")) return { type: "text", text: `\n（附件 ${name}）\n${text}` };
+        } catch {}
+      }
+      return { type: "resource", resource: { mimeType, uri: name, blob: base64 } };
+    });
+  };
+
   const enqueueOutbox = (
     method: OutboxItem["method"],
     scopeKey: string,
@@ -2490,6 +2560,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
     const cmId = ctx.bubble.clientMessageId ?? newClientMessageId();
     const connected = !!get().client?.isConnected && get().deliveryReady;
     const replayable = ctx.replayable;
+    const files = ctx.bubble.attachments ?? [];
+    const upload = files.length > 0 && get().client?.attachmentVersion === 1;
+    if (connected && !upload && files.length && (files.length > 5 ||
+        files.reduce((n, a) => n + attachmentBytes(a), 0) > 10 * 1024 * 1024 ||
+        files.some((a) => attachTextLike(a.mimeType) && attachmentBytes(a) > 65536))) {
+      set({ outboxError: "upgrade" });
+      return "";
+    }
+    if (get().outboxError === "upgrade") set({ outboxError: null });
     if (outboxCorrupt) { set({ outboxError: "corrupt" }); return ""; }
     if (!get().deliveryOrigin) { set({ outboxError: "unavailable" }); return ""; }
     if (!connected && (!replayable || get().deliveryProtocol !== 1)) {
@@ -2522,6 +2601,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     }
     const item: OutboxItem = {
       clientMessageId: cmId, method, scopeKey, params: snapshot,
+      upload,
       status: "pending", queuedAt: Date.now(),
       flowId: ctx.flowId, missionId: ctx.missionId,
       origin: get().deliveryOrigin, hubId: get().deliveryHubId,
@@ -3206,6 +3286,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       pendingTurns.clear();
       activeTurns.clear();
       settledTurns.clear();
+      maxHistIdSeen = 0;
       scopeWatermarks.clear();
       scopePageCursors.clear();
       scopeDrafts.clear();
@@ -3324,9 +3405,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const sessions = (sList.sessions as Record<string, unknown>[]).map(parseSession);
       const rooms = (rList.rooms as Record<string, unknown>[]).map(parseRoom);
       const hubId = typeof info.hubId === "string" && info.hubId.length > 0 ? info.hubId : null;
+      client.attachmentVersion = (info.attachments as { version?: number } | undefined)?.version ?? 0;
       const maxAge = typeof info.maxReplayAgeMs === "number" && Number.isFinite(info.maxReplayAgeMs) &&
         info.maxReplayAgeMs > 0 ? info.maxReplayAgeMs : undefined;
       if (get().deliveryHubId !== null && get().deliveryHubId !== hubId) {
+        maxHistIdSeen = 0;
         scopeWatermarks.clear();
         scopeDrafts.clear();
         scopeRevisions.clear();
@@ -4083,6 +4166,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
     followUps: [],
     checkOutgoing: (cmId: string) => {
       const item = outbox.find((i) => i.clientMessageId === cmId && i.origin === get().deliveryOrigin && i.hubId === get().deliveryHubId);
+      if (item?.upload && item.sendError === "upload" && !item.attempted) {
+        item.status = "pending";
+        item.sendError = undefined;
+        markUserSendStatus(cmId, "pending");
+      }
       if (item) void drainScope(item.scopeKey).catch(() => {});
     },
 
@@ -4197,19 +4285,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const atts = attsOverride === undefined ? get().pendingAttachments : (attsOverride ?? []);
       const content: Record<string, unknown>[] = [];
       if (text) content.push({ type: "text", text: q ? `${stringsFor(get().lang).quoteHeaderFmt.replace("%s", q[0]).replace("%s", q[1].slice(0, 300))}\n${text}` : text });
-      for (const a of atts) {
-        if (a.mimeType.startsWith("image/")) {
-          content.push({ type: "image", source: { type: "base64", media_type: a.mimeType, data: a.base64 } });
-        } else if (attachTextLike(a.mimeType)) {
-          let text = "";
-          try { text = decodeURIComponent(escape(atob(a.base64))); } catch { /* 非 UTF-8 时按资源发送 */ }
-          content.push(text ? { type: "text", text: `\n（附件 ${a.name}）\n${text.slice(0, 200000)}` }
-                            : { type: "resource", resource: { mimeType: a.mimeType, uri: a.name, blob: a.base64 } });
-        } else {
-          content.push({ type: "resource", resource: { mimeType: a.mimeType, uri: a.name, blob: a.base64 } });
-        }
-      }
-      if (!content.length) return false;
+      content.push(...attachmentBlocks(atts));
+      if (!content.length && !atts.length) return false;
       const hasAt = atts.length > 0;
       const cmId = newClientMessageId();
       const cm = enqueueOutbox("prompt.send", `session:${session.sessionId}`, { sessionId: session.sessionId, content }, {
@@ -4272,20 +4349,10 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const atts = opts === undefined || opts.atts === undefined ? get().pendingAttachments : (opts.atts ?? []);
       const content: Record<string, unknown>[] = [];
       if (text) content.push({ type: "text", text });
-      for (const a of atts) {
-        if (a.mimeType.startsWith("image/")) {
-          content.push({ type: "image", source: { type: "base64", media_type: a.mimeType, data: a.base64 } });
-        } else if (attachTextLike(a.mimeType)) {
-          let text = "";
-          try { text = decodeURIComponent(escape(atob(a.base64))); } catch { /* 非 UTF-8 时按资源发送 */ }
-          content.push(text ? { type: "text", text: `\n（附件 ${a.name}）\n${text.slice(0, 200000)}` }
-                            : { type: "resource", resource: { mimeType: a.mimeType, uri: a.name, blob: a.base64 } });
-        } else {
-          content.push({ type: "resource", resource: { mimeType: a.mimeType, uri: a.name, blob: a.base64 } });
-        }
-      }
+      content.push(...attachmentBlocks(atts));
 
-      const params: Record<string, unknown> = { roomId: room.roomId, text: text || stringsFor(get().lang).imageMessage, content };
+      const fileNames = atts.filter((a) => !a.mimeType.startsWith("image/")).map((a) => a.name).join(", ");
+      const params: Record<string, unknown> = { roomId: room.roomId, text: text || (fileNames ? `[${fileNames}]` : stringsFor(get().lang).imageMessage), content };
       if (q) {
         params.quote = { author: q[0], text: q[1] };
       }
@@ -4293,7 +4360,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         params.replyTo = opts.replyTo;
       }
 
-      if (!content.length) return false;
+      if (!content.length && !atts.length) return false;
       const historyText = content.map((block) => block.type === "text" ? String(block.text ?? "") : "[图片]").join("");
       if (!atts.length && isLiveRoomControl(historyText, opts?.replyTo)) {
         const ok = get().sendLiveControl(`room:${room.roomId}`, params, {
@@ -4613,6 +4680,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
               ...items,
               {
                 kind: "tool",
+                liveSessionId: sessionId,
+                birthHistoryId: maxHistIdSeen,
                 at: Date.now(),
                 toolCallId: String(u.toolCallId ?? ""),
                 title: String(u.title ?? "tool"),
@@ -4625,7 +4694,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         }
         case "tool_call_update": {
           const id = String(u.toolCallId ?? "");
-          const idx = findLastIndex(items, (it) => it.kind === "tool" && it.toolCallId === id);
+          const idx = findLastIndex(items, (it) => it.kind === "tool" && it.toolCallId === id && it.liveSessionId === sessionId);
           if (idx >= 0) {
             const t = items[idx];
             if (t.kind === "tool") {
@@ -4647,7 +4716,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
             return `[${status}] ${content}`;
           });
           set({
-            chatItems: [...items, { kind: "plan", at: Date.now(), entries, author }],
+            chatItems: [...items, { kind: "plan", at: Date.now(), entries, author, liveSessionId: sessionId, birthHistoryId: maxHistIdSeen }],
           });
           break;
         }

@@ -4,10 +4,40 @@ import type { Attachment } from "./types.js";
 export const DRAFT_STORAGE_KEY = "agent-hub.drafts.v1";
 export const DRAFT_TEXT_LIMIT = 128 * 1024;
 const ATTACHMENT_LIMIT = 256 * 1024;
-export const ATTACHMENT_COUNT = 5;
+export const ATTACHMENT_COUNT = limits.count;
 export const ATTACHMENT_FILE_MIB = limits.fileMiB;
-export const ATTACHMENT_TOTAL_MIB = 32;
+export const ATTACHMENT_TOTAL_MIB = limits.totalMiB;
 const MIB = 1024 * 1024;
+
+const FILE_TYPES: Record<string, string> = {
+  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
+  gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp",
+  avif: "image/avif", heic: "image/heic", tif: "image/tiff", tiff: "image/tiff",
+  doc: "application/msword", xls: "application/vnd.ms-excel", ppt: "application/vnd.ms-powerpoint",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  zip: "application/zip", "7z": "application/x-7z-compressed", gz: "application/gzip",
+};
+
+export const ATTACH_TEXT_EXT = new Set([
+  "txt","log","md","markdown","json","yaml","yml","toml","xml","ini","cfg","conf","properties",
+  "csv","html","css","sh","bash","zsh","py","kt","kts","java","go","rs","c","cc","cpp","h","hpp",
+  "ts","tsx","js","jsx","sql","vue","lua","rb","php","swift","dockerfile","gitignore","env",
+  "mjs","cjs","cs","scala","ps1","bat","r","m","pl","jsonl","tsv","svelte","gradle","patch","diff",
+]);
+
+export function attachmentMime(file: Pick<File, "name" | "type">): string {
+  if (file.type.startsWith("image/") || file.type.startsWith("text/")) return file.type;
+  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
+  if (ATTACH_TEXT_EXT.has(ext)) return "text/plain";
+  if (Object.prototype.hasOwnProperty.call(FILE_TYPES, ext)) return FILE_TYPES[ext]!;
+  return file.type || "application/octet-stream";
+}
+
+export function attachmentName(path: string): string {
+  return path.split(/[\\/]/).pop() ?? "";
+}
 
 export function attachmentReadLimit(mimeType: string): number {
   return (mimeType.startsWith("image/") ? limits.imageReadMiB : limits.fileMiB) * MIB;
@@ -78,7 +108,7 @@ export function filesFromClipboard(data: {
   const fallback = Array.from(data.files ?? []);
   const files = fallback.length > items.length ? fallback : items;
   return files.map((file, index) => {
-    if (!file.type.startsWith("image/")) return file;
+    if (!file.type.startsWith("image/") || (file.name && !/^image\.(png|jpe?g|gif|webp)$/i.test(file.name))) return file;
     const ext = file.type.slice(6).split("+")[0]?.replace(/[^a-z0-9]/gi, "") || "png";
     const name = `paste-${timestamp}${files.length > 1 ? `-${index + 1}` : ""}.${ext === "jpeg" ? "jpg" : ext}`;
     return new File([file], name, { type: file.type, lastModified: timestamp });
@@ -110,6 +140,48 @@ export function selectAttachmentFiles(files: Iterable<File>, occupied: number, m
 
 export function attachmentBytes({ base64 }: Attachment): number {
   return Math.floor(base64.length * 3 / 4) - (base64.endsWith("==") ? 2 : base64.endsWith("=") ? 1 : 0);
+}
+
+export async function uploadAttachments(
+  files: Attachment[], scope: string,
+  call: (method: string, params: Record<string, unknown>) => Promise<Record<string, unknown>>,
+  stale: () => boolean, progress: (percent: number) => void,
+) {
+  const sizes = files.map(attachmentBytes);
+  const total = sizes.reduce((n, size) => n + size, 0);
+  if (files.length > ATTACHMENT_COUNT || total > ATTACHMENT_TOTAL_MIB * MIB ||
+      sizes.some((size) => size <= 0 || size > ATTACHMENT_FILE_MIB * MIB)) throw Error("attachment_size");
+  const refs = [];
+  let sent = 0;
+  const rpc = async (method: string, params: Record<string, unknown>) => {
+    for (let attempt = 0; ; attempt++) {
+      if (stale()) throw Error("cancelled");
+      try { return await call(method, { ...params, scope }); }
+      catch (err) { if (attempt || stale()) throw err; }
+    }
+  };
+  for (const file of files) {
+    const size = attachmentBytes(file);
+    const raw = atob(file.base64);
+    const bytes = new Uint8Array(size);
+    for (let i = 0; i < size; i++) bytes[i] = raw.charCodeAt(i);
+    const hash = await crypto.subtle.digest("SHA-256", bytes);
+    const sha256 = Array.from(new Uint8Array(hash), (b) => b.toString(16).padStart(2, "0")).join("");
+    let reply = await rpc("attachment.begin", { name: file.name, mimeType: file.mimeType, size, sha256 });
+    const id = reply.id;
+    let offset = Number(reply.offset);
+    while (offset < size) {
+      const data = btoa(raw.slice(offset, offset + 512 * 1024));
+      reply = await rpc("attachment.chunk", { id, offset, data });
+      if (Number(reply.offset) <= offset) throw Error("attachment_offset");
+      offset = Number(reply.offset);
+      if (!stale()) progress(Math.floor((sent + offset) * 100 / total));
+    }
+    if (stale() || typeof id !== "string" || offset !== size || !reply.complete) throw Error("attachment_incomplete");
+    refs.push({ type: "attachment", id });
+    sent += size;
+  }
+  return refs;
 }
 
 export async function readAttachmentBatch(
@@ -293,6 +365,6 @@ export const drafts = createDraftStore({
   },
   lifecycle: globalThis.window,
 });
-globalThis.document?.addEventListener("visibilitychange", () => {
+globalThis.document?.addEventListener?.("visibilitychange", () => {
   if (document.hidden) drafts.flush();
 });

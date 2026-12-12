@@ -307,7 +307,9 @@ class HubClient(
                     put("method", method)
                     put("params", params)
                 }
-                if (!socket.send(msg.toString())) {
+                val encoded = msg.toString()
+                require(socket.queueSize() + encoded.toByteArray(Charsets.UTF_8).size <= 14L * 1024 * 1024) { "message_too_large" }
+                if (!socket.send(encoded)) {
                     loss("send failed")
                     throw IllegalStateException("send failed")
                 }

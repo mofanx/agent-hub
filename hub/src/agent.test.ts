@@ -2589,6 +2589,7 @@ describe("AcpAgent integration (in-memory stream)", () => {
     const { hub, agentConn } = setup({
       capsBase: { fork: false, quota: true },
       agentCapabilities: {
+        promptCapabilities: { image: true, embeddedContext: false },
         sessionCapabilities: { fork: {}, close: {} },
         _meta: { "cognition.ai/midTurnPrompts": true },
       } as unknown as acp.AgentCapabilities,
@@ -2600,6 +2601,8 @@ describe("AcpAgent integration (in-memory stream)", () => {
       await hub.createSession("/tmp", "s");
       const caps = hub.caps();
       assert.equal(caps.fork, true, "probe fork=true 覆盖静态 false");
+      assert.equal(caps.image, true);
+      assert.equal(caps.embeddedContext, false);
       assert.equal(caps.close, true);
       assert.equal(caps.midTurn, true);
       assert.equal(caps.steer, true);

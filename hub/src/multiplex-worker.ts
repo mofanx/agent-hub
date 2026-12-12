@@ -36,6 +36,7 @@ import { WebSocket } from "ws";
 import * as acp from "@agentclientprotocol/sdk";
 import type { Stream, AnyMessage } from "@agentclientprotocol/sdk";
 import { getAgentDef, spawnAgentProcess } from "./agent-defs.js";
+import { workerReceiver } from "./attachments.js";
 import { fetchDevinQuota, type DevinQuota } from "./quota.js";
 const HUB_URL = process.env.HUB_URL;
 const TOKEN = process.env.CONNECTION_TOKEN;
@@ -177,6 +178,7 @@ function buildUrl(): string {
   const url = new URL(HUB_URL!);
   url.searchParams.set("token", TOKEN!);
   url.searchParams.set("multiplex", "1");
+  url.searchParams.set("attachments", "1");
   return url.toString();
 }
 
@@ -209,6 +211,7 @@ let retryDelay = 1000;
 async function runOnce(channels: Channel[]): Promise<{ code: number; permanent: boolean }> {
   return new Promise((resolve) => {
     const ws = new WebSocket(buildUrl());
+    const files = workerReceiver(ws);
     const abort = new AbortController();
     let finished = false;
     let quotaTimer: NodeJS.Timeout | undefined;
@@ -265,6 +268,7 @@ async function runOnce(channels: Channel[]): Promise<{ code: number; permanent: 
             const { done, value } = await reader.read();
             if (done) break;
             if (ws.readyState === ws.OPEN) {
+              files.response(value, ch.id);
               ws.send(JSON.stringify({ channel: ch.id, payload: value }));
             }
           }
@@ -294,6 +298,7 @@ async function runOnce(channels: Channel[]): Promise<{ code: number; permanent: 
         }
         if (typeof msg !== "object" || msg === null) return;
         const frame = msg as Record<string, unknown>;
+        if (files.receive(frame)) return;
         const chId = frame.channel;
         const payload = frame.payload;
         if (chId === "__control__") return;

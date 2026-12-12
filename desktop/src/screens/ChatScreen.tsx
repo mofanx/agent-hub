@@ -44,7 +44,7 @@ import type { ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, 
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
 import {
-  ATTACHMENT_COUNT, ATTACHMENT_FILE_MIB, ATTACHMENT_TOTAL_MIB, DRAFT_TEXT_LIMIT,
+  ATTACHMENT_COUNT, ATTACHMENT_FILE_MIB, ATTACHMENT_TOTAL_MIB, ATTACH_TEXT_EXT, DRAFT_TEXT_LIMIT, attachmentMime, attachmentName,
   attachmentBytes, attachmentSendBudget, drafts, encodeAttachmentImage, filesFromClipboard, hasTransparentPixels, isNativeDropInZone, readAttachmentBatch, readNativePasteFile, selectAttachmentFiles,
   shouldReadNativePaste, type Draft,
 } from "../hub/drafts";
@@ -932,6 +932,7 @@ export function ChatScreen() {
                   store.outboxError === "storage" ? S.outboxStorageFailed :
                   store.outboxError === "full" ? S.outboxFull :
                   store.outboxError === "attachments" ? S.attachmentOffline :
+                  store.outboxError === "upgrade" ? S.attachmentUpgrade :
                   store.outboxError === "unsupported" ? S.offlineUnsupported : S.outboxUnavailable
                 }</span>
               ) : null}
@@ -1189,19 +1190,6 @@ export function ChatScreen() {
 }
 
 const EMPTY_DRAFT: Draft = { text: "", start: 0, end: 0, attachments: [] };
-const ATTACH_MIME_BY_EXT: Record<string, string> = {
-  pdf: "application/pdf", png: "image/png", jpg: "image/jpeg", jpeg: "image/jpeg",
-  gif: "image/gif", webp: "image/webp", svg: "image/svg+xml", bmp: "image/bmp",
-};
-const EXTRA_TEXT_EXT = new Set(["mjs", "cjs", "cs", "scala", "ps1", "bat", "r", "m", "pl"]);
-
-function attachmentMime(file: File): string {
-  if (file.type.startsWith("image/") || file.type.startsWith("text/") || file.type === "application/pdf") return file.type;
-  const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-  if (Object.prototype.hasOwnProperty.call(ATTACH_MIME_BY_EXT, ext)) return ATTACH_MIME_BY_EXT[ext]!;
-  if (ATTACH_TEXT_EXT.has(ext) || EXTRA_TEXT_EXT.has(ext)) return "text/plain";
-  return "";
-}
 
 function readAttachment(file: File, name: string, mimeType: string, signal: AbortSignal): Promise<Attachment> {
   return new Promise((resolve, reject) => {
@@ -1588,7 +1576,7 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
           probe.drawImage(img, 0, 0, probeWidth, probeHeight);
           preserveAlpha = hasTransparentPixels(probe.getImageData(0, 0, probeWidth, probeHeight).data);
         } catch {}
-        void encodeAttachmentImage(img.naturalWidth, img.naturalHeight, maxBytes, signal,
+        void encodeAttachmentImage(img.naturalWidth, img.naturalHeight, Math.min(maxBytes, 2 * 1024 * 1024), signal,
           (width, height, mime, quality) => new Promise((resolveBlob) => {
             canvas.width = width;
             canvas.height = height;
@@ -1663,8 +1651,8 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
     const rejected: string[] = [];
     const candidates: { path: string; name: string; mime: string }[] = [];
     for (const path of paths) {
-      const name = path.split("/").pop() ?? path;
-      const mime = attachmentMime(new File([], name));
+      const name = attachmentName(path);
+      const mime = attachmentMime({ name, type: "" });
       if (candidates.length < available && mime) candidates.push({ path, name, mime });
       else if (rejected.length < 8) rejected.push(name);
     }
@@ -1691,12 +1679,17 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
     const files = filesFromClipboard(e.clipboardData ?? {});
     setNativePasteFailed(false);
-    if (files.length) {
+    const readable = files.filter((file) => file.size > 0);
+    if (readable.length) {
       e.preventDefault();
       ingestFiles(files);
       return;
     }
-    if (!shouldReadNativePaste(e.isTrusted, isTauri(), files.length, e.clipboardData?.getData("text/plain") ?? "")) return;
+    if (!shouldReadNativePaste(e.isTrusted, isTauri(), readable.length, e.clipboardData?.getData("text/plain") ?? "")) {
+      if (files.length) ingestFiles(files);
+      return;
+    }
+    e.preventDefault();
     const signal = fileReads.current?.signal;
     const isCurrent = () => !signal?.aborted && draftScopeFor(useHubStore.getState()) === scope;
     if (!signal || !isCurrent() || nativePastePending.current) return;
@@ -1708,13 +1701,25 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
       pendingFiles.current--;
       if (isCurrent()) setReadingFiles(pendingFiles.current);
     };
-    void readNativePasteFile(() => invoke<ArrayBuffer>("read_clipboard_png"), signal).then((file) => {
-      release();
-      if (file && isCurrent()) ingestFiles([file]);
-    }, () => {
-      release();
-      if (isCurrent()) setNativePasteFailed(true);
-    });
+    void (async () => {
+      let paths: string[] = [];
+      let image: File | undefined;
+      try {
+        paths = await invoke<string[]>("clipboard_file_paths");
+        if (!paths.length && isCurrent()) {
+          image = await readNativePasteFile(() => invoke<ArrayBuffer>("read_clipboard_png"), signal);
+        }
+      } catch {
+        if (isCurrent()) setNativePasteFailed(true);
+        return;
+      } finally {
+        release();
+      }
+      if (!isCurrent()) return;
+      if (paths.length) handleNativeDrop.current?.(paths);
+      else if (image) ingestFiles([image]);
+      else if (files.length) ingestFiles(files);
+    })();
   };
 
   const onDrop = (e: React.DragEvent<HTMLDivElement>) => {
@@ -1959,7 +1964,7 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
               {nativePasteFailed && <p className="outbox-error" role="status">{S.readFailedFmt.replace("%s", S.addImageTitle)}</p>}
               {rejectedFiles.length > 0 && (
                 <p className="outbox-error" role="status">
-                  {S.attachRejectedFmt.replace("%dMB", `${ATTACHMENT_FILE_MIB} MiB`).replace("%s", () => rejectedFiles.join(", "))}
+                  {S.attachRejectedFmt.replace("%count", String(ATTACHMENT_COUNT)).replace("%dMB", `${ATTACHMENT_FILE_MIB} MiB`).replace("%s", () => rejectedFiles.join(", "))}
                 </p>
               )}
               {oversizedFiles.length > 0 && (
@@ -2223,8 +2228,6 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
                 <input
                   ref={fileInputRef}
                   type="file"
-                  accept={["image/*", "text/*", ...Object.keys(ATTACH_MIME_BY_EXT).map((ext) => `.${ext}`),
-                    ...[...ATTACH_TEXT_EXT, ...EXTRA_TEXT_EXT].map((ext) => `.${ext}`)].join(",")}
                   multiple
                   style={{ display: "none" }}
                   onChange={onFileChange}
@@ -2337,21 +2340,23 @@ const MessageRow = memo(function MessageRow({
       <ChatMessage {...messageProps} item={item} grouped={grouped} turnPos={turnPos} />
       {item.kind === "user" && item.sendStatus && (
         <div className={`send-status send-status-${item.sendStatus}`}>
-          {item.sendStatus === "pending" && S.sendStatusPending}
+          {item.sendStatus === "pending" && (item.uploadPercent == null ? S.sendStatusPending : `${S.uploadProgress} ${item.uploadPercent}%`)}
           {item.sendStatus === "sending" && S.sendStatusSending}
           {item.sendStatus === "sent" && S.sendStatusSent}
           {item.sendStatus === "uncertain" && S.sendStatusUncertain}
-          {item.sendStatus === "failed" && (item.sendError === "context" ? S.sendErrorContext : item.sendError === "expired" ? S.sendErrorExpired : S.sendStatusFailed)}
+          {item.sendStatus === "failed" && (item.sendError === "upload" ? S.uploadFailed : item.sendError === "context" ? S.sendErrorContext : item.sendError === "expired" ? S.sendErrorExpired : S.sendStatusFailed)}
+          {item.sendStatus === "failed" && item.sendError === "upload" && item.clientMessageId &&
+            <button className="link" onClick={() => useHubStore.getState().checkOutgoing(item.clientMessageId!)}>{S.retryAction}</button>}
           {item.sendStatus === "dismissed" && S.sendStatusDismissed}
           {item.sendStatus === "uncertain" && <span className="send-status-hint">{item.attachmentNames?.length ? S.outboxAttachmentNamesFmt.replace("%s", item.attachmentNames.join(", ")) : (item.attachments?.length ? S.sendAttachmentUncertainHint : S.sendUncertainHint)}</span>}
-          {(item.sendStatus === "pending" || item.sendStatus === "uncertain") && item.clientMessageId && item.deliveryTracked !== false && (
+          {(item.sendStatus === "pending" || item.sendStatus === "uncertain") && item.uploadPercent == null && item.clientMessageId && item.deliveryTracked !== false && (
             <button className="link" onClick={() => useHubStore.getState().checkOutgoing(item.clientMessageId!)}>{S.checkOutgoing}</button>
           )}
           {(item.sendStatus === "pending" || item.sendStatus === "failed" || item.sendStatus === "uncertain") && item.clientMessageId && (
             <button className="link" onClick={() => {
               if (item.sendStatus === "uncertain" && !window.confirm(S.dismissUncertainConfirm)) return;
               useHubStore.getState().dismissOutgoing(item.clientMessageId!);
-            }}>{S.dismissOutgoing}</button>
+            }}>{item.uploadPercent == null ? S.dismissOutgoing : S.cancelLabel}</button>
           )}
         </div>
       )}
@@ -5462,12 +5467,6 @@ function ModelPicker() {
   );
 }
 
-
-const ATTACH_TEXT_EXT = new Set([
-  "txt","log","md","markdown","json","yaml","yml","toml","xml","ini","cfg","conf","properties",
-  "csv","html","css","sh","bash","zsh","py","kt","kts","java","go","rs","c","cc","cpp","h","hpp",
-  "ts","tsx","js","jsx","sql","vue","lua","rb","php","swift","dockerfile","gitignore","env",
-]);
 
 function attachTextPreviewable(mime: string, name: string): boolean {
   const ext = name.includes(".") ? name.split(".").pop()!.toLowerCase() : "";

@@ -55,7 +55,7 @@ check('client data round-trip', cReply === 'echo:{"id":1,"method":"ping"}');
 
 // 2. worker 通道：query 透传到本地 /worker
 const worker = new WebSocket(
-  `ws://127.0.0.1:9001/hub/${HUB_ID}/worker?public_token=${PUBLIC_TOKEN}&token=${CONN_TOKEN}&multiplex=1&agent=devin`,
+  `ws://127.0.0.1:9001/hub/${HUB_ID}/worker?public_token=${PUBLIC_TOKEN}&token=${CONN_TOKEN}&multiplex=1&agent=devin&attachments=1`,
 );
 await new Promise((r) => worker.once('open', r));
 worker.send('{"type":"worker-hello"}');
@@ -69,6 +69,7 @@ check(
   !!workerConn &&
     workerConn.url.includes(`token=${CONN_TOKEN}`) &&
     workerConn.url.includes('multiplex=1') &&
+    workerConn.url.includes('attachments=1') &&
     workerConn.url.includes('agent=devin'),
 );
 

@@ -28,6 +28,7 @@ export interface HubClientOptions {
 }
 
 export class HubClient {
+  attachmentVersion = 0;
   private ws?: WebSocket;
   private url?: string;
   private callbacks?: {

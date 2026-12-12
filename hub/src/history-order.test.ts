@@ -106,7 +106,7 @@ test("broadcastEntry 下发规则：全 kind 放行（含 error/room 域 system�
     `module.exports = ${src.slice(start, end)}`,
     { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } },
   ).outputText;
-  const sent: { method?: string; params?: { entry?: { kind?: string; at?: number } } }[] = [];
+  const sent: { method?: string; params?: { entry?: { kind?: string; at?: number; draft?: number } } }[] = [];
   const box: Record<string, unknown> = {
     module: { exports: null }, store,
     broadcast: (e: { method?: string }) => sent.push(e),
@@ -137,4 +137,10 @@ test("broadcastEntry 下发规则：全 kind 放行（含 error/room 域 system�
   assert.equal(sent[3]?.method, "session.entry");
   // 放行行的 at 与钳制后存储 at 一致
   assert.equal(sent[4]?.params?.entry?.at, store.entryAt(sessionSystem));
+  const draft = store.beginReplyDraft("room", "r1", { at: Date.now(), kind: "assistant", author: "a", text: "part" });
+  broadcastEntry("room", "r1", draft);
+  assert.equal(sent.length, 6);
+  store.completeReplyDraft(draft, "complete");
+  broadcastEntry("room", "r1", draft);
+  assert.equal(sent[6]?.params?.entry?.draft, 0);
 });

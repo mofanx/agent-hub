@@ -1,4 +1,6 @@
 {
-  "fileMiB": 20,
+  "count": 10,
+  "fileMiB": 50,
+  "totalMiB": 100,
   "imageReadMiB": 64
 }

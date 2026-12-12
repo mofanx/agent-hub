@@ -1505,6 +1505,12 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                 val q = input.substring(hash + 1)
                 if (q.contains(' ') || q.contains('\n')) null else q
             }
+            vm.attachmentProgress()?.let { percent ->
+                Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(horizontal = 12.dp)) {
+                    Text(S.uploadProgress.format(percent), modifier = Modifier.weight(1f))
+                    TextButton(onClick = vm::cancelUpload) { Text(S.cancel) }
+                }
+            }
             if (vm.pendingAttachments.isNotEmpty()) {
                 AttachmentPreviews(
                     attachments = vm.pendingAttachments,
@@ -1975,7 +1981,7 @@ pendingClarification?.let { clarFlow ->
                         }
                     }
                 }
-                IconButton(onClick = { pickImage.launch("*/*") }) {
+                IconButton(enabled = !vm.preparingDelivery(), onClick = { pickImage.launch("*/*") }) {
                     Icon(
                         imageVector = Icons.Filled.Add,
                         contentDescription = S.uploadImage,

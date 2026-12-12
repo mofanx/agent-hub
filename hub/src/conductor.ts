@@ -82,7 +82,7 @@ type TaskResult = {
 type FlowPhase = "planning" | "awaiting-input" | "working" | "reviewing" | "summarizing" | "awaiting-retry" | "done";
 
 type ParsedTask = { id?: string; to: string; task: string; dependsOn?: string[]; files?: string[] };
-type FlowContract = { goal?: string | undefined; acceptanceCriteria?: string[] | undefined; requireTasks?: boolean };
+type FlowContract = { goal?: string | undefined; acceptanceCriteria?: string[] | undefined; requireTasks?: boolean; attachments?: PromptContent | undefined };
 const taskFileKeys = (files: readonly string[] | undefined) => {
   const ci = process.platform === "win32";
   return (files ?? [])
@@ -251,6 +251,7 @@ type Flow = {
   replanning?: boolean;
   contractLocked?: boolean;
   planningText?: string;
+  attachments?: PromptContent;
   requireTasks?: boolean;
   /** 用户在流程执行中补充的信息，并入后续派发/验收/汇总 prompt */
   supplements: Supplement[];
@@ -717,7 +718,14 @@ export class ConductorOrchestrator {
     this.emitFlow?.(roomId);
   }
 
+  addAttachments(roomId: string, items: PromptContent) {
+    const flow = this.flows.get(roomId);
+    if (flow && flow.phase !== "done" && items.length) (flow.attachments ??= []).push(...items);
+  }
+
   private sendPrompt(roomId: string, sessionId: string, content: string | PromptContent): Promise<void> {
+    const files = this.flows.get(roomId)?.attachments;
+    if (files?.length) content = [...(typeof content === "string" ? [{ type: "text", text: content }] : content), ...files];
     if (this.promptSender) {
       return this.promptSender(roomId, sessionId, content).catch((err: unknown) => {
         if (err instanceof RoomBudgetExceededError) {
@@ -1460,6 +1468,7 @@ export class ConductorOrchestrator {
       phase: "planning",
       goal: contract?.goal?.trim() || goal,
       planningText: goal,
+      ...(contract?.attachments?.length ? { attachments: contract.attachments } : {}),
       title: (titleGoal ?? contract?.goal ?? goal).slice(0, 80),
       acceptanceCriteria: contract?.acceptanceCriteria?.length ? [...contract.acceptanceCriteria] : [...DEFAULT_ACCEPTANCE_CRITERIA],
       contractLocked: !!missionId || !!contract?.goal || !!contract?.acceptanceCriteria?.length,
@@ -2996,6 +3005,7 @@ export class ConductorOrchestrator {
       ...(flow.replanning ? { replanning: true } : {}),
       ...(flow.contractLocked ? { contractLocked: true } : {}),
       ...(flow.planningText !== undefined ? { planningText: flow.planningText } : {}),
+      ...(flow.attachments?.length ? { attachments: flow.attachments.filter((b) => b.type === "attachment") } : {}),
       ...(flow.requireTasks ? { requireTasks: true } : {}),
       ...(flow.reviewReason !== undefined ? { reviewReason: flow.reviewReason } : {}),
       tasks: [...flow.tasks.values()].map((t) => ({
@@ -3112,6 +3122,7 @@ export class ConductorOrchestrator {
         ...(f.replanning === true ? { replanning: true } : {}),
         ...(f.contractLocked === true ? { contractLocked: true } : {}),
         ...(typeof f.planningText === "string" ? { planningText: f.planningText } : {}),
+        ...(Array.isArray(f.attachments) ? { attachments: f.attachments.filter((b) => b?.type === "attachment" && b.scope === `room:${roomId}`) } : {}),
         ...(f.requireTasks === true ? { requireTasks: true } : {}),
         ...(typeof f.blockedStage === "string" && ["planning", "working", "reviewing", "summarizing"].includes(f.blockedStage)
           ? { blockedStage: f.blockedStage as FlowPhase } : {}),

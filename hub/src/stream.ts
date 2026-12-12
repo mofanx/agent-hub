@@ -25,7 +25,7 @@ function waitForSendDrain(ws: WebSocket): Promise<void> {
   });
 }
 
-export function webSocketStream(ws: WebSocket): Stream {
+export function webSocketStream(ws: WebSocket, consume?: (frame: Record<string, unknown>) => boolean, observe?: (msg: AnyMessage) => void): Stream {
   const readable = new ReadableStream<AnyMessage>({
     start(controller) {
       let closed = false;
@@ -36,7 +36,8 @@ export function webSocketStream(ws: WebSocket): Stream {
             ? Buffer.concat(data).toString("utf8")
             : Buffer.from(data).toString("utf8");
         try {
-          controller.enqueue(JSON.parse(text) as AnyMessage);
+          const msg = JSON.parse(text);
+          if (!consume?.(msg)) controller.enqueue(msg as AnyMessage);
         } catch (err) {
           if (!closed) {
             closed = true;
@@ -62,6 +63,7 @@ export function webSocketStream(ws: WebSocket): Stream {
 
   const writable = new WritableStream<AnyMessage>({
     async write(msg) {
+      observe?.(msg);
       if (ws.readyState === ws.OPEN) {
         await waitForSendDrain(ws);
         if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));

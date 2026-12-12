@@ -23,7 +23,8 @@ import { Store, lostReplyAction, type SessionMeta, type Connection } from "./sto
 import { SessionLedger } from "./session-ledger.js";
 import { extractTaskResult, parseIsolatedChecks, runIsolatedCheck } from "./conductor.js";
 import { ModeDecider, resolveDecideConfig } from "./decide.js";
-import { sanitizeInline, truncateTextBlocks } from "./sanitize.js";
+import { contentHistoryText, sanitizeInline, truncateTextBlocks } from "./sanitize.js";
+import { Attachments, attachmentLimits, workerSender } from "./attachments.js";
 import { startTunnel } from "./tunnel.js";
 import { webSocketStream, multiplexWebSocketStream, isControlFrame, isAnnounceFrame, type ControlFrame } from "./stream.js";
 import { startPerfMonitor } from "./monitor.js";
@@ -133,6 +134,8 @@ const localStarts = new Map<string, Promise<void>>();
 const sessionResumes = new Map<string, Promise<unknown>>();
 const localAgentErrors = new Map<string, string>();
 const store = new Store();
+const attachments = new Attachments(store.dir, Number(process.env.HUB_ATTACHMENT_TTL_MS) || undefined);
+const remoteTransfers = new WeakMap<AcpAgent, ReturnType<typeof workerSender> | null>();
 let hubId = store.getMeta("hubIdentity");
 if (!hubId) {
   hubId = randomBytes(16).toString("hex");
@@ -735,7 +738,16 @@ const agentOps: AgentOps = {
     const agent = ownerOf(sessionId);
     turnEnds.delete(sessionId);
     if (typeof content === "string") return agent.prompt(sessionId, content, opts);
-    return agent.promptContent(sessionId, content, opts);
+    const transfer = remoteTransfers.get(agent);
+    const checkCurrent = () => {
+      if (agent !== ownerOf(sessionId) || opts?.attachmentCurrent?.() === false) throw Error("attachment_connection_changed");
+    };
+    const prompt = await attachments.prompt(content, agent.caps(), transfer ? (method, params) => {
+      checkCurrent();
+      return transfer.send(method, params);
+    } : transfer);
+    checkCurrent();
+    return agent.promptContent(sessionId, prompt, opts);
   },
   isBusy: (sessionId) => {
     try {
@@ -1928,6 +1940,7 @@ function broadcastEntry(scope: "room" | "session", scopeId: string, rowId: numbe
     id: item.id,
     at: item.at,
     kind: item.kind,
+    draft: 0,
     author: item.author,
     text: item.text,
     ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
@@ -2329,6 +2342,15 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
 const MISSION_RPC_READONLY: ReadonlySet<string> = new Set(["mission.list", "mission.get"]);
 
 async function handleRequest(req: RequestMessage, relayed = false, conn?: object): Promise<unknown> {
+  if (req.method === "attachment.begin" || req.method === "attachment.chunk") {
+    const scope = String(req.params?.scope ?? "");
+    if (scope.startsWith("room:") ? !rooms.get(scope.slice(5)) :
+        !scope.startsWith("session:") || !(sessionMetas.has(scope.slice(8)) || owners.has(scope.slice(8)))) throw Error("attachment_scope");
+    return attachments.request(req.method, req.params ?? {});
+  }
+  if ((req.method === "prompt.send" || req.method === "room.message") && Array.isArray(req.params?.content)) {
+    attachments.validate(req.method === "room.message" ? `room:${req.params.roomId}` : `session:${req.params.sessionId}`, req.params.content);
+  }
   const missionHandler = MISSION_RPC[req.method];
   if (missionHandler) {
     const out = await missionHandler((req.params ?? {}) as Record<string, unknown>);
@@ -2341,6 +2363,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         agents: Object.keys(AGENT_DEFS),
         sessions: listAllSessions(),
         deliveryProtocol: 1,
+        attachments: attachmentLimits,
         maxReplayAgeMs: 24 * 3600_000,
         hubId,
         ntfy: ntfyPusher.config.enabled
@@ -3549,10 +3572,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         : text
         ? [{ type: "text", text }]
         : []);
-      const imageBlocks = content.filter((b) => b.type !== "text");
-      const historyText = content
-        .map((b) => (b.type === "text" ? String(b.text ?? "") : "[图片]"))
-        .join("") || "（图片）";
+      const historyText = contentHistoryText(content);
 
       const clientMsgId = String(req.params?.clientMessageId ?? "");
       if (clientMsgId.length > 200) throw new Error("client_message_invalid");
@@ -3741,9 +3761,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         if (clientMsgId) throw new Error("client_message_control");
         return handleSessionSlash(sessionId, slash);
       }
-      const historyText = promptContent
-        .map((b) => (b.type === "text" ? String(b.text ?? "") : "[图片]"))
-        .join("") || "（图片）";
+      const historyText = contentHistoryText(promptContent);
 
       const note = sessionLostReplyNote(sessionId);
 
@@ -4159,8 +4177,9 @@ function handleWorker(ws: WebSocket, req: import("http").IncomingMessage): void 
     store.updateConnection(connection.id, { lastSeen: Date.now() }),
   );
 
+  const transfer = url.searchParams.get("attachments") === "1" ? workerSender(ws) : null;
   if (multiplex) {
-    handleMultiplexWorker(ws, connection);
+    handleMultiplexWorker(ws, connection, transfer);
     return;
   }
 
@@ -4178,8 +4197,9 @@ function handleWorker(ws: WebSocket, req: import("http").IncomingMessage): void 
     agents.delete(connectionId);
   }
   console.log(`[hub] worker connected for ${connection.name} (${connectionId})`);
-  const stream = webSocketStream(ws);
+  const stream = webSocketStream(ws, transfer?.receive);
   const a = new AcpAgent(connection.name, stream, onAgentEvent, undefined, undefined, onTurnEnd, onFileWrite, onToolCall, false, onTurnProgress, capsForType(connection.agent));
+  remoteTransfers.set(a, transfer);
   agents.set(connectionId, a);
   a.ensureStarted().then(() => {
     roomModeManager.resumeFlows();
@@ -4211,7 +4231,7 @@ function handleWorker(ws: WebSocket, req: import("http").IncomingMessage): void 
  * 2. Hub 为每个通道创建/复用虚拟 connection + AcpAgent
  * 3. 后续消息按 channel 路由
  */
-function handleMultiplexWorker(ws: WebSocket, baseConnection: Connection): void {
+function handleMultiplexWorker(ws: WebSocket, baseConnection: Connection, transfer: ReturnType<typeof workerSender> | null): void {
   console.log(`[hub] multiplex worker connected for ${baseConnection.name} (${baseConnection.id})`);
 
   const virtualAgents: Map<string, AcpAgent> = new Map();
@@ -4275,6 +4295,7 @@ function handleMultiplexWorker(ws: WebSocket, baseConnection: Connection): void 
     // onControl 承接 announce 之后的控制帧——quotaReport 把 worker 本机配额
     // 归到 base connection 与其全部虚拟通道（同一台机共享同一份配额）。
     multiplexed = multiplexWebSocketStream(ws, channelIds, (frame) => {
+      if (transfer?.receive(frame)) return;
       if (frame.method !== "quotaReport") return;
       try {
         const quota = validateReportedQuota(frame.quota);
@@ -4318,6 +4339,7 @@ function handleMultiplexWorker(ws: WebSocket, baseConnection: Connection): void 
         onTurnProgress,
         capsForType(virtualConn.agent),
       );
+      remoteTransfers.set(a, transfer);
       agents.set(virtualId, a);
       virtualAgents.set(ch.id, a);
 
@@ -4413,6 +4435,11 @@ const heartbeat = setInterval(() => {
   }
 }, WS_PING_INTERVAL_MS);
 heartbeat.unref();
+setInterval(() => attachments.prune((scope) => {
+  if (scope.startsWith("session:")) return agentOps.isBusy(scope.slice(8));
+  const rid = scope.slice(5);
+  return roomModeManager.hasActiveFlow(rid) || !!rooms.get(rid)?.members.some((m) => agentOps.isBusy(m.sessionId));
+}), 15 * 60_000).unref();
 
 wss.on("connection", (ws, req) => {
   const live = ws as LiveSocket;

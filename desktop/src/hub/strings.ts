@@ -13,6 +13,9 @@ export interface Strings {
   connectError: string;
   sendStatusPending: string;
   sendStatusSending: string;
+  uploadProgress: string;
+  uploadFailed: string;
+  attachmentUpgrade: string;
   sendStatusSent: string;
   sendStatusUncertain: string;
   sendStatusFailed: string;
@@ -824,6 +827,9 @@ const zh: Strings = {
   connectError: "连接失败",
   sendStatusPending: "待发送",
   sendStatusSending: "发送中",
+  uploadProgress: "正在上传附件",
+  uploadFailed: "附件上传失败，消息未发送",
+  attachmentUpgrade: "当前 Hub 不支持分片上传，请升级 Hub 或改发小文件。",
   sendStatusSent: "Hub 已接收（不代表任务成功）",
   sendStatusUncertain: "结果待确认",
   sendStatusFailed: "发送失败",
@@ -1380,7 +1386,7 @@ const zh: Strings = {
   topicOpenTag: "进行中",
   topicResolvedTag: "已结",
   topicResolveLabel: "标记完成",
-  attachRejectedFmt: "已跳过不支持的附件：%s（限 5 个/%dMB）",
+  attachRejectedFmt: "未添加：%s。请检查文件是否为空、可读取或超出限制（最多 %count 个，单个 ≤%dMB）。",
   originLocal: "本地",
   originRemote: "远程",
   followUpQueuedHint: "已排队，回合结束后按序发送",
@@ -1633,6 +1639,9 @@ const en: Strings = {
   connectError: "Connection failed",
   sendStatusPending: "Pending",
   sendStatusSending: "Sending",
+  uploadProgress: "Uploading attachments",
+  uploadFailed: "Upload failed. Message not sent.",
+  attachmentUpgrade: "This Hub does not support chunked uploads. Upgrade the Hub or send smaller files.",
   sendStatusSent: "Received by Hub (not task success)",
   sendStatusUncertain: "Unconfirmed",
   sendStatusFailed: "Failed",
@@ -2189,7 +2198,7 @@ const en: Strings = {
   topicOpenTag: "open",
   topicResolvedTag: "resolved",
   topicResolveLabel: "Resolve",
-  attachRejectedFmt: "Skipped unsupported attachments: %s (max 5/%dMB)",
+  attachRejectedFmt: "Not added: %s. Check for empty or unreadable files and attachment limits (%count files, ≤%dMB each).",
   originLocal: "local",
   originRemote: "remote",
   followUpQueuedHint: "Queued — will send in order when idle",

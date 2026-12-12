@@ -298,6 +298,7 @@ export function startServer(options: {
         q.set('token', connToken);
         const multiplex = String(parsed.query.multiplex || '');
         if (multiplex === '1' || multiplex === 'true') q.set('multiplex', '1');
+        if (parsed.query.attachments === '1') q.set('attachments', '1');
         const agentName = String(parsed.query.agent || '');
         if (agentName && /^[a-zA-Z0-9_-]{1,64}$/.test(agentName)) q.set('agent', agentName);
         handlePublic(ws, state, 'worker', `/worker?${q.toString()}`, ip);

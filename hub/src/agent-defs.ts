@@ -15,6 +15,8 @@ export type AgentDef = {
  * undefined=未知（宽容回退旧行为），false=实测不支持（诚实空态），true=实测支持。
  */
 export type AgentCaps = {
+  image?: boolean;
+  embeddedContext?: boolean;
   resume?: boolean;
   configOptions?: boolean;
   toolCall?: boolean;
