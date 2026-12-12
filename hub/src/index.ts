@@ -1371,7 +1371,9 @@ function writeTurnDraft(sessionId: string, draft: TurnDraft): void {
       const id = store.beginReplyDraft("room", roomId, {
         at: Date.now(),
         kind: "assistant",
-        author: displayName,
+        // 房史 author 统一成员展示名（name·agent·origin）——与客户端 memberDisplay 同源，
+        // 否则流式 live 气泡与落库行 author 格式分裂，指纹去重全线失效（同房消息双泡）
+        author: rooms.displayNameForId(roomId, sessionId, displayName),
         text,
       });
       if (id > 0) {
@@ -1500,7 +1502,7 @@ function onTurnEnd(
         const rowId = store.append("room", roomId, {
           at: Math.max(Date.now(), atFloor),
           kind: "assistant",
-          author: displayName,
+          author: rooms.displayNameForId(roomId, sessionId, displayName),
           text,
         });
         broadcastEntry("room", roomId, rowId);

@@ -314,7 +314,7 @@ interface Actions {
     sessionId: string,
     opts?: { running?: boolean; from?: number; to?: number },
   ): Promise<ChatItem[] | null>;
-  syncBusyIdsFromList(list: SessionInfo[]): void;
+  syncBusyIdsFromList(list: SessionInfo[], request: number): void;
   syncBusyIds(): Promise<void>;
   handleSlashCommand(text: string): boolean;
   saveProfileAndConnect(address: string, token: string, name?: string): void;
@@ -601,6 +601,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
   const activeTurns = new Map<string, number>();
   /** 每会话 done/error 终止事件计数——generating(false) deferred 据此判定取消（无终止事件跟随） */
   const settledTurns = new Map<string, number>();
+  let busySeq = 0;
+  const busyRevision = new Map<string, number>();
   const bumpTurn = (m: Map<string, number>, sid: string, d: number) =>
     m.set(sid, Math.max(0, (m.get(sid) ?? 0) + d));
   const promoteDraftProduced = (sid: string): boolean => {
@@ -1491,6 +1493,9 @@ export const useHubStore = create<State & Actions>((set, get) => {
   const STREAM_WINDOW_MS = 33;
   const streamQueue = new Map<string, Record<string, unknown>[]>();
   let streamFlushTimer: ReturnType<typeof setTimeout> | null = null;
+  // 流式气泡键控：sessionId:kind → itemId。合并不依赖尾部位置——思考/工具/过程卡
+  // 插入流式气泡之后不再永久断链碎泡；并行多成员同房流式各自归并互不抢占
+  const streamBubbleIds = new Map<string, number>();
 
   const applyStreamBatch = (sessionId: string) => {
     const q = streamQueue.get(sessionId);
@@ -1508,15 +1513,26 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const text = String((u.content as Record<string, unknown> | undefined)?.text ?? "");
       if (!text) continue;
       const kind = u.sessionUpdate === "agent_thought_chunk" ? "thought" : "assistant";
-      const last = items[items.length - 1];
-      if (last?.kind === kind && sameAuthor(last, { author }) && last.streaming &&
-          (last.kind !== "thought" || last.liveSessionId === sessionId)) {
-        items[items.length - 1] = {
-          ...last, text: last.text + text, streaming: true, at: last.historyId == null ? Date.now() : last.at,
-        };
+      const bubbleKey = `${sessionId}:${kind}`;
+      const keyedId = streamBubbleIds.get(bubbleKey);
+      const keyedIdx = keyedId == null ? -1 : items.findIndex((it) => (it as { id?: number }).id === keyedId);
+      const keyed = keyedIdx >= 0 ? items[keyedIdx] : undefined;
+      const mergeable = (it: typeof keyed) => it?.kind === kind && sameAuthor(it, { author }) && it.streaming &&
+          (it.kind !== "thought" || it.liveSessionId === sessionId);
+      // 键控气泡存活则原位续写（位置无关）；否则尾部可收养（历史 draft 行/断线恢复路径）
+      const target = mergeable(keyed) ? { it: keyed!, idx: keyedIdx } :
+        (() => { const last = items[items.length - 1]; return mergeable(last) ? { it: last!, idx: items.length - 1 } : undefined; })();
+      if (target) {
+        const bubble = target.it as { text: string; historyId?: number | null; at: number; id?: number };
+        items[target.idx] = {
+          ...target.it, text: bubble.text + text, streaming: true, at: bubble.historyId == null ? Date.now() : bubble.at,
+        } as typeof target.it;
+        streamBubbleIds.set(bubbleKey, bubble.id!);
       } else {
-        items.push({ kind, at: Date.now(), id: ++seq, text, author, streaming: true, birthHistoryId: maxHistIdSeen,
+        const id = ++seq;
+        items.push({ kind, at: Date.now(), id, text, author, streaming: true, birthHistoryId: maxHistIdSeen,
           ...(kind === "thought" ? { liveSessionId: sessionId } : {}) });
+        streamBubbleIds.set(bubbleKey, id);
       }
     }
     set({ chatItems: items, itemSeq: seq });
@@ -1567,6 +1583,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const sid = String(params.sessionId ?? "");
         const stoppable = params.stoppable === true;
         if (!get().inScope(sid)) return;
+        busyRevision.set(sid, ++busySeq);
         if (stoppable) {
           bumpTurn(activeTurns, sid, 1);
           if (!get().busyIds.includes(sid)) {
@@ -1603,6 +1620,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
       case "prompt.done": {
         const sid = String(params.sessionId ?? "");
+        if (get().inScope(sid)) busyRevision.set(sid, ++busySeq);
         applyStreamBatch(sid);
         clearStreaming(get().sessionName(sid), typeof params.output === "string" ? params.output : undefined);
         set({ busyIds: get().busyIds.filter((id) => id !== sid) });
@@ -1690,6 +1708,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
       case "prompt.error": {
         const sid = String(params.sessionId ?? "");
+        if (get().inScope(sid)) busyRevision.set(sid, ++busySeq);
         applyStreamBatch(sid);
         clearStreaming(get().sessionName(sid));
         set({ busyIds: get().busyIds.filter((id) => id !== sid) });
@@ -1888,6 +1907,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       case "permission.request": {
         const sid = String(params.sessionId ?? "");
         if (!get().inScope(sid)) return;
+        busyRevision.set(sid, ++busySeq);
         if (!get().busyIds.includes(sid)) {
           set({ busyIds: [...get().busyIds, sid] });
         }
@@ -2002,11 +2022,20 @@ export const useHubStore = create<State & Actions>((set, get) => {
         const status = String(params.status ?? "");
         if (!member || !status) break;
         set({ memberStatus: { ...get().memberStatus, [member]: status } });
+        if (get().inScope(member)) {
+          busyRevision.set(member, ++busySeq);
+          if (status === "generating") {
+            if (!get().busyIds.includes(member)) set({ busyIds: [...get().busyIds, member] });
+          } else {
+            set({ busyIds: get().busyIds.filter((id) => id !== member) });
+          }
+        }
         break;
       }
       case "elicitation.request": {
         const sid = String(params.sessionId ?? "");
         if (!get().inScope(sid)) return;
+        busyRevision.set(sid, ++busySeq);
         if (!get().busyIds.includes(sid)) {
           set({ busyIds: [...get().busyIds, sid] });
         }
@@ -3242,6 +3271,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         pendingTurns.clear();
         activeTurns.clear();
         settledTurns.clear();
+        busyRevision.clear();
         markCatchUpForDisconnectedScopes();
         parkOutbox();
         const authenticatedProfile = get().profiles.some((p) => p.address === address && p.token === token);
@@ -3286,6 +3316,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       pendingTurns.clear();
       activeTurns.clear();
       settledTurns.clear();
+      busyRevision.clear();
       maxHistIdSeen = 0;
       scopeWatermarks.clear();
       scopePageCursors.clear();
@@ -3389,6 +3420,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       set({ deliveryReady: false, connectError: null });
       const stale = () => get().client !== client || epoch !== connectionEpoch || !client.isConnected;
       set({ deliveryReady: false });
+      const busyRequest = ++busySeq;
       const [info, sList, rList] = await Promise.all([
         client.call("agent.info", {}, 30000),
         client.call("session.list", {}, 30000),
@@ -3437,7 +3469,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
         deliveryOrigin: origin,
       });
       syncOutboxPending();
-      get().syncBusyIdsFromList(sessions);
+      get().syncBusyIdsFromList(sessions, busyRequest);
       await Promise.all([get().refreshMissions(), get().refreshDecisions()]);
       if (stale()) return;
       if (get().missionError) throw new Error("recovery_snapshot_failed");
@@ -3552,6 +3584,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       } catch {}
 
       try {
+        const busyRequest = ++busySeq;
         const sList = await call("session.list");
         const rawSessions = (sList.sessions as unknown[] | undefined) ?? [];
         collectSessionQuotas(rawSessions as Array<Record<string, unknown>>);
@@ -3565,7 +3598,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
             ? { currentSession: list.find((s) => s.sessionId === curS.sessionId) ?? curS }
             : {}),
         });
-        get().syncBusyIdsFromList(list);
+        get().syncBusyIdsFromList(list, busyRequest);
       } catch {}
 
       try {
@@ -3835,7 +3868,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
       void Promise.resolve(get().loadHistory("room.history", "roomId", updatedRoom.roomId, anchorAt)).catch((error) => {
         if ((error as { name?: string })?.name !== "HubRpcCancelledError") throw error;
       });
-      get().syncBusyIdsFromList(get().sessions);
       get().refreshFlow(updatedRoom.roomId);
       subscribeScope("detail", { roomId: updatedRoom.roomId });
       get().refreshArtifacts({ roomId: updatedRoom.roomId });
@@ -4297,7 +4329,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       });
       if (!cm) return false;
       lastSentPromptCmId = cm;
-      set({ busyIds: [...get().busyIds, session.sessionId] });
+      busyRevision.set(session.sessionId, ++busySeq);
+      if (!get().busyIds.includes(session.sessionId)) set({ busyIds: [...get().busyIds, session.sessionId] });
       const userItem: ChatItem = {
         kind: "user", at: Date.now(), text, author: "我",
         attachments: atts.length ? atts : undefined,
@@ -4880,14 +4913,20 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    syncBusyIdsFromList: (list: SessionInfo[]) => {
+    syncBusyIdsFromList: (list: SessionInfo[], request: number) => {
       const room = get().currentRoom;
-      const currentIds =
+      const currentIds = (
         room?.members.map((m) => m[0]) ??
-        (get().currentSession ? [get().currentSession!.sessionId] : []);
+        (get().currentSession ? [get().currentSession!.sessionId] : [])
+      ).filter((id) => (busyRevision.get(id) ?? 0) <= request);
       if (!currentIds.length) return;
-      const busy = new Set(list.filter((s) => s.busy && currentIds.includes(s.sessionId)).map((s) => s.sessionId));
-      set({ busyIds: get().busyIds.filter((id) => currentIds.includes(id) && busy.has(id) || !currentIds.includes(id)) });
+      const busy = new Set(get().busyIds);
+      for (const id of currentIds) {
+        busyRevision.set(id, request);
+        if (list.some((s) => s.sessionId === id && s.busy)) busy.add(id);
+        else busy.delete(id);
+      }
+      set({ busyIds: [...busy] });
     },
 
     syncBusyIds: async () => {
@@ -4896,12 +4935,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const epoch = connectionEpoch;
       const seq = roomOpenSeq;
       try {
+        const busyRequest = ++busySeq;
         const result = await client.call("session.list", {}, 30000);
         if (get().client !== client || epoch !== connectionEpoch || seq !== roomOpenSeq) return;
         const list = ((result.sessions as unknown[] | undefined) ?? []).map((it) =>
           parseSession(it as Record<string, unknown>),
         );
-        get().syncBusyIdsFromList(list);
+        get().syncBusyIdsFromList(list, busyRequest);
       } catch {}
     },
 

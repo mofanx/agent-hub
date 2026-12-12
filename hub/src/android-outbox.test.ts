@@ -38,7 +38,7 @@ const cases = [
   "recovery_tail_reset_order", "recovery_refresh_false", "recovery_tail_stale_no_callback",
   "viewmodel_context", "viewmodel_payload", "session_cards",
   "attention_identity", "attention_recovery", "attention_limits",
-  "viewmodel_anchor", "stream_scope", "timeline",
+  "viewmodel_anchor", "stream_scope", "stream_interleave_no_fragment", "active_subscription", "timeline",
   "timeline_flowcard_barrier", "entry_live_absorb",
   "recovery_mutable_entries", "recovery_dedupe_draft150", "recovery_cursor_isolation",
   "recovery_loadmore_viewseq", "recovery_concurrent_afterreset", "recovery_compact_completed_local", "recovery_race_tail_process_done", "recovery_race_targeted_entryids", "recovery_race_initial_anchor",
@@ -177,6 +177,13 @@ internal class TimelineHub {
 }
 
 internal class TimelineBridge {
+    ${section("    private var subscribedRoomId:", "    fun loadRoomMemory(")}
+    ${section("    private fun syncBusyIdsFromList(", "    private fun settleIdleLive(")}
+    val busyRevision = mutableMapOf<String, Long>()
+    fun syncBusy(busy: Boolean, seq: Long) = syncBusyIdsFromList(listOf(SessionInfo("s1", busy, busy)), seq)
+    fun settleIdleLive(sid: String) = false
+    fun applyRecoveryRoom(key: String, snap: JsonObject) {}
+    fun subscribe() = subscribeScope()
     val chatItems = mutableListOf<ChatItem>()
     var itemSeq = 5000L
     var historyViewSeq = 0L
@@ -206,6 +213,7 @@ internal class TimelineBridge {
     ${section("    private var tailRecoverJob", "    private var pendingPromoteDraftSid")}
     ${section("    private fun queueChunk(", "    private fun applyUpdate(")}
     private val streamRuns = mutableListOf<StreamRun>()
+    val streamBubbleIds = mutableMapOf<String, Long>()
     var streamFlushJob: Job? = null
     fun shouldShowInRoom(sid: String) = true
     fun chunk(text: String) = queueChunk("s1", "m", text)
@@ -334,7 +342,7 @@ internal class TimelineBridge {
     throw error;
   }
   assert.deepEqual(result.split(/\r?\n/).filter((line) => line.startsWith("PASS ")).map((line) => line.slice(5)), cases);
-  assert.match(result, /^RESULT cases=38$/m);
+  assert.match(result, /^RESULT cases=40$/m);
   t.diagnostic(result.trim());
 });
 
@@ -372,7 +380,7 @@ internal data class FlowTask(val waitingFor: String?, val waitingHelpId: String?
 internal data class FlowInfo(val flowId: String, val missionId: String?, val mode: String, val phase: String,
     val clarificationId: String?, val tasks: List<FlowTask>, val startedAt: Long = 0)
 internal data class RoomInfo(val roomId: String, val members: List<Pair<String, String>> = listOf("s1" to "worker"))
-internal data class SessionInfo(val sessionId: String)
+internal data class SessionInfo(val sessionId: String, val busy: Boolean = false, val stoppable: Boolean = false)
 internal data class Attachment(val mimeType: String, val base64: String, val name: String, val localPath: String? = null)
 internal sealed class ChatItem {
     abstract val id: Long
@@ -434,6 +442,7 @@ internal class NativeBridge {
     val deliveryRecords = mutableListOf<DeliveryRecord>()
     var itemSeq = 5000L
     private val streamRuns = mutableListOf<StreamRun>()
+    val streamBubbleIds = mutableMapOf<String, Long>()
     private var streamFlushJob: Job? = null
     private var streamingTail: Pair<String, Long>? = null
     val busyIds = mutableSetOf("s1")
@@ -1217,6 +1226,69 @@ fun main() = runBlocking {
             check(b.chatItems.map { it.text } == listOf("history", "new"))
         } finally { b.close() }
     }
+    scenario("stream_interleave_no_fragment") {
+        // 交错不断链（碎泡回归钉死）：思考/系统卡插入流式气泡尾部之后，
+        // 后续 chunk 仍须归并原泡而非另起新泡——键控合并位置无关
+        val b = NativeBridge()
+        try {
+            b.chunk("两天"); b.flush()
+            val bubbleId = (b.chatItems.single() as ChatItem.Assistant).id
+            b.chatItems.add(ChatItem.Thought(900, "思考中", "worker", liveSessionId = "s1"))
+            b.chatItems.add(ChatItem.System(901, "普通新消息将补充到当前流程"))
+            b.chunk("过去了"); b.flush()
+            val assistants = b.chatItems.filterIsInstance<ChatItem.Assistant>()
+            check(assistants.size == 1 && assistants.single().id == bubbleId)
+            check(assistants.single().text == "两天过去了")
+            b.chunk("——再发言"); b.flush()
+            check(b.chatItems.filterIsInstance<ChatItem.Assistant>().single().text == "两天过去了——再发言")
+        } finally { b.close() }
+    }
+    scenario("active_subscription") {
+        val b = TimelineBridge()
+        try {
+            val requests = mutableListOf<JsonObject>()
+            b.hub.responder = { method, params ->
+                check(method == "client.subscribe")
+                requests.add(params)
+                buildJsonObject {}
+            }
+            b.currentRoom = null
+            b.subscribe()
+            check(requests.single()["tier"] == JsonPrimitive("detail"))
+            b.currentRoom = RoomInfo("r1")
+            b.subscribe()
+            b.subscribeTask("t1")
+            check(requests.last()["taskIds"] != null)
+            b.currentRoom = null
+            b.currentSession = SessionInfo("s1")
+            b.liveScope = "session:s1"
+            b.subscribe()
+            check(requests.last()["sessionId"] == JsonPrimitive("s1") && requests.last()["taskIds"] == null)
+            b.busyIds.clear()
+            b.syncBusy(true, 2)
+            b.syncBusy(false, 1)
+            b.chunk("live"); b.flush()
+            check(b.chatItems.single().text == "live" && b.busyIds.contains("s1"))
+            b.syncBusy(false, 3)
+            b.syncBusy(true, 2)
+            b.chunk("late"); b.flush()
+            check(b.chatItems.single().text == "live" && b.busyIds.isEmpty())
+            b.syncBusy(true, 4)
+            b.chatItems.clear()
+            b.chatItems.add(ChatItem.Thought(1, "thinking", "worker", liveSessionId = "s1"))
+            b.chatItems.add(ChatItem.Tool(2, status = "completed", liveSessionId = "s1"))
+            b.chunk("part-0 part-2 "); b.flush()
+            val draft = buildJsonObject {
+                put("id", 10); put("kind", "assistant"); put("author", "worker (devin)")
+                put("text", "part-0 part-1 part-2 "); put("draft", 1); put("at", 10)
+            }
+            b.hub.responder = { _, _ -> buildJsonObject { put("entries", JsonArray(listOf(draft))) } }
+            b.recoverScope("session:s1")
+            b.chunk("part-3"); b.flush()
+            check(b.chatItems.map { it.id } == listOf(1L, 2L, -10L))
+            check(b.chatItems.last().text == "part-0 part-1 part-2 part-3")
+        } finally { b.close() }
+    }
     scenario("timeline") {
         val b = TimelineBridge()
         val ordered = b.order(listOf(ChatItem.Assistant(-200, "new", "worker", 1000)),
@@ -1775,7 +1847,7 @@ fun main() = runBlocking {
             check(b.chatCache["room:r1"]?.none { it is ChatItem.Flow && it.flowId == "f-51" } == true) { "anchor 页 f-51 不污染 normal cache" }
         } finally { b.close() }
     }
-    check(count == 38)
+    check(count == 40)
     println("RESULT cases=$count")
 }
 `;

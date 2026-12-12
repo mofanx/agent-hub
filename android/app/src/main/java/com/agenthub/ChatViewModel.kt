@@ -1120,9 +1120,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    fun subscribeScope(roomId: String? = null) {
-        val rid = roomId ?: currentRoom?.roomId
-        if (rid == subscribedRoomId) return
+    private fun subscribeScope() {
+        val rid = currentRoom?.roomId
+        val sid = currentSession?.sessionId
+        val generation = missionConnectionGeneration
         if (taskIdSubRoomId != rid) { subscribedTaskIds.clear(); taskIdSubRoomId = rid }
         subscribedRoomId = rid
         viewModelScope.launch {
@@ -1130,13 +1131,15 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val result = hubCall("client.subscribe", buildJsonObject {
                     put("tier", "detail")
                     rid?.let { put("roomId", it) }
+                    sid?.let { put("sessionId", it) }
                     if (subscribedTaskIds.isNotEmpty()) put("taskIds", JsonArray(subscribedTaskIds.map { JsonPrimitive(it) }))
                 })
+                if (generation != missionConnectionGeneration || rid != currentRoom?.roomId) return@launch
                 (result["snapshot"] as? JsonObject)?.let { snap ->
                     rid?.let { applyRecoveryRoom("room:$it", snap) }
                 }
             } catch (_: Exception) {
-                subscribedRoomId = null
+                if (generation == missionConnectionGeneration && subscribedRoomId == rid) subscribedRoomId = null
             }
         }
     }
@@ -1236,6 +1239,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     val chatListItems: State<List<ChatListItem>> = derivedStateOf { expandChatItems(chatItems) }
     private val chatListCache = mutableMapOf<ChatItem, List<ChatListItem>>()
     val busyIds = mutableStateListOf<String>()
+    private var busySeq = 0L
+    private val busyRevision = mutableMapOf<String, Long>()
     /** member.status 事件维护的成员在线状态（sessionId → online/generating/offline） */
     val memberStatus = mutableStateMapOf<String, String>()
     val sessionUsage = mutableStateMapOf<String, ContextUsage>()
@@ -1484,7 +1489,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (sessionId.isBlank()) return sessionId
         currentRoom?.memberDisplay?.get(sessionId)?.let { return it }
         currentRoom?.members?.find { it.first == sessionId }?.second?.let { return it }
-        sessions.find { it.sessionId == sessionId }?.let { return displayName(it) }
+        sessions.find { it.sessionId == sessionId }?.let { session ->
+            val origin = connections.find { it.id == session.connectionId }?.name ?: session.address
+            return if (origin.isBlank()) session.name else "${session.name} ($origin)"
+        }
         currentRoom?.members?.find { it.second == sessionId }?.second?.let { return it }
         return sessionId
     }
@@ -2370,7 +2378,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         )
         connecting = true
         connectError = null
-        var openedOnce = false
+        var openedOnce = restored != null
         wireActiveCallbacks(client, epoch)
         if (restored != null) {
             // 槽位回放：字段灌回 + 徽章下线 + detail 重订阅 + 恢复追平休眠窗口
@@ -2379,21 +2387,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             restoreSlot(restored)
             PerfTrace.mark("swap.ready", "addr=$address slot=true")
             hubBadges.remove(address)
-            connecting = false
             connectionState = client.state
-            val generation = ++missionConnectionGeneration
-            collectActiveEvents(client, epoch, generation)
-            saveProfile(address, token, publicToken, name)
-            startHubService()
-            agentStatus = "connected"
-            subscribedRoomId = null
-            if (restored.subscribedRoomId != null) subscribeScope(restored.subscribedRoomId)
-            else viewModelScope.launch {
-                runCatching { hubCall("client.subscribe", buildJsonObject { put("tier", "detail") }) }
-            }
-            if (!client.isConnected) client.kickReconnect()
-            startDeliveryRecovery(epoch, generation)
-            return
         }
         hubBadges.remove(address)
         val url = buildWsUrl(address, token)
@@ -2401,6 +2395,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             onOpen = {
                 PerfTrace.mark("ws.open", "addr=$address")
                 if (epoch == profileEpoch && connectionWanted) {
+                    connectionState = client.state
                     val generation = ++missionConnectionGeneration
                     collectActiveEvents(client, epoch, generation)
                     connecting = false
@@ -2415,7 +2410,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (!openedOnce) screen = Screen.Sessions
                     openedOnce = true
-                    subscribedRoomId = null
                     subscribeScope()
                     startDeliveryRecovery(epoch, generation)
                 }
@@ -2652,7 +2646,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         var searchGroups = listOf<SearchGroup>()
         var searchResults = listOf<SearchHit>()
         var selectedSearchGroup: SearchGroup? = null
-        var subscribedRoomId: String? = null
         var subscribedTaskIds = setOf<String>()
         var taskIdSubRoomId: String? = null
         var deliveryReady = false
@@ -2763,7 +2756,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         slot.searchGroups = searchGroups.toList()
         slot.searchResults = searchResults.toList()
         slot.selectedSearchGroup = selectedSearchGroup
-        slot.subscribedRoomId = subscribedRoomId
         slot.subscribedTaskIds = subscribedTaskIds.toSet()
         slot.taskIdSubRoomId = taskIdSubRoomId
         slot.deliveryReady = deliveryReady
@@ -2982,7 +2974,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         ntfyUrl = slot.ntfyUrl
         agentStatus = slot.agentStatus
         hubLocalOnly = slot.hubLocalOnly
-        subscribedRoomId = slot.subscribedRoomId
     }
 
     /** 活跃 client 状态/断开回调（connect 前即挂，Connecting 态可见） */
@@ -3049,6 +3040,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         deliveryHubId = null
         deliveryProtocol = 0
         chunkedAttachments = false
+        subscribedRoomId = null
+        subscribedTaskIds.clear()
+        taskIdSubRoomId = null
         anchorScopeKey = null
         recoveryResetBase.clear()
         profileEpoch++
@@ -3072,6 +3066,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         connections.clear()
         chatItems.clear()
         busyIds.clear()
+        busyRevision.clear()
         currentSession = null
         currentRoom = null
         helpReplyTo = null
@@ -3271,6 +3266,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val jobs = listOf(
         async {
             try {
+                val busyRequest = ++busySeq
                 val result = hubCall("session.list")
                 if (!valid()) return@async
                 val list = result["sessions"]?.jsonArray ?: return@async
@@ -3303,7 +3299,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 connections.forEach { quotaLiveIds.add(it.id) }
                 memberQuotas.keys.removeAll { it !in quotaLiveIds }
                 diffMergeList(sessions, parsed) { it.sessionId }
-                syncBusyIdsFromList(sessions, settle = true)
+                syncBusyIdsFromList(sessions, busyRequest)
                 sessionsReady = true
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -4399,6 +4395,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         listTab.value = 0
         currentSession = session
         currentRoom = null
+        subscribeScope()
         helpReplyTo = null
         if (!isSameSession) {
             currentArtifacts.clear()
@@ -4475,10 +4472,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 chatSearchMatchIndex = -1
                 chatSearchMatchCount = 0
                 screen = Screen.Room
+                subscribeScope()
                 PerfTrace.mark("open.paint", "scope=room:${updatedRoom.roomId} n=${chatItems.size}")
                 val history = loadHistory("room.history", "roomId", updatedRoom.roomId, anchorAt)
                 refreshOpenedRoom(room.roomId, seq, readOnly)
-                syncBusyIdsFromList(sessions)
                 refreshArtifacts(updatedRoom.roomId)
                 refreshCurrentModel()
                 refreshMemberStatus()
@@ -4486,7 +4483,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 refreshRoomSessionUsage(updatedRoom)
                 history.join()
                 if (seq == roomOpenSeq) onOpened?.invoke()
-                subscribeScope(room.roomId)
                 loadRoomMemory(room.roomId)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
@@ -4513,7 +4509,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
                 if (seq != roomOpenSeq || currentRoom?.roomId != roomId) return@launch
                 rooms.find { it.roomId == roomId }?.let { currentRoom = it }
-                syncBusyIdsFromList(sessions)
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 connectError = e.message
@@ -4822,7 +4817,19 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun applyRecoveredRows(key: String, rows: List<JsonObject>, reset: Boolean, cardsCurrent: Boolean, requestItems: Set<Any>? = null, anchor: Boolean = false) {
         val previous = if (anchor) chatItems.toList() else scopeItems(key)
-        val incoming = parseRecoveredRows(key, rows, previous, cardsCurrent, requestItems)
+        var incoming = parseRecoveredRows(key, rows, previous, cardsCurrent, requestItems)
+        val sessionId = key.removePrefix("session:").takeIf { reset && !anchor && key.startsWith("session:") && key == scopeKey() && it in busyIds }
+        val liveTail = streamingTail?.takeIf { it.first == sessionId && it.second > 0 }?.second
+        val live = previous.lastOrNull { it.id == liveTail } as? ChatItem.Assistant
+        val draft = if (live != null && live.replyText == null) rows.firstOrNull {
+            (it["kind"] as? JsonPrimitive)?.contentOrNull == "assistant" && (it["draft"] as? JsonPrimitive)?.intOrNull == 1
+        }?.get("id")?.jsonPrimitive?.longOrNull?.takeIf { it > live.birthHistoryId } else null
+        if (draft != null && live != null && sessionId != null) {
+            incoming = incoming.map {
+                if (it is ChatItem.Assistant && it.id == -draft && live.text.startsWith(it.text)) it.copy(text = live.text) else it
+            }
+            streamingTail = sessionId to -draft
+        }
         val base = if (reset) {
             val before = recoveryResetBase.remove(key).orEmpty()
             val owned = deliveryRecords.filter {
@@ -4830,11 +4837,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }.map { it.clientMessageId }.toSet()
             previous.filter {
                 it !in before || isActiveChatItem(it, key) ||
+                    (sessionId != null && it.id > 0 && when (it) {
+                        is ChatItem.Thought -> it.liveSessionId == sessionId
+                        is ChatItem.Tool -> it.liveSessionId == sessionId
+                        is ChatItem.Plan -> it.liveSessionId == sessionId
+                        else -> false
+                    }) ||
                     (historyIdOf(it)?.let { id -> deliveryRecovery.isDraftId(key, id) } == true) ||
                     (it is ChatItem.User && it.clientMessageId in owned)
             }
         } else previous
-        val tail = base.filter { old -> incoming.none {
+        val tail = base.filter { old -> !(draft != null && old === live) && incoming.none {
             sameHistoryItem(old, it) || (old is ChatItem.Permission && it is ChatItem.Decision && old.requestId == it.requestId)
         } }
         // 过程卡 at<=0 时用 turnEndAt/turnStartAt 归位——否则晚到的执行过程排尾部而非汇总前
@@ -4987,7 +5000,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     private suspend fun deliveryRpc(method: String, params: JsonObject, trackBusy: Boolean = true): JsonObject {
         val sid = (params["sessionId"] as? JsonPrimitive)?.contentOrNull
-        if (trackBusy && method == "prompt.send" && sid != null && !busyIds.contains(sid)) busyIds.add(sid)
+        if (trackBusy && method == "prompt.send" && sid != null) {
+            busyRevision[sid] = ++busySeq
+            if (!busyIds.contains(sid)) busyIds.add(sid)
+        }
         return try { hubCall(method, params) }
         catch (e: Exception) {
             if (e is CancellationException) throw e
@@ -5946,17 +5962,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             .sortedBy { it.at }
     }
 
-    private fun syncBusyIdsFromList(list: List<SessionInfo>, settle: Boolean = false) {
-        val currentIds = currentRoom?.members?.map { it.first }?.toSet()
-            ?: setOfNotNull(currentSession?.sessionId)
+    private fun syncBusyIdsFromList(list: List<SessionInfo>, request: Long) {
+        val currentIds = (currentRoom?.members?.map { it.first } ?: listOfNotNull(currentSession?.sessionId))
+            .filter { (busyRevision[it] ?: 0L) <= request }.toSet()
         if (currentIds.isEmpty()) return
+        currentIds.forEach { busyRevision[it] = request }
         val busy = list.filter { it.busy && it.stoppable && currentIds.contains(it.sessionId) }
             .map { it.sessionId }
             .toSet()
         busyIds.removeAll { !busy.contains(it) && currentIds.contains(it) }
         streamingTail?.let { if (!busyIds.contains(it.first)) streamingTail = null }
         busy.forEach { if (!busyIds.contains(it)) busyIds.add(it) }
-        if (settle && (currentIds - busy).map { settleIdleLive(it) }.any { it }) scheduleTailRecover()
+        if ((currentIds - busy).map { settleIdleLive(it) }.any { it }) scheduleTailRecover()
     }
 
     private fun settleIdleLive(sid: String): Boolean {
@@ -5983,7 +6000,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private suspend fun syncBusyIds() {
         if (!hub.isConnected) return
         try {
+            val busyRequest = ++busySeq
+            val generation = missionConnectionGeneration
+            val seq = roomOpenSeq
             val result = hubCall("session.list")
+            if (generation != missionConnectionGeneration || seq != roomOpenSeq) return
             val list = result["sessions"]?.jsonArray ?: return
             val sessionsList = mutableListOf<SessionInfo>()
             for (s in list) {
@@ -6011,7 +6032,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             sessionsList.forEach { quotaLiveIds.add(it.sessionId); it.connectionId?.let(quotaLiveIds::add) }
             connections.forEach { quotaLiveIds.add(it.id) }
             memberQuotas.keys.removeAll { it !in quotaLiveIds }
-            syncBusyIdsFromList(sessionsList, settle = true)
+            syncBusyIdsFromList(sessionsList, busyRequest)
         } catch (_: Exception) {
         }
     }
@@ -7640,6 +7661,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val sid = p["sessionId"]!!.jsonPrimitive.content
                 val stoppable = p["stoppable"]?.jsonPrimitive?.content?.toBoolean() ?: false
                 if (!inScope(sid)) return
+                busyRevision[sid] = ++busySeq
                 if (stoppable) {
                     if (!busyIds.contains(sid)) busyIds.add(sid)
                 } else {
@@ -7697,6 +7719,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             "prompt.done" -> {
                 val p = obj["params"]!!.jsonObject
                 val sid = p["sessionId"]!!.jsonPrimitive.content
+                if (inScope(sid)) busyRevision[sid] = ++busySeq
                 finalizeReply(sid, p["output"]?.jsonPrimitive?.contentOrNull)
                 settleIdleLive(sid)
                 busyIds.remove(sid)
@@ -7731,6 +7754,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             "prompt.error" -> {
                 val p = obj["params"]!!.jsonObject
                 val sid = p["sessionId"]!!.jsonPrimitive.content
+                if (inScope(sid)) busyRevision[sid] = ++busySeq
                 finalizeReply(sid)
                 settleIdleLive(sid)
                 busyIds.remove(sid)
@@ -7855,6 +7879,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     // hidden 成员回合（flow worker/编排内部）的 session.generating 被 hub 抑制广播，
                     // member.status 是唯一必达忙态信号——据此驱动 busyIds 让停止按钮可用
                     if (inScope(member)) {
+                        busyRevision[member] = ++busySeq
                         if (status == "generating") {
                             if (!busyIds.contains(member)) busyIds.add(member)
                         } else {
@@ -7876,6 +7901,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val p = obj["params"]!!.jsonObject
                 val sid = p["sessionId"]!!.jsonPrimitive.content
                 if (!inScope(sid)) return
+                busyRevision[sid] = ++busySeq
                 if (!busyIds.contains(sid)) busyIds.add(sid)
                 val reqId = p["requestId"]!!.jsonPrimitive.content
                 // 决策卡已覆盖此请求时不再重复渲染旧条目
@@ -7899,6 +7925,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 val p = obj["params"]!!.jsonObject
                 val sid = p["sessionId"]!!.jsonPrimitive.content
                 if (!inScope(sid)) return
+                busyRevision[sid] = ++busySeq
                 if (!busyIds.contains(sid)) busyIds.add(sid)
                 val fields = p["fields"]?.jsonArray?.map { f ->
                     val fo = f.jsonObject
@@ -7959,6 +7986,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     /** 流式合帧的有序 run：连续同 (sessionId,kind) 合并，保留 message/thought 交错与跨会话到达序 */
+    /** 流式气泡键控：sessionId:kind → itemId。合并不再依赖尾部位置——思考/工具/过程卡
+     *  插入流式气泡之后不再永久断链碎泡；并行多成员同房流式各自归并互不抢占 */
+    private val streamBubbleIds = mutableMapOf<String, Long>()
+
     private data class StreamRun(val scopeKey: String, val epoch: Int, val generation: Int, val sessionId: String, val kind: String, val text: StringBuilder)
 
     private val streamRuns = mutableListOf<StreamRun>()
@@ -8041,26 +8072,42 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val author = sessionName(run.sessionId)
             val text = run.text.toString()
             if (text.isEmpty()) continue
-            val last = chatItems.lastOrNull()
+            val bubbleKey = "${run.sessionId}:${run.kind}"
+            val keyedId = streamBubbleIds[bubbleKey]
+            val keyedIdx = keyedId?.let { bid -> chatItems.indexOfFirst { it.id == bid } } ?: -1
             if (run.kind == "t") {
-                if (last is ChatItem.Thought && last.liveSessionId == run.sessionId && streamingTail?.second == last.id) {
-                    chatItems[chatItems.lastIndex] = last.copy(text = last.text + text)
-                    streamingTail = run.sessionId to last.id
+                val target = (keyedIdx.takeIf { it >= 0 }?.let { chatItems[it] } as? ChatItem.Thought)
+                    ?.takeIf { it.liveSessionId == run.sessionId }
+                if (target != null) {
+                    chatItems[keyedIdx] = target.copy(text = target.text + text)
+                    streamingTail = run.sessionId to target.id
                 } else {
                     val id = ++itemSeq
                     chatItems.add(ChatItem.Thought(id, text, author, birthHistoryId = maxHistIdSeen, liveSessionId = run.sessionId))
+                    streamBubbleIds[bubbleKey] = id
                     streamingTail = run.sessionId to id
                 }
             } else {
+                val keyed = (keyedIdx.takeIf { it >= 0 }?.let { chatItems[it] } as? ChatItem.Assistant)
+                    ?.takeIf { it.replyText == null && sameChatAuthor(it.author, author) }
+                if (keyed != null) {
+                    chatItems[keyedIdx] = keyed.copy(text = keyed.text + text)
+                    streamingTail = run.sessionId to keyed.id
+                    continue
+                }
+                // 键控气泡已被吸收/定稿：落库 draft 行在尾部时接管续写（断线恢复路径），否则开新泡
+                val last = chatItems.lastOrNull()
                 val draftTail = last is ChatItem.Assistant && last.id < 0 && last.replyText == null &&
                     deliveryRecovery.isDraftId(scopeKey() ?: "", -last.id)
                 if (last is ChatItem.Assistant && sameChatAuthor(last.author, author) && last.replyText == null &&
                     (streamingTail?.second == last.id || draftTail)) {
                     chatItems[chatItems.lastIndex] = last.copy(text = last.text + text)
+                    streamBubbleIds[bubbleKey] = last.id
                     streamingTail = run.sessionId to last.id
                 } else {
                     val id = ++itemSeq
                     chatItems.add(ChatItem.Assistant(id, text, author, birthHistoryId = maxHistIdSeen))
+                    streamBubbleIds[bubbleKey] = id
                     streamingTail = run.sessionId to id
                 }
             }

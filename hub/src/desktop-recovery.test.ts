@@ -443,8 +443,10 @@ test("并行成员的 chunk 与工具事件按接收顺序落入时间线", asyn
   chunk("s2", "B1");
   chunk("s1", "A2");
   e.get().applyUpdate("s2", { sessionUpdate: "tool_call", toolCallId: "t1", title: "tool", status: "completed" });
-  await until(() => e.get().chatItems.filter((it: Obj) => it.kind === "assistant").length >= 3);
-  assert.deepEqual(Array.from(e.get().chatItems, (it: Obj) => it.text ?? it.title), ["A1", "B1", "A2", "tool"]);
+  // 键控归并（碎泡修复）：A2 并入 s1 原泡原位续写——并行成员各自连续成泡，
+  // 不再因交错永久断链；落库终态（每人一条完整消息）与流式渲染同构
+  await until(() => e.get().chatItems.filter((it: Obj) => it.kind === "assistant").length >= 2);
+  assert.deepEqual(Array.from(e.get().chatItems, (it: Obj) => it.text ?? it.title), ["A1A2", "B1", "tool"]);
 });
 
 test("工具前后分段回复在完成及重进后不会留下重复尾片段", async (t) => {
@@ -1851,6 +1853,64 @@ test("G: anchor 响应不污染完整 scope 缓存", async (t) => {
   assert.equal(after, before, "完整 cache JSON 完全不变");
   await e.get().loadHistory("room.history", "roomId", "r1");
   assert.ok(((e.get().historyCache as Obj)["room:r1"] as Obj[]).some((c: Obj) => c.historyId === 100 || c.id === 100));
+});
+
+test("重进忙会话恢复流式，迟到的空闲和运行中快照均不能覆盖新事件", async (t) => {
+  const e = await environment(t);
+  await e.connect();
+  e.set({ currentSession: session, currentRoom: null, chatItems: [] });
+  const emit = (method: string, params: Obj) => e.sockets[0]!.emit({ method, params: { sessionId: "s1", ...params } });
+  const chunk = (text: string) => emit("session.update", { update: { sessionUpdate: "agent_message_chunk", content: { text } } });
+  e.route(req => req.method === "session.list" ? { sessions: [{ ...session, busy: true }] } : e.base(req));
+  await e.get().syncBusyIds();
+  assert.equal(e.get().isGenerating(), true);
+  chunk("first");
+  await until(() => e.get().chatItems[0]?.text === "first");
+  for (const stoppable of [true, false]) {
+    const pending = gate();
+    let sent = false;
+    e.route(req => {
+      if (req.method !== "session.list" || sent) return e.base(req);
+      sent = true;
+      return pending.promise;
+    });
+    const sync = e.get().syncBusyIds();
+    await until(() => sent);
+    emit("session.generating", { stoppable });
+    pending.resolve({ sessions: [{ ...session, busy: !stoppable }] });
+    await sync;
+    assert.equal(e.get().isGenerating(), stoppable);
+    if (stoppable) {
+      chunk(" second");
+      await until(() => e.get().chatItems[0]?.text === "first second");
+    }
+  }
+  chunk("late");
+  await new Promise(r => setTimeout(r, 60));
+  assert.equal(e.get().chatItems[0]?.text, "first second");
+  assert.equal(e.get().chatItems.length, 1);
+});
+
+test("member.status 驱动隐藏成员忙态，在途空闲快照不得覆盖", async (t) => {
+  const e = await environment(t);
+  await e.connect();
+  e.set({ currentSession: session, currentRoom: null, chatItems: [] });
+  const pending = gate();
+  let sent = false;
+  e.route(req => {
+    if (req.method !== "session.list" || sent) return e.base(req);
+    sent = true;
+    return pending.promise;
+  });
+  const sync = e.get().syncBusyIds();
+  await until(() => sent);
+  e.sockets[0]!.emit({ method: "member.status", params: { member: "s1", status: "generating" } });
+  assert.equal(e.get().isGenerating(), true);
+  pending.resolve({ sessions: [{ ...session, busy: false }] });
+  await sync;
+  assert.equal(e.get().isGenerating(), true);
+  e.sockets[0]!.emit({ method: "member.status", params: { member: "s1", status: "online" } });
+  assert.equal(e.get().isGenerating(), false);
 });
 
 test("H: 已 fulfilled 的旧 epoch RPC 迟到 continuation 不写新状态", async (t) => {

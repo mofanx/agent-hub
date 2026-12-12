@@ -35,7 +35,7 @@ function fixture(options: { turnRoomId?: string | undefined } = {}) {
     missionManager: {
       onTurnDone: (...p: unknown[]) => done.push(p),
     },
-    rooms: { recordOutput: () => false },
+    rooms: { recordOutput: () => false, displayNameForId: (_r: unknown, _s: unknown, fallback?: string) => fallback ?? "worker" },
     store: { append: (...p: unknown[]) => { writes.push(p); }, maxHistoryAt: () => 0 },
     sessionLedger: { captureOutput: () => {} },
     extractTaskResult: () => ({ artifacts: [] }),
