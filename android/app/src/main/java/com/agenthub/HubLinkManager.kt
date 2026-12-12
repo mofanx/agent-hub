@@ -205,6 +205,7 @@ internal class HubLinkManager(
                         deadUntil.remove(target.key)
                         publishBadges()
                         scope.launch {
+                            if (!current()) return@launch
                             try {
                                 client.call("client.subscribe", buildJsonObject { put("tier", "global") })
                             } catch (_: Exception) { }

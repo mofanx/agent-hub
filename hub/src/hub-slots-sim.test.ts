@@ -61,7 +61,8 @@ function makeVm() {
     missions: [] as string[],
     screen: "sessions" as string,
   };
-  const HUB_FIELDS = ["sessions","chatItems","busyIds","flow","subscribedRoomId","deliveryOrigin","agentStatus","missions","screen"] as const;
+  const SLOT_FIELDS = ["sessions","chatItems","busyIds","flow","deliveryOrigin","agentStatus","missions","screen"] as const;
+  const RESET_FIELDS = [...SLOT_FIELDS, "subscribedRoomId"] as const;
   const EMPTY: Obj = { sessions: [], chatItems: [], busyIds: [], flow: null, subscribedRoomId: null, deliveryOrigin: "", agentStatus: "offline", missions: [], screen: "sessions" };
 
   const badgeOf = (key: string) => vm.hubBadges.get(key) ?? vm.hubBadges.set(key, { waitingFor: 0, pendingDecisions: 0, connected: false }).get(key)!;
@@ -78,12 +79,12 @@ function makeVm() {
     const client = vm.hub!;
     const slot = vm.slots.get(key) ?? new Slot(key, client);
     vm.slots.set(key, slot);
-    for (const f of HUB_FIELDS) slot.snap[f] = (vm as any)[f];
+    for (const f of SLOT_FIELDS) slot.snap[f] = (vm as any)[f];
     client.subscribe({ tier: "global" });
     refreshBadge(key);
   };
 
-  const clearHubState = () => { for (const f of HUB_FIELDS) (vm as any)[f] = structuredClone(EMPTY[f]); };
+  const clearHubState = () => { for (const f of RESET_FIELDS) (vm as any)[f] = structuredClone(EMPTY[f]); };
 
   /** 休眠 client 的 global 事件 → 只写徽章 */
   const slotBadgeEvent = (key: string, ev: Obj) => {
@@ -119,7 +120,7 @@ function makeVm() {
     vm.deliveryOrigin = `origin:${address}`;
     if (restored) {
       // 回放：字段灌回 + 升级 detail 订阅 + 徽章下线
-      for (const f of HUB_FIELDS) (vm as any)[f] = restored.snap[f];
+      for (const f of SLOT_FIELDS) (vm as any)[f] = restored.snap[f];
       restored.client.subscribe({ tier: "detail" });
       vm.hubBadges.delete(address);
     } else {
@@ -206,7 +207,7 @@ test("切走再切回：槽位整槽回放，client 复用零握手零断开", (
   assert.deepEqual(vm.chatItems, ["m1", "m2"]);
   assert.deepEqual(vm.busyIds, ["s1"]);
   assert.equal(vm.flow, "flowA");
-  assert.equal(vm.subscribedRoomId, "roomA");
+  assert.equal(vm.subscribedRoomId, null, "订阅声明不进槽位快照，回激活必须重发");
   assert.equal(clientA.subs.at(-1)?.tier, "detail", "回激活升级 detail");
   assert.equal(vm.slots.has("hubA"), false);
 });
@@ -464,9 +465,16 @@ test("Android 多 hub 徽章接线：swapTo/badgeFor/disconnectLink/双语/无�
   assert.match(service, /HubClient\(linkScope\)/, "链路 client 挂进程级 linkScope——接管后不随 service 死");
 
   // ChatViewModel.connect：槽位→接管→新建三段式；接管路径不得 disconnect 已连 socket
-  const conn = vm.slice(vm.indexOf("fun connect(address: String"), vm.indexOf("wireActiveCallbacks(client, epoch)"));
+  const connectStart = vm.indexOf("fun connect(address: String");
+  const conn = vm.slice(connectStart, vm.indexOf("wireActiveCallbacks(client, epoch)"));
   assert.match(conn, /HubService\.takeLink\(address\)/, "connect 尝试接管后台链路");
   assert.match(conn, /disconnectHub = restored == null && adopted == null/, "接管 socket 不被 resetConnection 断开");
+  assert.match(conn, /openedOnce = restored != null/, "槽位回放不被 onOpen 重置回列表页");
+  const restoredPath = vm.slice(vm.indexOf("if (restored != null) {", connectStart), vm.indexOf("val url = buildWsUrl", connectStart));
+  assert.doesNotMatch(restoredPath, /\breturn\b/, "槽位回放仍须走 connect/onOpen 重挂事件与订阅");
+  const subscribeBody = vm.slice(vm.indexOf("private fun subscribeScope()"), vm.indexOf("fun loadRoomMemory"));
+  assert.doesNotMatch(subscribeBody, /rid == subscribedRoomId/, "单聊 rid=null 不得跳过 detail 重订阅");
+  assert.match(subscribeBody, /put\("sessionId", it\)/, "detail 重订阅携带 sessionId");
 
   // HubClient.connect：已连+同址幂等激活（接管免握手的底层保证）
   const client = fs.readFileSync(path.join(androidSrc, "HubClient.kt"), "utf8");

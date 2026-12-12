@@ -36,6 +36,7 @@ class DebugControl : BroadcastReceiver() {
         when (val op = intent.getStringExtra("op") ?: "status") {
             "status" -> log(buildJsonObject {
                 put("connection", vm.connectionState.name)
+                put("generating", vm.generating)
                 put("roomId", vm.currentRoom?.roomId ?: "")
                 put("roomName", vm.currentRoom?.name ?: "")
                 put("rooms", vm.rooms.size)
