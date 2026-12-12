@@ -16,7 +16,6 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.LinearProgressIndicator
@@ -268,33 +267,72 @@ fun PendingDecisionSection(vm: ChatViewModel, S: Strings) {
 }
 
 
-// ---- 聊天内工单草稿卡（```mission JSON 块 → 自动物化执行卡） ----
+// ---- 聊天内工单草稿卡（```mission JSON 块 → 合同展示卡；物化由 hub 在条目定稿时执行） ----
 
-private val missionDraftRe = Regex("```mission\\s*([\\s\\S]*?)```")
+/** 块编号→JSON 对：index 含 malformed 占位槽位（与 hub sourceId 确定性一致） */
+data class MissionBlock(val index: Int, val raw: String, val json: kotlinx.serialization.json.JsonObject?)
 
-fun parseMissionDrafts(text: String): List<kotlinx.serialization.json.JsonObject> =
-    missionDraftRe.findAll(text).mapNotNull {
-        runCatching {
-            kotlinx.serialization.json.Json.parseToJsonElement(it.groupValues[1].trim()).jsonObject
+// (?U)=UNICODE_CHARACTER_CLASS：Java \s 默认仅 ASCII，JS \s 含 Unicode 空白——对齐 TS 对拍语义
+private val fenceCloseRe = Regex("(?U)^\\s{0,3}(`+)\\s*$")
+private val fenceOpenRe = Regex("(?U)^\\s{0,3}(`{3,})(.*)$")
+private val missionInfoRe = Regex("^mission\\s*$", RegexOption.IGNORE_CASE)
+
+/** 行扫描提取顶层 ```mission 围栏块——与 hub/src/mission-materializer.ts 的
+ *  extractMissionBlocks 逐字节同构（CommonMark 围栏宽度语义；嵌套不提取；malformed
+ *  消耗编号槽位；EOF 隐式闭合）。双端等价由 hub mission-draft-parity 契约测试钉死。 */
+fun extractMissionBlocks(text: String): List<MissionBlock> {
+    val blocks = mutableListOf<MissionBlock>()
+    var fenceLen = 0
+    var inMission = false
+    val buf = mutableListOf<String>()
+    fun flush() {
+        val raw = buf.joinToString("\n").trim()
+        val json = runCatching {
+            kotlinx.serialization.json.Json.parseToJsonElement(raw).jsonObject
         }.getOrNull()
-    }.toList()
+        blocks.add(MissionBlock(blocks.size, raw, json))
+    }
+    for (rawLine in text.split("\n")) {
+        val line = rawLine.removeSuffix("\r")
+        if (fenceLen > 0) {
+            val close = fenceCloseRe.find(line)
+            if (close != null && close.groupValues[1].length >= fenceLen) {
+                if (inMission) flush()
+                fenceLen = 0
+                inMission = false
+            } else if (inMission) buf.add(line)
+            continue
+        }
+        val open = fenceOpenRe.find(line) ?: continue
+        fenceLen = open.groupValues[1].length
+        if (missionInfoRe.matches(open.groupValues[2].trim())) {
+            inMission = true
+            buf.clear()
+        }
+    }
+    if (inMission) flush()
+    return blocks
+}
+
+fun parseMissionDrafts(text: String): List<Pair<Int, kotlinx.serialization.json.JsonObject>> =
+    extractMissionBlocks(text).mapNotNull { b -> b.json?.let { b.index to it } }
 
 @Composable
-fun MissionDraftCards(text: String, vm: ChatViewModel, sourceId: String? = null, at: Long = 0L, actionable: Boolean = true) {
+fun MissionDraftCards(text: String, vm: ChatViewModel, sourceId: String? = null) {
     val drafts = parseMissionDrafts(text)
     if (drafts.isEmpty()) return
     val S = LocalStrings.current
     Column {
-        drafts.forEachIndexed { i, draft -> MissionDraftCard(draft, vm, S, key = i, sourceId = sourceId?.let { "$it:$i" }, at = at, actionable = actionable) }
+        drafts.forEach { (i, draft) -> MissionDraftCard(draft, vm, S, key = i, sourceId = sourceId?.let { "$it:$i" }) }
     }
 }
 
-/** 自动物化执行卡（与桌面同语义）：无编辑无创建按钮，zero-click。
- *  守卫链——fresh（at ≤ now+60s 且 5 分钟内）+ sourceId 必备 + sourceMission 幂等命中即停 +
- *  occupied（房 active/会话绑定 active 不重复创建）+ missions 已加载（missionChecked 且非 loading）
- *  + attempted 一次性：失败不重试、不静默重发；hub 侧 sourceId 幂等兜底重复物化。 */
+/** 合同展示卡（纯展示）：hub materializer 在条目定稿时创建即启动，occupied/malformed 落
+ *  时间线 system 条目说明。卡片展示完整合同与关联工单状态——无客户端物化、无 fresh 窗、
+ *  无 latest/actionable、无浏览抑制，自然不存在"历史草稿/stale"态。sourceId
+ *  （history:<rowId>:<i>）与 hub 确定性键同构，命中即直链工单卡。 */
 @Composable
-private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: ChatViewModel, S: Strings, key: Int, sourceId: String?, at: Long, actionable: Boolean) {
+private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: ChatViewModel, S: Strings, key: Int, sourceId: String?) {
     val room = vm.currentRoom
     val session = vm.currentSession
     if (room == null && session == null) return
@@ -315,54 +353,23 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
     val constraints = lines(arrOrStr(draft["constraints"]))
     val retries = (prim(draft["maxAutoRetries"])?.toIntOrNull() ?: 0).coerceIn(0, 3)
     val ownerRaw = prim(draft["owner"])?.trim().orEmpty()
-    // 会话场景（room==null）：owner 恒为当前会话；房场景按成员名匹配
-    val ownerId = room?.members?.find { it.first == ownerRaw || it.second == ownerRaw }?.first
-        ?: session?.sessionId
-    val valid = goal.isNotBlank() && criteria.isNotEmpty()
-    if (!valid) return
-    val now = System.currentTimeMillis()
-    val fresh = at > 0 && at <= now + 60_000 && now - at <= 5 * 60_000
-    val sourceMission = sourceId?.let { sid -> vm.missions.firstOrNull { it.sourceId == sid } }
-    val roomActive = room?.let { r -> vm.missions.firstOrNull { it.roomId == r.roomId && it.status == "active" } }
-    val boundActive = if (room == null) {
-        session?.let { s -> vm.missions.firstOrNull { it.boundSessionId == s.sessionId && it.status == "active" } }
-    } else null
-    val blocking = roomActive ?: boundActive
-    var created by remember(key, sourceId) { mutableStateOf<Mission?>(null) }
-    var failed by remember(key, sourceId) { mutableStateOf(false) }
-    var attempted by remember(key, sourceId) { mutableStateOf(false) }
+    // 缺必填项不渲染（空模板/畸形草稿无视觉残留——hub 已落 system 条目如实说明，不重复展示）
+    if (goal.isBlank() || criteria.isEmpty()) return
+    var expanded by remember(key, sourceId) { mutableStateOf(false) }
     var confirmStop by remember(key, sourceId) { mutableStateOf<Mission?>(null) }
-    // 搜索/锚定浏览抑制：浏览历史语境下永不物化（对照桌面 historySearchContext=anchorAt!=null）
-    // anchorScopeKey 覆盖 attention/工单深链与搜索命中进入历史位置、关闭搜索后停留浏览的全部回看路径
-    val browseContext = vm.inChatSearchQuery.isNotBlank() || vm.anchorScopeKey != null || vm.pendingAnchorKey != null
-    val stale = !actionable || browseContext || !fresh
-    // occupied 不在 eligible 内：attempted 先烧、占用后判——占用解除不补物化（防迟到惊吓创建）
-    val eligible = actionable && fresh && !browseContext && sourceId != null && sourceMission == null && created == null &&
-        vm.missionChecked && !vm.missionLoading
-    LaunchedEffect(eligible, sourceId) {
-        if (!eligible || attempted) return@LaunchedEffect
-        attempted = true
-        if (blocking != null) return@LaunchedEffect
-        val done: (Mission?) -> Unit = { m -> if (m != null) created = m else failed = true }
-        if (room != null) {
-            vm.createMission(room.roomId, goal, criteria, scopeText, constraints, ownerId, retries, sourceId, true, done)
-        } else if (session != null) {
-            vm.promoteMission(session.sessionId, goal, criteria, scopeText, constraints, ownerId, retries, sourceId, true, done)
-        }
-    }
-    val createdLive = created?.let { c -> vm.missions.firstOrNull { it.id == c.id } ?: c }
-    val mission = createdLive ?: sourceMission
-    val visibleMission = mission ?: blocking
+    // 已物化工单：按确定性 sourceId 反查（hub 写入时同源）
+    val sourceMission = sourceId?.let { sid -> vm.missions.firstOrNull { it.sourceId == sid } }
+    // 已持久化但未物化且房/会话占用中：如实指向占用工单（hub 亦落 system 条目说明）
+    val occupied = if (sourceMission == null && sourceId != null) {
+        room?.let { r -> vm.missions.firstOrNull { it.roomId == r.roomId && it.status == "active" } }
+            ?: session?.let { s -> vm.missions.firstOrNull { it.boundSessionId == s.sessionId && it.status == "active" } }
+    } else null
+    val visibleMission = sourceMission ?: occupied
     val statusText = when {
-        mission != null -> when {
-            mission.status == "draft" -> S.missionAutoFailed
-            sourceMission != null || created?.alreadyExists == true -> S.missionAlreadyExists
-            else -> S.missionAutoStarted
-        }
-        stale -> S.missionDraftStale
-        blocking != null -> S.missionDraftRoomActive
-        failed -> S.missionAutoFailed
-        else -> S.missionAutoCreating
+        sourceMission != null -> if (sourceMission.status == "draft") S.missionAutoFailed else S.missionAutoStarted
+        sourceId == null -> S.missionAutoCreating
+        occupied != null -> S.missionDraftRoomActive
+        else -> S.missionAutoFailed
     }
     Card(
         Modifier.fillMaxWidth().padding(start = 14.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
@@ -370,13 +377,22 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
     ) {
         Column(Modifier.padding(10.dp)) {
             Text(S.missionAutoCard, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            Text(goal, style = MaterialTheme.typography.bodyMedium, maxLines = 2, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(6.dp))
+            Text(goal, style = MaterialTheme.typography.bodyMedium, maxLines = if (expanded) Int.MAX_VALUE else 2, overflow = TextOverflow.Ellipsis)
+            if (expanded) {
+                Spacer(Modifier.height(6.dp))
+                Text("${S.missionCriteriaShort}：", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                criteria.forEach { Text("· $it", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant) }
+                if (scopeText.isNotBlank()) Text("${S.missionScope}：$scopeText", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (constraints.isNotEmpty()) Text("${S.missionConstraints}：${constraints.joinToString("；")}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${S.missionOwner}：${ownerRaw.ifBlank { S.missionOwnerAuto }}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("${S.missionAutoRetries}：$retries", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             Row(verticalAlignment = Alignment.CenterVertically) {
-                if (mission == null && !stale && blocking == null && !failed) {
-                    CircularProgressIndicator(Modifier.width(14.dp).height(14.dp), strokeWidth = 2.dp)
-                    Spacer(Modifier.width(6.dp))
+                TextButton(onClick = { expanded = !expanded }) {
+                    Text(if (expanded) S.missionCollapse else S.missionExpand)
                 }
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
                     (visibleMission?.let { "${missionStatusLabel(S, it.status)} · " } ?: "") + statusText,
                     style = MaterialTheme.typography.bodySmall,

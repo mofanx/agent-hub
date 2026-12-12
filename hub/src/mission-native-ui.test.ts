@@ -43,6 +43,10 @@ test("draft UI: 无效草稿的提前返回不能跳过 React Hook", () => {
   const source = fs.readFileSync(new URL("../../desktop/src/screens/MissionPanel.tsx", import.meta.url), "utf8");
   const start = source.indexOf("function MissionDraftCard(");
   const component = source.slice(start);
-  assert.ok(component.indexOf("if (!valid) return null") > component.indexOf("useEffect("));
+  const earlyReturn = component.indexOf("return null;");
+  for (const hook of ["useHubStore(", "useMemo(", "useState("]) {
+    assert.ok(earlyReturn > component.indexOf(hook), `提前返回必须在 ${hook} 之后`);
+  }
+  assert.equal(component.includes("useEffect("), false);
   assert.equal(component.includes("if (dismissed) return"), false);
 });

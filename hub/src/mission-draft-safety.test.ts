@@ -24,40 +24,27 @@ function collect(tree: any, type: string, out: any[] = []): any[] {
 }
 
 function deepText(x: any): string {
-  if (typeof x === "string") return x;
+  if (typeof x === "string" || typeof x === "number") return String(x);
   if (Array.isArray(x)) return x.map(deepText).join("");
   return "";
 }
 
 function render(input: {
   missions?: Record<string, unknown>[];
-  fail?: boolean;
   sourceId?: string | null;
-  actionable?: boolean;
-  historySearchContext?: boolean;
-  at?: number;
+  expanded?: boolean;
+  draft?: Record<string, unknown>;
   room?: { roomId: string; members: [string, string][] };
 } = {}) {
   const calls: string[] = [];
-  const inputs: Record<string, unknown>[] = [];
   const effects: (() => void)[] = [];
   const store = {
     missions: input.missions ?? [],
-    historySearchContext: input.historySearchContext ?? false,
-    missionChecked: true,
-    missionLoading: false,
     openMission: (id: string) => { calls.push(`open:${id}`); },
     stopMission: async (id: string) => { calls.push(`stop:${id}`); },
-    createMission: async (payload: Record<string, unknown>) => {
-      calls.push("create");
-      inputs.push(payload);
-      return input.fail ? null : { id: "m1", roomId: payload.roomId, status: "active", sourceId: payload.sourceId };
-    },
-    promoteMission: async (payload: Record<string, unknown>) => {
-      calls.push("promote");
-      inputs.push(payload);
-      return input.fail ? null : { id: "m1", roomId: "r-auto", status: "active", sourceId: payload.sourceId };
-    },
+    // 客户端物化已移除——这些若被调用即回归（组件应永不触达）
+    createMission: async (_payload: Record<string, unknown>) => { calls.push("create"); return null; },
+    promoteMission: async (_payload: Record<string, unknown>) => { calls.push("promote"); return null; },
   };
   const sandbox: any = {
     module: { exports: {} },
@@ -65,7 +52,7 @@ function render(input: {
     useEffect: (f: () => void) => { effects.push(f); },
     useMemo: (f: () => unknown) => f(),
     useRef: (v: unknown) => ({ current: v }),
-    useState: (v: unknown) => [v, () => {}],
+    useState: (v: unknown) => [input.expanded ? true : v, () => {}],
     useHubStore: () => store,
     listValues: (v: unknown) => (Array.isArray(v) ? v.map(String) : typeof v === "string" ? v.split("\n") : []).map((x) => x.trim()).filter(Boolean),
     missionStatusLabel: (_S: unknown, status: string) => `status:${status}`,
@@ -74,73 +61,68 @@ function render(input: {
   vm.createContext(sandbox);
   vm.runInContext(script, sandbox);
   const tree = sandbox.module.exports({
-    draft: { goal: "synthetic", acceptanceCriteria: ["verified"] },
+    draft: input.draft ?? { goal: "synthetic", acceptanceCriteria: ["verified"], scope: "chat", constraints: ["no-mock"], owner: "worker", maxAutoRetries: 1 },
     room: input.room,
     sessionId: input.room ? undefined : "s1",
     sourceId: "sourceId" in input ? input.sourceId ?? undefined : "history:42:0",
-    actionable: input.actionable ?? true,
-    at: input.at ?? Date.now(),
     S: new Proxy({}, { get: (_, k) => String(k) }),
   });
-  return { tree, calls, inputs, effects };
+  return { tree, calls, effects };
 }
 
-test("mission draft: 最新持久化草稿自动创建一次，依赖 Hub 创建即启动且不再客户端补 start", () => {
-  const { calls, inputs, effects } = render();
-  assert.equal(effects.length, 1);
-  effects[0]!();
-  effects[0]!();
-  assert.deepEqual(calls, ["promote"]);
-  assert.equal(inputs.length, 1);
-  assert.equal(inputs[0]?.sourceId, "history:42:0");
-  assert.equal(inputs[0]?.start, undefined, "start 应由 Hub 默认语义接管，客户端不再显式补启动");
-});
-
-test("mission draft: 无稳定 sourceId、历史草稿、搜索上下文都不产生创建副作用", () => {
+test("mission draft: 纯展示——任何输入下零创建副作用（物化移交 hub）", () => {
   for (const input of [
+    {},
     { sourceId: null },
-    { actionable: false },
-    { historySearchContext: true },
-    { at: Date.now() - 6 * 60_000 },
+    { sourceId: "history:9:0" },
+    { room: { roomId: "r1", members: [["s1", "worker"]] as [string, string][] } },
   ]) {
     const { calls, effects } = render(input);
+    assert.equal(effects.length, 0, "卡片不再有 useEffect——副作用无处可发");
     for (const effect of effects) effect();
     assert.deepEqual(calls, []);
   }
 });
 
-test("mission draft: sourceId 命中的既有工单只定位不重复创建", () => {
-  const { tree, calls, effects } = render({
+test("mission draft: sourceId 命中的 hub 物化工单按状态直链，不重复创建", () => {
+  const { tree, calls } = render({
     missions: [{ id: "m0", roomId: "r-auto", status: "active", sourceId: "history:42:0", createdAt: 1 }],
   });
-  for (const effect of effects) effect();
   assert.deepEqual(calls, []);
   const open = collect(tree, "button").find((b) => deepText(b.children) === "missionOpenTitle");
-  assert.ok(open, "既有工单应提供查看进度/证据入口");
+  assert.ok(open, "已物化工单应提供查看进度/证据入口");
   open.props.onClick();
   assert.deepEqual(calls, ["open:m0"]);
+  const labels = collect(tree, "button").map((b) => deepText(b.children));
+  assert.ok(labels.includes("missionStop"), "active 工单保留停止入口");
 });
 
-test("mission draft: 房间已有 active 工单时不重复物化，主路径无创建/关闭旧工单按钮", () => {
-  const { tree, calls, effects } = render({
+test("mission draft: 房已有 active 工单且草稿未物化时如实指向占用工单", () => {
+  const { tree, calls } = render({
     room: { roomId: "r1", members: [["s1", "worker"]] },
     missions: [{ id: "m-active", roomId: "r1", status: "active", createdAt: 1 }],
   });
-  for (const effect of effects) effect();
   assert.deepEqual(calls, []);
   const labels = collect(tree, "button").map((b) => deepText(b.children));
-  assert.ok(labels.includes("missionOpenTitle"));
-  assert.ok(labels.includes("missionStop"));
+  assert.ok(labels.includes("missionOpenTitle"), "占用工单应可打开查看");
+  assert.ok(labels.includes("missionStop"), "占用工单保留停止入口");
   for (const legacy of ["missionCreateAndStart", "missionStartExisting", "missionCloseOldAndCreate", "missionDismissDraft"]) {
     assert.ok(!labels.includes(legacy), `${legacy} 不应再出现在主路径`);
   }
 });
 
-test("mission draft: 创建失败不自动重试", () => {
-  const { calls, effects } = render({ fail: true });
-  for (const effect of effects) effect();
-  effects[0]?.();
-  assert.deepEqual(calls, ["promote"]);
+test("mission draft: 展开渲染完整合同字段（goal/criteria/scope/constraints/owner/retries）", () => {
+  const { tree } = render({ expanded: true });
+  const text = collect(tree, "div").map((b) => deepText(b.children)).join(" ");
+  for (const field of ["synthetic", "verified", "chat", "no-mock", "worker", "1",
+    "missionCriteriaShort", "missionScope", "missionConstraints", "missionOwner", "missionAutoRetries"]) {
+    assert.ok(text.includes(field), `展开态应渲染 ${field}`);
+  }
+});
+
+test("mission draft: 缺必填项草稿不渲染（无视觉残留）", () => {
+  const { tree } = render({ draft: { goal: "", acceptanceCriteria: [] } });
+  assert.equal(tree, null);
 });
 
 test("Android mission draft: 自动草稿不在组合时发起创建或启动", () => {

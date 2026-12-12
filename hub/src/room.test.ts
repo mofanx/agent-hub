@@ -281,13 +281,13 @@ describe("room", () => {
     const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }]);
     const prompt = rooms.buildPrompt(room.roomId, "帮我把 X 做出来并验收", "s1");
     assert.ok(prompt.includes("目标工单起草"));
-    assert.ok(prompt.includes("零点击自动创建并启动"));
+    assert.ok(prompt.includes("回复定稿时立即创建并启动执行"));
     assert.ok(prompt.includes("mission.start 是客户端操作"));
     for (const stale of ['"auto": true', "可编辑确认卡", "点击创建", "一步创建"]) {
       assert.ok(!prompt.includes(stale), `direct prompt 不应含过时措辞: ${stale}`);
       assert.ok(!rooms.missionDraftGuidanceFor("s1").includes(stale), `会话引导不应含过时措辞: ${stale}`);
     }
-    assert.ok(rooms.missionDraftGuidanceFor("s1").includes("零点击自动创建并启动"));
+    assert.ok(rooms.missionDraftGuidanceFor("s1").includes("回复定稿时立即创建并启动执行"));
   });
 
   it("buildPrompt 房间已有非终态工单时 suppress 起草引导；编排上下文不注入", () => {

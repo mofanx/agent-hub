@@ -657,7 +657,8 @@ interface Strings {
     val missionAutoStarted: String
     val missionAutoFailed: String
     val missionDraftRoomActive: String
-    val missionDraftStale: String
+    val missionCollapse: String
+    val missionConstraints: String
     val missionOpenTitle: String
     val missionExpand: String
     val missionDelete: String
@@ -1411,11 +1412,12 @@ object ZhStrings : Strings {
     override val exportFailedFmt = "导出失败：%s"
     override val exportNoProgress = "导出分页没有进展"
     override val missionAutoCard = "目标工单（自动执行）"
-    override val missionAutoCreating = "正在创建；创建后会自动开始执行…"
+    override val missionAutoCreating = "回复定稿后将自动创建并启动执行…"
     override val missionAutoStarted = "已创建并自动开始执行；可随时停止或补充"
     override val missionAutoFailed = "自动创建或启动失败；请查看时间线详情"
     override val missionDraftRoomActive = "当前已有进行中的工单；此草稿未重复创建，可查看或停止当前执行"
-    override val missionDraftStale = "这是历史草稿，不会自动创建；请以最新草稿为准"
+    override val missionCollapse = "收起"
+    override val missionConstraints = "约束"
     override val missionOpenTitle = "查看进度/证据"
     override val missionExpand = "展开"
     override val missionDelete = "删除"
@@ -2169,11 +2171,12 @@ object EnStrings : Strings {
     override val exportFailedFmt = "Export failed: %s"
     override val exportNoProgress = "Export pagination made no progress"
     override val missionAutoCard = "Goal mission (auto-run)"
-    override val missionAutoCreating = "Creating; execution will start automatically…"
+    override val missionAutoCreating = "Will be created and started automatically once the reply is finalized…"
     override val missionAutoStarted = "Created and started automatically; you can stop or supplement it anytime"
     override val missionAutoFailed = "Automatic creation or start failed; see the timeline for details"
     override val missionDraftRoomActive = "A mission is already running; this draft was not duplicated. View or stop the current run."
-    override val missionDraftStale = "This is an older draft and will not be created automatically; use the latest draft."
+    override val missionCollapse = "Collapse"
+    override val missionConstraints = "Constraints"
     override val missionOpenTitle = "View progress/evidence"
     override val missionExpand = "Expand"
     override val missionDelete = "Delete"

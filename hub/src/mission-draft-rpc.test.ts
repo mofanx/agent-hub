@@ -11,9 +11,14 @@ const ast = ts.createSourceFile("index.ts", source, ts.ScriptTarget.Latest, true
 const variable = ast.statements.flatMap((n: any) =>
   ts.isVariableStatement(n) ? [...n.declarationList.declarations] : [],
 ).find((n: any) => n.name.getText(ast) === "MISSION_RPC");
-const script = ts.transpileModule(`module.exports = ${variable.initializer.getText(ast)};`, {
-  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
-}).outputText;
+// h1：promote 逻辑提取为独立函数——沙盒需一并 eval 函数本体（仍测真实源码而非 mock）
+const promoteFn = ast.statements.find((n: any) =>
+  ts.isFunctionDeclaration(n) && n.name?.getText(ast) === "promoteMissionForSession",
+);
+const script = ts.transpileModule(
+  `${promoteFn.getText(ast)}\nmodule.exports = ${variable.initializer.getText(ast)};`,
+  { compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS } },
+).outputText;
 
 function fixture(existing?: Record<string, unknown>) {
   const starts: string[] = [];

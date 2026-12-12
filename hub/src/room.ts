@@ -434,7 +434,7 @@ function shouldSkipFile(name: string): boolean {
 }
 
 const MISSION_DRAFT_GUIDE =
-  "目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息足够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可）——客户端对最新草稿块零点击自动创建并启动执行（输出即创建，无需用户确认或点击）；创建与启动结果以时间线工单卡为准，不要自行声称已创建或已启动。若用户明确表示『先别做/先记着/暂缓』，不要输出 mission 块——用普通文字记录要点，待用户确认要做时再输出。用户说『启动工单 X』时，提示其在工单卡上点启动（mission.start 是客户端操作，成员无此工具）。";
+  "目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息足够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可）——hub 在你的回复定稿时立即创建并启动执行（输出即执行，无需任何人在线或确认）；创建与启动结果以时间线工单卡为准，不要自行声称已创建或已启动。警示：合法块必然被执行——讲解格式、举例或引用历史合同时绝不输出完整合法块（可故意缺字段或拆段示意）；若用户明确表示『先别做/先记着/暂缓』，不要输出 mission 块——用普通文字记录要点，待用户确认要做时再输出。用户说『启动工单 X』时，提示其在工单卡上点启动（mission.start 是客户端操作，成员无此工具）。";
 
 export class RoomManager {
   private rooms = new Map<string, Room>();

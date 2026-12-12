@@ -21,6 +21,8 @@ function fixture(options: { turnRoomId?: string | undefined } = {}) {
     sessionMetas: new Map([["s1", { name: "worker" }]]),
     turnStarts: new Map(), turnEnds: new Map(), turnDrafts: new Map(),
     flushTurnProcess: () => {}, dropTurnDraft: () => {}, markTurnStart: () => {},
+    // h1：物化钩子非本测试关注面——沙盒内 noop 桩（真实行为由 mission-materializer.test.ts 钉死）
+    kickMissionMaterialize: () => {},
     displayNameFor: () => "worker", originFor: () => "", emitMemberStatus: () => {},
     opLedger: { commit: () => true },
     roomIdForSessionTurn: () => options.turnRoomId,

@@ -64,6 +64,7 @@ import { RelevanceFilter } from "./filter.js";
 import { presenceEvents, type PresenceStatus } from "./presence.js";
 import { makeFlowCardSync, sweepOrphanFlowCards as sweepOrphanFlowCardsImpl } from "./flow-card.js";
 import { MissionManager } from "./mission.js";
+import { materializeEntry } from "./mission-materializer.js";
 import {
   buildRoomExportSubject,
   buildSessionExportSubject,
@@ -1452,20 +1453,27 @@ function onTurnEnd(
     return;
   }
   if (text.trim()) {
+    // h1 materialize：房成员回合以房副本为唯一物化源（同文本双写 session+room，双物化会双重创建）；
+    // hidden 内部编排回合不物化；单聊回合走 session 副本 promote 路径
+    const roomId = roomIdForSessionTurn(sessionId);
+    const hiddenTurn = roomId ? roomModeManager.isHiddenTurn(sessionId, roomId) : false;
+    const sessionScopeMaterialize = !roomId;
     if (draft?.sessionDraftId !== undefined) {
       store.completeReplyDraft(draft.sessionDraftId, text, atFloor);
       broadcastEntry("session", sessionId, draft.sessionDraftId);
+      if (sessionScopeMaterialize) kickMissionMaterialize("session", sessionId, draft.sessionDraftId);
     } else if (opLedger.commit(`reply:${sessionId}:${t0}:session`, "assistant")) {
-      broadcastEntry("session", sessionId, store.append("session", sessionId, {
+      const rowId = store.append("session", sessionId, {
         at: Math.max(Date.now(), atFloor),
         kind: "assistant",
         author: displayName,
         text,
-      }));
+      });
+      broadcastEntry("session", sessionId, rowId);
+      if (sessionScopeMaterialize) kickMissionMaterialize("session", sessionId, rowId);
     }
     // 只有群聊回合才写入 room 历史，单聊回复不泄漏到群聊
-    const roomId = roomIdForSessionTurn(sessionId);
-    if (roomId && !roomModeManager.isHiddenTurn(sessionId, roomId)) {
+    if (roomId && !hiddenTurn) {
       // turn 提交不变量：游标推进的过期回复不落房史（将被作废重跑）
       if (roomModeManager.isStaleTurnCommit(sessionId, roomId)) {
         if (draft?.roomDraftId !== undefined) {
@@ -1475,13 +1483,16 @@ function onTurnEnd(
       } else if (draft?.roomDraftId !== undefined) {
         store.completeReplyDraft(draft.roomDraftId, text, atFloor);
         broadcastEntry("room", draft.roomId ?? roomId, draft.roomDraftId);
+        kickMissionMaterialize("room", draft.roomId ?? roomId, draft.roomDraftId);
       } else if (opLedger.commit(`reply:${sessionId}:${t0}:room:${roomId}`, "assistant")) {
-        broadcastEntry("room", roomId, store.append("room", roomId, {
+        const rowId = store.append("room", roomId, {
           at: Math.max(Date.now(), atFloor),
           kind: "assistant",
           author: displayName,
           text,
-        }));
+        });
+        broadcastEntry("room", roomId, rowId);
+        kickMissionMaterialize("room", roomId, rowId);
       }
     }
   } else {
@@ -2186,6 +2197,73 @@ type RequestMessage = {
 
 // mission.* RPC 表格化：参数提取收口到表内，id/missionId 双键统一，persistState 由分发器尾统一执行
 const missionIdOf = (p: Record<string, unknown>) => String(p.id ?? p.missionId ?? "");
+/** h1 材料化共享 promote：mission.promote RPC 与 hub canonical materializer 单会话路径共用同一语义——
+ *  sourceId 幂等归并不唤醒、合同指纹折叠、内部单成员房创建失败回滚 */
+async function promoteMissionForSession(sessionId: string, p: Record<string, unknown>): Promise<unknown> {
+  const meta = sessionMetas.get(sessionId);
+  if (!meta) throw new Error(`unknown session: ${sessionId}`);
+  const sourced = missionManager.findBySource(p.sourceId);
+  if (sourced) {
+    if (sourced.boundSessionId !== sessionId) throw new Error("sourceId belongs to another session");
+    return { mission: sourced, roomId: sourced.roomId, alreadyExists: true };
+  }
+  const existing = missionManager.findBoundContractMatch(sessionId, p.goal, p.acceptanceCriteria);
+  if (existing) {
+    return { mission: existing, roomId: existing.roomId, alreadyExists: true };
+  }
+  const members = [{ sessionId, name: meta.name }];
+  const room = rooms.create(
+    dedupeRoomName(`目标·${meta.name}`),
+    members,
+    "mention",
+    { internal: true },
+  );
+  let mission;
+  try {
+    mission = await missionManager.createAuto({
+      roomId: room.roomId,
+      goal: p.goal,
+      acceptanceCriteria: p.acceptanceCriteria,
+      scope: p.scope,
+      constraints: p.constraints,
+      ownerSessionId: p.ownerSessionId ?? sessionId,
+      maxAutoRetries: p.maxAutoRetries,
+      boundSessionId: sessionId,
+      sourceId: p.sourceId,
+    }, { start: p.start !== false });
+  } catch (e) {
+    try {
+      rooms.delete(room.roomId);
+    } catch { /* 回滚失败静默——孤儿房比吞错可接受 */ }
+    throw e;
+  }
+  return { mission, roomId: room.roomId };
+}
+
+/** h1 hub canonical materializer 接线：定稿条目（kind=assistant）物化 mission 块。
+ *  fire-and-forget——块级错误已在 materializeEntry 内转 system 可见条目，外层 catch 仅兜底日志 */
+function kickMissionMaterialize(scope: "room" | "session", scopeId: string, rowId: number): void {
+  if (rowId <= 0) return;
+  const item = store.entry(rowId);
+  if (!item || item.kind !== "assistant" || !item.text) return;
+  materializeEntry(
+    {
+      mission: missionManager as never,
+      getRoom: (id) => rooms.get(id) as never,
+      listActive: (rid) => missionManager.list(rid, "active"),
+      emitSystem: (sc, sid, text) => {
+        broadcastEntry(sc, sid, store.append(sc, sid, { at: Date.now(), kind: "system", author: "", text }));
+      },
+      promote: async (sid, input) => { await promoteMissionForSession(sid, input); },
+      log: (msg) => logWarn("materialize", msg),
+    },
+    scope,
+    scopeId,
+    rowId,
+    item.text,
+  ).catch((e) => logWarn("materialize", `unexpected: ${String(e)}`));
+}
+
 const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Promise<unknown>> = {
   "mission.create": async (p) => {
     // h1 创建即启动：默认创建后立即执行；仅显式 start:false 落 draft 搁置。
@@ -2240,48 +2318,12 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
   "mission.retry": (p) => ({ mission: missionManager.retry(missionIdOf(p)) }),
   // 会话升级为目标：会话→单人房(mention)+绑定工单——manager 对 boundSessionId 已有非终态去重，
   // 幂等命中直接返回既有工单不建房
+
   "mission.promote": async (p) => {
+    // f1：幂等归并只返回既有工单——显式搁置（draft）不得被重放自动唤醒；重启走显式 mission.start
     const sessionId = String(p.sessionId ?? "");
     if (!sessionId) throw new Error("sessionId required");
-    const meta = sessionMetas.get(sessionId);
-    if (!meta) throw new Error(`unknown session: ${sessionId}`);
-    const sourced = missionManager.findBySource(p.sourceId);
-    if (sourced) {
-      if (sourced.boundSessionId !== sessionId) throw new Error("sourceId belongs to another session");
-      // f1：幂等归并只返回既有工单——显式搁置（draft）不得被重放自动唤醒；重启走显式 mission.start
-      return { mission: sourced, roomId: sourced.roomId, alreadyExists: true };
-    }
-    const existing = missionManager.findBoundContractMatch(sessionId, p.goal, p.acceptanceCriteria);
-    if (existing) {
-      return { mission: existing, roomId: existing.roomId, alreadyExists: true };
-    }
-    const members = [{ sessionId, name: meta.name }];
-    const room = rooms.create(
-      dedupeRoomName(`目标·${meta.name}`),
-      members,
-      "mention",
-      { internal: true },
-    );
-    let mission;
-    try {
-      mission = await missionManager.createAuto({
-        roomId: room.roomId,
-        goal: p.goal,
-        acceptanceCriteria: p.acceptanceCriteria,
-        scope: p.scope,
-        constraints: p.constraints,
-        ownerSessionId: p.ownerSessionId ?? sessionId,
-        maxAutoRetries: p.maxAutoRetries,
-        boundSessionId: sessionId,
-        sourceId: p.sourceId,
-      }, { start: p.start !== false });
-    } catch (e) {
-      try {
-        rooms.delete(room.roomId);
-      } catch { /* 回滚失败静默——孤儿房比吞错可接受 */ }
-      throw e;
-    }
-    return { mission, roomId: room.roomId };
+    return promoteMissionForSession(sessionId, p as Record<string, unknown>);
   },
 };
 const MISSION_RPC_READONLY: ReadonlySet<string> = new Set(["mission.list", "mission.get"]);

@@ -48,7 +48,7 @@ import {
   attachmentBytes, attachmentSendBudget, drafts, encodeAttachmentImage, filesFromClipboard, hasTransparentPixels, isNativeDropInZone, readAttachmentBatch, readNativePasteFile, selectAttachmentFiles,
   shouldReadNativePaste, type Draft,
 } from "../hub/drafts";
-import { MissionDraftCards, hasMissionDraft } from "./MissionPanel";
+import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
 import { recentModelsFor, resolveRecentModel } from "../hub/model-prefs";
@@ -2265,13 +2265,6 @@ const ChatRows = memo(function ChatRows({
   highlight: string;
   currentMatchIndex: number;
 }) {
-  const latestMissionDraftKey = useMemo(() => {
-    for (let i = items.length - 1; i >= 0; i--) {
-      const item = items[i]!;
-      if (item.kind === "assistant" && hasMissionDraft(item.text)) return itemKey(item, i);
-    }
-    return null;
-  }, [items]);
   return items.map((item, i) => {
     const key = itemKey(item, i);
     const previous = items[i - 1];
@@ -2295,7 +2288,6 @@ const ChatRows = memo(function ChatRows({
           "text" in item && item.text.startsWith(quote[1])}
         highlight={highlight}
         isCurrentMatch={currentMatchIndex === i}
-        missionDraftActionable={key === latestMissionDraftKey}
         onToggleThought={onToggleThought}
         onImageClick={onImageClick}
         onFilePillClick={onFilePillClick}
@@ -2322,7 +2314,6 @@ const MessageRow = memo(function MessageRow({
   isQuoted: boolean;
   highlight: string;
   isCurrentMatch: boolean;
-  missionDraftActionable?: boolean;
 }) {
   const sameDay = previousAt !== undefined &&
     new Date(item.at ?? 0).toDateString() === new Date(previousAt).toDateString();
@@ -2422,7 +2413,6 @@ const ChatMessage = memo(function ChatMessage({
   onToggleThought,
   highlight,
   isCurrentMatch,
-  missionDraftActionable = true,
   onImageClick,
   onFilePillClick,
 }: {
@@ -2437,7 +2427,6 @@ const ChatMessage = memo(function ChatMessage({
   onToggleThought: (k: string) => void;
   highlight?: string;
   isCurrentMatch?: boolean;
-  missionDraftActionable?: boolean;
   onImageClick?: (src: string, name?: string) => void;
   onFilePillClick?: (path: string) => void;
 }) {
@@ -2651,7 +2640,7 @@ const ChatMessage = memo(function ChatMessage({
                 )}
               </>
             )}
-            <MissionDraftCards text={item.text} sourceId={item.historyId ? `history:${item.historyId}` : undefined} actionable={missionDraftActionable} at={item.at} />
+            <MissionDraftCards text={item.text} sourceId={item.historyId ? `history:${item.historyId}` : undefined} />
             {usageText}
           </div>
           {menuEl}

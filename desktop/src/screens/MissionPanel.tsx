@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useHubStore } from "../hub/store";
 import { missionStatusLabel, stringsFor, type Strings } from "../hub/strings";
 import type { DecisionInfo, MissionInfo } from "../hub/types";
@@ -147,6 +147,8 @@ function DecisionSection() {
 
 
 /** 群聊列表只保留决策与折叠清理入口——工单执行信息由时间线锚卡呈现（openMission 滚动定位） */
+import { extractMissionBlocks } from "../../../hub/src/mission-materializer";
+
 export function MissionPanel() {
   return <><DecisionSection /><MissionCleanupSection /></>;
 }
@@ -162,21 +164,12 @@ interface MissionDraft {
   maxAutoRetries?: unknown;
 }
 
-const MISSION_DRAFT_RE = /```mission\s*([\s\S]*?)```/g;
-
-function draftsFrom(text: string): MissionDraft[] {
-  const out: MissionDraft[] = [];
-  for (const m of text.matchAll(MISSION_DRAFT_RE)) {
-    try {
-      const j = JSON.parse(m[1].trim());
-      if (j && typeof j === "object" && !Array.isArray(j)) out.push(j as MissionDraft);
-    } catch { /* 非 JSON 跳过 */ }
-  }
-  return out;
-}
-
-export function hasMissionDraft(text: string): boolean {
-  return draftsFrom(text).length > 0;
+/** 提取语义事实源在 hub——双端逐字节同构（CommonMark 围栏宽度/嵌套不提取/malformed
+ *  消耗编号槽位/EOF 隐式闭合），由 hub mission-draft-parity 契约测试钉死。 */
+function draftsFrom(text: string): { index: number; draft: MissionDraft }[] {
+  return extractMissionBlocks(text)
+    .filter((b) => b.json && typeof b.json === "object" && !Array.isArray(b.json))
+    .map((b) => ({ index: b.index, draft: b.json as MissionDraft }));
 }
 
 const listValues = (v: unknown): string[] =>
@@ -184,95 +177,61 @@ const listValues = (v: unknown): string[] =>
     .map((x) => x.trim())
     .filter(Boolean);
 
-export function MissionDraftCards({ text, sourceId, actionable = true, at }: { text: string; sourceId?: string; actionable?: boolean; at?: number }) {
+export function MissionDraftCards({ text, sourceId }: { text: string; sourceId?: string }) {
   const store = useHubStore();
   const S = stringsFor(store.lang);
   const room = store.currentRoom;
   const session = store.currentSession;
   const drafts = useMemo(() => draftsFrom(text), [text]);
   if (drafts.length === 0 || (!room && !session)) return null;
-  return <>{drafts.map((d, i) => <MissionDraftCard key={i} draft={d} room={room ?? undefined} sessionId={session?.sessionId} sourceId={sourceId ? `${sourceId}:${i}` : undefined} actionable={actionable} at={at} S={S} />)}</>;
+  return <>{drafts.map(({ index, draft }) => <MissionDraftCard key={index} draft={draft} room={room ?? undefined} sessionId={session?.sessionId} sourceId={sourceId ? `${sourceId}:${index}` : undefined} S={S} />)}</>;
 }
 
-function MissionDraftCard({ draft, room, sessionId, sourceId, actionable = true, at, S }: { draft: MissionDraft; room?: { roomId: string; members: [string, string][] }; sessionId?: string; sourceId?: string; actionable?: boolean; at?: number; S: Strings }) {
+function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: MissionDraft; room?: { roomId: string; members: [string, string][] }; sessionId?: string; sourceId?: string; S: Strings }) {
   const store = useHubStore();
-  const roomId = room?.roomId;
   const goal = typeof draft.goal === "string" ? draft.goal.trim() : "";
   const acceptanceCriteria = useMemo(() => listValues(draft.acceptanceCriteria), [draft]);
   const scope = typeof draft.scope === "string" ? draft.scope.trim() : "";
   const constraints = useMemo(() => listValues(draft.constraints), [draft]);
   const ownerRaw = typeof draft.owner === "string" ? draft.owner.trim() : "";
-  // 会话场景（room 缺省）：owner 恒为当前会话；房场景按成员名匹配
-  const ownerSessionId = room
-    ? room.members.find((m) => m[0] === ownerRaw || m[1] === ownerRaw)?.[0]
-    : sessionId;
   const retries = typeof draft.maxAutoRetries === "number" ? Math.min(Math.max(draft.maxAutoRetries, 0), 3) : 0;
-  const valid = goal !== "" && acceptanceCriteria.length > 0;
-  const now = Date.now();
-  const freshDraft = typeof at === "number" && at <= now + 60_000 && now - at <= 5 * 60_000;
-  const staleDraft = !actionable || store.historySearchContext || !freshDraft;
-  const roomActiveMission = room
-    ? store.missions.find((m) => m.roomId === room.roomId && m.status === "active")
-    : undefined;
-  const boundActiveMission = !room && sessionId
-    ? store.missions.find((m) => m.boundSessionId === sessionId && m.status === "active")
-    : undefined;
+  const [expanded, setExpanded] = useState(false);
+  // 缺必填项不渲染（空模板/畸形草稿无视觉残留——hub 已落 system 条目如实说明，不重复展示）
+  if (goal === "" || acceptanceCriteria.length === 0) return null;
+  // 合同展示卡（纯展示）：hub materializer 在条目定稿时创建即启动，occupied/malformed 落
+  // 时间线 system 条目说明。sourceId（history:<rowId>:<i>）与 hub 确定性键同构，命中即直链工单卡。
   const sourceMission = sourceId ? store.missions.find((m) => m.sourceId === sourceId) : undefined;
-  const blockingMission = roomActiveMission ?? boundActiveMission;
-  const [createdMission, setCreatedMission] = useState<MissionInfo | null>(null);
-  const [createFailed, setCreateFailed] = useState(false);
-  const attemptedRef = useRef(false);
-
-  useEffect(() => {
-    if (
-      attemptedRef.current || !valid || staleDraft || !sourceId || sourceMission || createdMission ||
-      !store.missionChecked || store.missionLoading || (!roomId && !sessionId)
-    ) return;
-    attemptedRef.current = true;
-    if (blockingMission) return;
-    let cancelled = false;
-    const input = {
-      goal,
-      acceptanceCriteria,
-      scope,
-      constraints,
-      ownerSessionId,
-      maxAutoRetries: retries,
-      sourceId,
-    };
-    const request = roomId
-      ? store.createMission({ ...input, roomId })
-      : store.promoteMission({ ...input, sessionId: sessionId! });
-    void request.then((m) => {
-      if (cancelled) return;
-      if (m) setCreatedMission(m);
-      else setCreateFailed(true);
-    }).catch(() => { if (!cancelled) setCreateFailed(true); });
-    return () => { cancelled = true; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [valid, staleDraft, sourceMission?.id, blockingMission?.id, createdMission?.id, store.missionChecked, store.missionLoading, roomId, sessionId, sourceId]);
-
-  if (!valid) return null;
-  const createdLive = createdMission ? store.missions.find((m) => m.id === createdMission.id) ?? createdMission : null;
-  const mission = createdLive ?? sourceMission ?? null;
-  const visibleMission = mission ?? blockingMission ?? null;
-  const statusText = mission
-    ? mission.status === "draft"
-      ? S.missionAutoFailed
-      : sourceMission || createdMission?.alreadyExists
-        ? S.missionAlreadyExists
-        : S.missionAutoStarted
-    : staleDraft
-      ? S.missionDraftStale
-      : blockingMission
+  // 已持久化但未物化且房/会话占用中：如实指向占用工单（hub 亦落 system 条目说明）
+  const occupied = !sourceMission && sourceId
+    ? room
+      ? store.missions.find((m) => m.roomId === room.roomId && m.status === "active")
+      : store.missions.find((m) => m.boundSessionId === sessionId && m.status === "active")
+    : undefined;
+  const visibleMission = sourceMission ?? occupied ?? null;
+  const statusText = sourceMission
+    ? sourceMission.status === "draft" ? S.missionAutoFailed : S.missionAutoStarted
+    : !sourceId
+      ? S.missionAutoCreating
+      : occupied
         ? S.missionDraftRoomActive
-        : createFailed
-          ? S.missionAutoFailed
-          : S.missionAutoCreating;
+        : S.missionAutoFailed;
   return (
     <div className="mission-draft-card">
       <div className="nav-sub">{S.missionAutoCard}</div>
       <div className="flow-card-goal">{goal}</div>
+      <div className="mission-draft-actions">
+        <button className="secondary" onClick={() => setExpanded(!expanded)}>{expanded ? S.missionCollapse : S.missionExpand}</button>
+      </div>
+      {expanded && (
+        <div className="nav-sub">
+          {S.missionCriteriaShort}：
+          {acceptanceCriteria.map((c, i) => <div key={i}>· {c}</div>)}
+          {scope !== "" && <div>{S.missionScope}：{scope}</div>}
+          {constraints.length > 0 && <div>{S.missionConstraints}：{constraints.join("；")}</div>}
+          <div>{S.missionOwner}：{ownerRaw || S.missionOwnerAuto}</div>
+          <div>{S.missionAutoRetries}：{retries}</div>
+        </div>
+      )}
       <div className="mission-draft-actions">
         <span className="nav-sub">
           {visibleMission ? `${missionStatusLabel(S, visibleMission.status)} · ` : ""}{statusText}

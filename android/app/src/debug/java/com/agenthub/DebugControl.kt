@@ -6,7 +6,10 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.content.FileProvider
 import java.io.File
+import androidx.lifecycle.viewModelScope
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
@@ -284,11 +287,23 @@ class DebugControl : BroadcastReceiver() {
                 if (goal.isBlank() || criteria.isEmpty() || room == null) {
                     Log.w(TAG, """{"error":"create_mission_bad_params","roomId":"$rid","goal":"${goal.take(40)}","criteria":${criteria.size}}"""); return
                 }
-                vm.createMission(room.roomId, goal, criteria, scope, emptyList(), null, 0) { m ->
-                    log(buildJsonObject {
-                        if (m != null) { put("created", m.id); put("goal", m.goal.take(60)) }
-                        else put("error", "create_failed")
-                    })
+                // 客户端不再有物化/创建 RPC 封装（草稿物化已移交 hub）——直连 mission.create 调试入口
+                vm.viewModelScope.launch {
+                    runCatching {
+                        vm.hubCall("mission.create", buildJsonObject {
+                            put("start", true)
+                            put("roomId", room.roomId)
+                            put("goal", goal)
+                            put("acceptanceCriteria", kotlinx.serialization.json.JsonArray(criteria.map { JsonPrimitive(it) }))
+                            put("scope", scope)
+                        })
+                    }.onSuccess { result ->
+                        vm.refreshMissions()
+                        log(buildJsonObject {
+                            put("created", result["mission"]?.jsonObject?.get("id")?.jsonPrimitive?.contentOrNull ?: "?")
+                            put("goal", goal.take(60))
+                        })
+                    }.onFailure { log(buildJsonObject { put("error", "create_failed") }) }
                 }
             }
             else -> Log.w(TAG, """{"error":"unknown_op","op":"$op"}""")

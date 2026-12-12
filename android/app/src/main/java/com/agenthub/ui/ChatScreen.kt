@@ -2517,19 +2517,12 @@ private fun MessageBlock(
                 }
             }
             // 行级 content 门控：一条逻辑消息拆多行时仅含围栏的拆分行渲染卡，杜绝分块重复卡
-            if (!item.isUser && item.content.contains("```mission")) {
-                // latest-draft actionable：仅最新一条含草稿的助手消息可物化；更早草稿渲染 stale 卡如实标注
-                // originalId 消息级比较：拆分行共享 originalId，可物化消息的围栏行 actionable=true
-                val latestMissionDraftOriginalId = remember(vm.chatListItems.value) {
-                    vm.chatListItems.value.lastOrNull {
-                        it is ChatListItem.Message && !it.isUser && it.text.contains("```mission") && parseMissionDrafts(it.text).isNotEmpty()
-                    }?.originalId
-                }
+            // 卡片纯展示合同+关联工单状态；物化由 hub 在条目定稿时执行（mission-materializer）
+            // ignoreCase 与提取器 missionInfoRe 对齐——门控必须是提取语义的超集
+            if (!item.isUser && item.content.contains("```mission", ignoreCase = true)) {
                 MissionDraftCards(
                     item.text, vm,
                     item.originalId.takeIf { it < 0 }?.let { "history:${-it}" },
-                    at = item.at,
-                    actionable = item.originalId == latestMissionDraftOriginalId,
                 )
             }
             if (item.isLast && item.usage != null) {

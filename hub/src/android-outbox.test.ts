@@ -7,15 +7,16 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-test("Android MissionDraftCards 仅在非用户草稿块渲染一次且带 latest actionable", () => {
+test("Android MissionDraftCards 仅在非用户草稿块渲染一次（纯展示，物化移交 hub）", () => {
   const ui = fs.readFileSync(path.join(root, "android/app/src/main/java/com/agenthub/ui/ChatScreen.kt"), "utf8");
   const start = ui.indexOf("MissionDraftCards(");
   assert.ok(start > 0, "MissionDraftCards 调用点存在");
   const before = ui.slice(Math.max(0, start - 900), start);
   assert.match(before, /if \(!item\.isUser && item\.content\.contains/, "须以非用户+行级 content 草稿块守卫（分块去重）");
-  assert.match(before, /latestMissionDraftOriginalId/, "须计算最新草稿锚");
+  assert.doesNotMatch(before, /latestMissionDraftOriginalId/, "客户端不再计算最新草稿锚（物化移交 hub）");
   const call = ui.slice(start, start + 480);
-  assert.match(call, /actionable = item\.originalId == latestMissionDraftOriginalId/, "须按 originalId 消息级传递 actionable");
+  assert.doesNotMatch(call, /actionable/, "不再传 actionable 物化参数");
+  assert.match(call, /history:/, "保留 history 行号 sourceId 关联 hub 物化工单");
   const count = (ui.match(/MissionDraftCards\(\s*item\.text/g) || []).length;
   assert.equal(count, 1, "每个 MessageBlock 只允许一处调用");
 });
@@ -181,7 +182,6 @@ internal class TimelineBridge {
     var historyViewSeq = 0L
     var historyHasMore = false
     var anchorScopeKey: String? = null
-    var pendingAnchorKey: String? = null
     val historyPageCursors = mutableMapOf<String, Pair<Long, Long>>()
     val historyMoreCache = mutableMapOf<String, Boolean>()
     fun scopeKey(): String? = liveScope
@@ -421,7 +421,6 @@ internal class BridgeHub {
 internal class NativeBridge {
     val viewModelScope = CoroutineScope(SupervisorJob() + Dispatchers.Unconfined)
     var anchorScopeKey: String? = null
-    var pendingAnchorKey: String? = null
     var liveScope = "room:r1"
     var historyHasMore = true
     var historyViewSeq = 0L

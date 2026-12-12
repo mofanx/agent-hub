@@ -367,8 +367,6 @@ interface Actions {
   clearTaskLogs(): Promise<void>;
 
   refreshMissions(retry?: boolean): Promise<void>;
-  createMission(input: MissionCreateInput): Promise<MissionInfo | null>;
-  promoteMission(input: { sessionId: string } & Omit<MissionCreateInput, "roomId">): Promise<MissionInfo | null>;
   /** 会话升级为目标：已绑活跃工单提示去重；否则挂起起草标记并发起草 prompt */
   promoteToMission(): void;
   startMission(id: string): Promise<void>;
@@ -5543,66 +5541,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    createMission: async (input: MissionCreateInput) => {
-      const client = get().client;
-      if (!client || !client.isConnected) return null;
-      try {
-        const resp = await client.call("mission.create", {
-          roomId: input.roomId,
-          goal: input.goal,
-          acceptanceCriteria: input.acceptanceCriteria,
-          scope: input.scope,
-          constraints: input.constraints,
-          maxAutoRetries: input.maxAutoRetries,
-          sourceId: input.sourceId,
-          start: input.start,
-          ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
-        });
-        if (get().client !== client) return null;
-        const rawMission = (resp.mission as Record<string, unknown>) ?? {};
-        const mission = parseMission({ ...rawMission, alreadyExists: resp.alreadyExists === true || rawMission.alreadyExists === true });
-        set({ missions: upsertMission(get().missions, mission), missionError: null });
-        return mission;
-      } catch (e) {
-        if (get().client === client) set({ missionError: String(e) });
-        return null;
-      }
-    },
-
-    promoteMission: async (input) => {
-      const client = get().client;
-      if (!client || !client.isConnected) return null;
-      try {
-        const resp = await client.call("mission.promote", {
-          sessionId: input.sessionId,
-          goal: input.goal,
-          acceptanceCriteria: input.acceptanceCriteria,
-          scope: input.scope,
-          constraints: input.constraints,
-          maxAutoRetries: input.maxAutoRetries,
-          sourceId: input.sourceId,
-          start: input.start,
-          ...(input.ownerSessionId ? { ownerSessionId: input.ownerSessionId } : {}),
-        });
-        if (get().client !== client) return null;
-        const rawMission = (resp.mission as Record<string, unknown>) ?? {};
-        const mission = parseMission({ ...rawMission, alreadyExists: resp.alreadyExists === true || rawMission.alreadyExists === true });
-        set({ missions: upsertMission(get().missions, mission), missionError: null });
-        // promote 建了绑定房——补拉 room.list，避免新房要等下一次全量刷新
-        void client.call("room.list", {}, 30000).then((rl) => {
-          if (get().client !== client) return;
-          const list = (((rl as Record<string, unknown>).rooms as unknown[]) ?? []).map((it) =>
-            parseRoom(it as Record<string, unknown>),
-          );
-          const cur = get().currentRoom;
-          set({ rooms: list, ...(cur ? { currentRoom: list.find((r) => r.roomId === cur.roomId) ?? cur } : {}) });
-        }).catch(() => {});
-        return mission;
-      } catch (e) {
-        if (get().client === client) set({ missionError: String(e) });
-        return null;
-      }
-    },
 
     promoteToMission: () => {
       const sess = get().currentSession;

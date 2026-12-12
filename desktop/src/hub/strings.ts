@@ -731,7 +731,8 @@ export interface Strings {
   missionFilterClosed: string;
   missionNew: string;
   missionDraftRoomActive: string;
-  missionDraftStale: string;
+  missionExpand: string;
+  missionCollapse: string;
   missionAlreadyExists: string;
   missionCleanupTitle: string;
   missionClose: string;
@@ -1497,7 +1498,7 @@ const zh: Strings = {
   missionNativeReasons: { "native-goal-reconnect": "等待重连同步目标状态", "native-goal-replaced": "后端目标已被其他操作替换", "native-goal-cleared": "后端目标已清除，请确认执行结果", "native-goal-paused": "后端目标已暂停", "native-goal-blocked": "后端目标需要协助", "native-goal-limited": "后端目标已达到限额", "native-goal-error": "后端执行异常，需要处理", "native-goal-start-failed": "原生目标启动失败，未降级重跑" },
   missionCriteria: "验收标准（每行一条）",
   missionScope: "范围",
-  missionConstraints: "禁止事项（每行一条）",
+  missionConstraints: "约束",
   missionStart: "启动",
   missionStop: "停止",
   missionStartConfirm: "确认启动该目标工作单？请核对目标、验收标准与范围，启动后将按房间现有协作模式派发执行。",
@@ -1529,7 +1530,7 @@ const zh: Strings = {
   missionDrivenTag: "工单驱动",
   missionOpenTitle: "查看进度/证据",
   missionAutoCard: "目标工单（自动执行）",
-  missionAutoCreating: "正在创建；创建后会自动开始执行…",
+  missionAutoCreating: "回复定稿后将自动创建并启动执行…",
   missionAutoStarted: "已创建并自动开始执行；可随时停止或补充",
   missionAutoFailed: "自动创建或启动失败；请查看时间线详情",
   missionCriteriaShort: "验收标准",
@@ -1539,7 +1540,8 @@ const zh: Strings = {
   missionFilterClosed: "已结束",
   missionNew: "新建目标",
   missionDraftRoomActive: "当前已有进行中的工单；此草稿未重复创建，可查看或停止当前执行",
-  missionDraftStale: "这是历史草稿，不会自动创建；请以最新草稿为准",
+  missionExpand: "展开",
+  missionCollapse: "收起",
   missionAlreadyExists: "已存在相同合同的工单；已定位到现有执行",
   missionCleanupTitle: "工单清理",
   missionClose: "关闭",
@@ -2305,7 +2307,7 @@ const en: Strings = {
   missionNativeReasons: { "native-goal-reconnect": "Awaiting goal state after reconnect", "native-goal-replaced": "The backend goal was replaced outside this mission", "native-goal-cleared": "Backend goal cleared; confirm the execution outcome", "native-goal-paused": "Backend goal paused", "native-goal-blocked": "Backend goal needs assistance", "native-goal-limited": "Backend goal reached its budget limit", "native-goal-error": "Backend execution needs attention", "native-goal-start-failed": "Native goal start failed; no prompt fallback was launched" },
   missionCriteria: "Acceptance criteria (one per line)",
   missionScope: "Scope",
-  missionConstraints: "Constraints (one per line)",
+  missionConstraints: "Constraints",
   missionStart: "Start",
   missionStop: "Stop",
   missionStartConfirm: "Start this mission? Review the goal, acceptance criteria and scope — it will be dispatched using the room's existing collaboration mode.",
@@ -2337,7 +2339,7 @@ const en: Strings = {
   missionDrivenTag: "Mission-driven",
   missionOpenTitle: "View progress/evidence",
   missionAutoCard: "Goal mission (auto-run)",
-  missionAutoCreating: "Creating; execution will start automatically…",
+  missionAutoCreating: "Will be created and started automatically once the reply is finalized…",
   missionAutoStarted: "Created and started automatically; you can stop or supplement it anytime",
   missionAutoFailed: "Automatic creation or start failed; see the timeline for details",
   missionCriteriaShort: "Acceptance criteria",
@@ -2347,7 +2349,8 @@ const en: Strings = {
   missionFilterClosed: "Closed",
   missionNew: "New mission",
   missionDraftRoomActive: "A mission is already running; this draft was not duplicated. View or stop the current run.",
-  missionDraftStale: "This is an older draft and will not be created automatically; use the latest draft.",
+  missionExpand: "Expand",
+  missionCollapse: "Collapse",
   missionAlreadyExists: "A mission with the same contract already exists; the existing run is linked.",
   missionCleanupTitle: "Mission cleanup",
   missionClose: "Close",
