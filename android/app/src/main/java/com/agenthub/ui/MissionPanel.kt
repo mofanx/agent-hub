@@ -272,9 +272,9 @@ fun PendingDecisionSection(vm: ChatViewModel, S: Strings) {
 /** 块编号→JSON 对：index 含 malformed 占位槽位（与 hub sourceId 确定性一致） */
 data class MissionBlock(val index: Int, val raw: String, val json: kotlinx.serialization.json.JsonObject?)
 
-// (?U)=UNICODE_CHARACTER_CLASS：Java \s 默认仅 ASCII，JS \s 含 Unicode 空白——对齐 TS 对拍语义
-private val fenceCloseRe = Regex("(?U)^\\s{0,3}(`+)\\s*$")
-private val fenceOpenRe = Regex("(?U)^\\s{0,3}(`{3,})(.*)$")
+private const val jsWhitespace = "[\\p{Z}\\t-\\r\\uFEFF]"
+private val fenceCloseRe = Regex("^${jsWhitespace}{0,3}(`+)${jsWhitespace}*$")
+private val fenceOpenRe = Regex("^${jsWhitespace}{0,3}(`{3,})(.*)$")
 private val missionInfoRe = Regex("^mission\\s*$", RegexOption.IGNORE_CASE)
 
 /** 行扫描提取顶层 ```mission 围栏块——与 hub/src/mission-materializer.ts 的

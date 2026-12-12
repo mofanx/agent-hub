@@ -33,6 +33,7 @@ const corpus: [string, string][] = [
   ["多块顺序编号", "```mission\n{\"goal\":\"a\"}\n```\n说话\n```mission\n{\"goal\":\"b\"}\n```"],
   ["CRLF 行尾", "```mission\r\n{\"goal\":\"g\"}\r\n```\r\n"],
   ["缩进围栏（≤3 空格）", "  ```mission\n{\"goal\":\"g\"}\n  ```"],
+  ["Unicode 空白开闭围栏", "\uFEFF\u3000```mission\n{\"goal\":\"g\"}\n\u00A0```\u3000\noutside"],
   ["四空格缩进不算围栏", "    ```mission\n{\"goal\":\"g\"}\n    ```"],
   ["EOF 未闭合隐式提取", "```mission\n{\"goal\":\"g\"}"],
   ["行内非规范不算块", "```mission {\"goal\":\"x\"}\n```"],
