@@ -77,18 +77,49 @@ function makeFixture(mode: string) {
 }
 
 describe("mission-integration", () => {
-  it("无标记旧 active flow：start 门控不拦，dispatch 占用失败回滚 draft 可重试（f1）", async () => {
+  it("无 missionId 的普通 active flow 不阻塞工单：接管房间并启动自有 flow", async () => {
     const fx = makeFixture("parallel");
     await fx.roomModes.handle(fx.room, "旧并行任务", {});
     const flowBefore = fx.roomModes.getFlow(fx.room.roomId);
-    const promptsBefore = fx.mockPrompts.length;
+    assert.equal(flowBefore?.missionId, undefined);
     const m = fx.mk("MISSION_GOAL");
-    // f1 语义：外来/残余 active flow 不再阻塞 start 门控；dispatch 层归属保护仍拒占，
-    // 但工单回滚 draft 可重试而非销毁（残余 flow 清理后可再起）
-    await assert.rejects(() => fx.mission.start(m.id), /active flow/);
-    assert.equal(fx.mission.get(m.id)!.status, "draft", "占用失败回滚 draft 可重试");
-    assert.equal(fx.roomModes.getFlow(fx.room.roomId)?.flowId, flowBefore?.flowId);
-    assert.equal(fx.mockPrompts.length, promptsBefore, "不得派发进他人 flow");
+    const started = await fx.mission.start(m.id);
+    assert.equal(started.status, "active");
+    const flowAfter = fx.roomModes.getFlow(fx.room.roomId);
+    assert.equal(flowAfter?.missionId, m.id, "新 flow 必须归属本工单");
+    assert.notEqual(flowAfter?.flowId, flowBefore?.flowId, "不得复用/吞并普通编排 flow");
+    assert.equal(started.flowId, flowAfter?.flowId);
+    fx.store.close();
+  });
+
+  it("普通 conductor active flow 同样不阻塞工单：取消旧编排并绑定新自有 flow", async () => {
+    const fx = makeFixture("conductor");
+    await fx.roomModes.handle(fx.room, "旧 conductor 任务", {});
+    const flowBefore = fx.roomModes.getFlow(fx.room.roomId);
+    assert.equal(flowBefore?.missionId, undefined);
+    const m = fx.mk("MISSION_CONDUCTOR_GOAL");
+    const started = await fx.mission.start(m.id);
+    assert.equal(started.status, "active");
+    const flowAfter = fx.roomModes.getFlow(fx.room.roomId);
+    assert.equal(flowAfter?.missionId, m.id);
+    assert.notEqual(flowAfter?.flowId, flowBefore?.flowId);
+    assert.equal(started.flowId, flowAfter?.flowId);
+    fx.store.close();
+  });
+
+  it("其他工单所属 active flow 仍拒绝启动：回滚 draft 且保留可见错误", async () => {
+    const fx = makeFixture("parallel");
+    await fx.roomModes.handle(fx.room, "其他工单编排", { missionId: "ms_other" });
+    const flowBefore = fx.roomModes.getFlow(fx.room.roomId);
+    const promptsBefore = fx.mockPrompts.length;
+    fx.busy.clear();
+    const m = fx.mk("MISSION_GOAL");
+    await assert.rejects(() => fx.mission.start(m.id), /active flow of mission ms_other/);
+    const cur = fx.mission.get(m.id)!;
+    assert.equal(cur.status, "draft", "真冲突回滚 draft 可重试");
+    assert.match(cur.error ?? "", /occupied by an active flow of mission ms_other/, "错误必须留在工单上对用户可见");
+    assert.equal(fx.roomModes.getFlow(fx.room.roomId)?.flowId, flowBefore?.flowId, "不得取消/覆盖其他工单 flow");
+    assert.equal(fx.mockPrompts.length, promptsBefore, "不得向其他工单 flow 派发");
     fx.store.close();
   });
 

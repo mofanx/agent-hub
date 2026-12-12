@@ -1590,12 +1590,12 @@ export class RoomModeManager {
       return this.handleMention(room, text, mergedOptions);
     }
 
-    // g1①僵尸 flow 收割：mission 派发遇外来 flow 时，若房内无任何成员在执行（busy），
-    // 该 flow 是编排已死/掉线的残余——收割后按无 flow 正常派发；确有成员在执行才走归属保护
+    // g1①僵尸 flow 收割：仅限无归属普通编排；其他 mission 拥有的 flow 即使暂无 busy
+    // 也可能是等待输入/重试中的真实占用，必须交给归属保护显式拒绝，不能当残余清掉。
     const missionDispatchId = options?.missionId;
     if (missionDispatchId && this.hasActiveFlow(room.roomId)) {
       const f = this.getFlow(room.roomId);
-      if (f?.missionId !== missionDispatchId &&
+      if (f?.missionId !== missionDispatchId && flowOwnerOf(f) === undefined &&
           !room.members.some((mem) => this.agent.isBusy(mem.sessionId))) {
         await this.cancelActive(room.roomId, "清理无活跃成员的残余 flow");
         this.emitFlowUpdate(room.roomId);
@@ -1603,43 +1603,41 @@ export class RoomModeManager {
     }
     // 活跃流程中的新消息默认视为补充/答复，不再取消编排；显式取消词或 /stop 除外
     if (this.hasActiveFlow(room.roomId)) {
-      // 归属预检：mission 派发遇任何非本 mission 的活跃 flow（含无标记）→ 显式失败；
-      // 既不 absorb 吞掉契约，也不走 cancelActive 误杀他人流程。
-      // mission 契约文本不识别取消词——否则「取消某功能」类 goal 会误杀在跑的 flow
+      // mission 启动不是补充：真占用只认其他 missionId；普通/残留 flow 按新指令重置，
+      // 契约文本绝不走 absorb，避免被吞成旧流程补充。
       const mid = options?.missionId;
       if (mid) {
         const owner = this.foreignFlowOwner(room.roomId, mid);
         if (owner !== undefined) {
           throw new Error(`room ${room.roomId} occupied by an active flow of mission ${owner}`);
         }
-        if (this.getFlow(room.roomId)?.missionId !== mid) {
-          throw new Error(`room ${room.roomId} occupied by an active flow not owned by mission ${mid}`);
+        await this.cancelActive(room.roomId, "收到目标工单，当前流程已重置");
+      } else {
+        if (CANCEL_TEXT.test(text.trim()) && !helpAnswerIntent(text, options?.params)) {
+          await this.cancelActive(room.roomId, "用户取消当前流程");
+          this.emitFlowUpdate(room.roomId);
+          return { sent: [], mentioned: [], skipped: [] };
         }
+        if (executionContinuation(text, true) && this.rooms.route(room.roomId, text).mentioned.length === 0 &&
+            !Array.isArray(options?.params?.targets) && this.conductor.continueFlow(room.roomId, text, () => {
+              this.conductor.addAttachments(room.roomId, options?.content?.filter((b) => b.type !== "text") ?? []);
+              this.renewBudgetIfStopped(room.roomId);
+            })) {
+          this.setSubMode(room.roomId, "conductor", room.conductorId, undefined);
+          this.excuseRoomTurns(room.roomId);
+          this.emitFlowUpdate(room.roomId);
+          return { sent: [], mentioned: [], skipped: [] };
+        }
+        const absorbed = this.absorbActiveMessage(room, text, options);
+        if (absorbed) {
+          // 消息已被流程吸收（supplement/extras/答复/决策上下文），在途回合
+          // 输入未变——推进 stale 游标豁免作废重跑，避免同 prompt 白跑一轮
+          this.excuseRoomTurns(room.roomId);
+          this.emitFlowUpdate(room.roomId);
+          return { sent: absorbed, mentioned: [], skipped: [] };
+        }
+        await this.cancelActive(room.roomId, "收到新消息，当前流程已取消");
       }
-      if (!mid && CANCEL_TEXT.test(text.trim()) && !helpAnswerIntent(text, options?.params)) {
-        await this.cancelActive(room.roomId, "用户取消当前流程");
-        this.emitFlowUpdate(room.roomId);
-        return { sent: [], mentioned: [], skipped: [] };
-      }
-      if (!mid && executionContinuation(text, true) && this.rooms.route(room.roomId, text).mentioned.length === 0 &&
-          !Array.isArray(options?.params?.targets) && this.conductor.continueFlow(room.roomId, text, () => {
-            this.conductor.addAttachments(room.roomId, options?.content?.filter((b) => b.type !== "text") ?? []);
-            this.renewBudgetIfStopped(room.roomId);
-          })) {
-        this.setSubMode(room.roomId, "conductor", room.conductorId, undefined);
-        this.excuseRoomTurns(room.roomId);
-        this.emitFlowUpdate(room.roomId);
-        return { sent: [], mentioned: [], skipped: [] };
-      }
-      const absorbed = this.absorbActiveMessage(room, text, options);
-      if (absorbed) {
-        // 消息已被流程吸收（supplement/extras/答复/决策上下文），在途回合
-        // 输入未变——推进 stale 游标豁免作废重跑，避免同 prompt 白跑一轮
-        this.excuseRoomTurns(room.roomId);
-        this.emitFlowUpdate(room.roomId);
-        return { sent: absorbed, mentioned: [], skipped: [] };
-      }
-      await this.cancelActive(room.roomId, "收到新消息，当前流程已取消");
     }
 
     const previous = this.getFlow(room.roomId);
