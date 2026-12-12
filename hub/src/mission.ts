@@ -112,7 +112,6 @@ const META_KEY = "missions.v1";
 const SOURCES_KEY = "missions.sources.v1";
 /** 损坏数据隔离键：blob 级写原文、记录级写坏条目 JSON 数组 */
 const CORRUPT_KEY = "missions.v1.corrupt";
-const OUTPUT_CAP = 4000;
 /** 迁移表：仅这些 flow phase 视为仍在活跃执行；未识别 phase 不动 status */
 const RUNNING_PHASES: ReadonlySet<string> = new Set([
   "planning",
@@ -1293,11 +1292,10 @@ function summarizeFlow(flow: FlowView): string {
   const lines = flow.tasks.map((t) => {
     const name = t.name ?? t.id ?? "";
     const status = t.status ?? "";
-    const out = t.output ? ` ${t.output.slice(0, 200)}` : "";
+    const out = t.output ? ` ${t.output}` : "";
     return `${name} [${status}]${out}`;
   });
-  const text = lines.join("\n").trim();
-  return text.length > OUTPUT_CAP ? `${text.slice(0, OUTPUT_CAP)}…` : text;
+  return lines.join("\n").trim();
 }
 
 /** m.output 单写者语义：仅 summarizeFlow（flow done）写终态交付摘要 */

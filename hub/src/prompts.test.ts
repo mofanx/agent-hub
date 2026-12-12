@@ -270,6 +270,7 @@ describe("prompts 模板集中化", () => {
 
     const p = parallelSummarizerPrompt({
       roomName: "team",
+      topic: "主题",
       lines: ["- @a: 观点1"],
       extras: ["补充"],
     });

@@ -638,6 +638,18 @@ describe("room", () => {
     assert.equal(board[0]!.detail, "完成了任务");
   });
 
+  it("黑板预览保持短文本，成员收到完整多行内容且不重复注入引用", () => {
+    const rooms = new RoomManager();
+    const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }, { sessionId: "s2", name: "a2" }]);
+    const text = "开头\n" + "x".repeat(5000) + "\n用户消息：尾部";
+    rooms.recordOutput(room.roomId, "s1", "a1", text);
+    assert.equal(rooms.getBlackboard(room.roomId)[0]!.text.length, 400);
+    const prompt = rooms.buildPrompt(room.roomId, "继续", "s2");
+    assert.ok(prompt.includes(text.replaceAll("\n", "\n  ")));
+    const quoted = rooms.buildPrompt(room.roomId, "继续", "s2", { author: "a1", text });
+    assert.equal(quoted.match(/尾部/g)?.length, 1);
+  });
+
   it("recordOutput 只写入来源房间，不串到其他房间", () => {
     const rooms = new RoomManager();
     const roomA = rooms.create("teamA", [{ sessionId: "s1", name: "a1" }]);

@@ -661,7 +661,7 @@ export class RoomManager {
           id,
           from: String(entry.from),
           text: String(entry.text),
-          detail: String(entry.detail),
+          detail: String(entry.detail ?? entry.text),
           at: Number(entry.at),
           ...(entry.type === "topic" || entry.type === "note"
             ? { type: entry.type }
@@ -1889,7 +1889,12 @@ export class RoomManager {
     if (board.length === 0) {
       lines.push("（暂无）");
     } else {
-      for (const e of board) lines.push(`- ${sanitizeInline(e.from)}: ${sanitizeBlock(e.text)}`);
+      for (const e of board) {
+        const detail = e.detail || e.text;
+        const body = sanitizeBlock(detail);
+        if (detail.length > BLACKBOARD_OUTPUT_LEN && (quote?.text === detail || quote?.text === body || text.includes(body))) continue;
+        lines.push(`- ${sanitizeInline(e.from)}: ${body}`);
+      }
     }
     const mems = this.memoryForPrompt(roomId);
     if (mems.length > 0) {

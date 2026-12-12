@@ -481,9 +481,10 @@ describe("m.output 单写者", () => {
     const cur = h.manager.get(m.id)!;
     // flow 未 done 时 output 不被片段写入
     assert.equal(cur.output?.includes("mid-run") ?? false, false);
-    pushFlow(h, "done", [{ id: "t1", name: "coder", status: "done", output: "shipped" }]);
+    const output = "x".repeat(4590) + "shipped";
+    pushFlow(h, "done", [{ id: "t1", name: "coder", status: "done", output }]);
     const done = h.manager.get(m.id)!;
-    assert.ok(done.output?.includes("shipped"), "done 后 output 由 summarizeFlow 写入任务摘要");
+    assert.ok(done.output?.includes(output), "终态交付保留完整任务输出");
   });
 });
 

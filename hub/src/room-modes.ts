@@ -1644,13 +1644,8 @@ export class RoomModeManager {
 
     const previous = this.getFlow(room.roomId);
     if (!options?.missionId && executionContinuation(text) && previous?.phase === "done") {
-      const parallel = this.parallelFlows.get(room.roomId);
-      const pipeline = this.pipelineFlows.get(room.roomId);
-      const outputs = parallel?.done
-        ? Object.fromEntries([...parallel.results].map(([sid, output]) => [sid, output.slice(0, 2000)]))
-        : pipeline?.done ? pipeline.outputs.map((output) => output.slice(0, 2000)) : undefined;
       mergedOptions.note = [mergedOptions.note,
-        `上一轮目标与对话结果（仅供规划，不替代本轮执行证据；不要重复已完成动作，也不代表用户已验收）：\n${JSON.stringify({ previous, outputs })}`,
+        `上一轮目标与对话结果（仅供规划，不替代本轮执行证据；不要重复已完成动作，也不代表用户已验收）：\n${JSON.stringify({ previous })}`,
       ].filter(Boolean).join("\n\n");
     }
     this.conductor.clearCompleted(room.roomId);
@@ -2655,10 +2650,10 @@ export class RoomModeManager {
       return;
     }
     const lines = [...flow.results.entries()].map(([sid, out]) => {
-      return `- @${this.nameFor(roomId, sid)} [roomId=${roomId} sessionId=${sid} flowId=${flow.id} outputLen=${out.length}]: ${out.trim().replace(/\s+/g, " ").slice(0, 400)}`;
+      return `- @${this.nameFor(roomId, sid)} [roomId=${roomId} sessionId=${sid} flowId=${flow.id} outputLen=${out.length}]: ${out}`;
     });
-    const promptText = parallelSummarizerPrompt({ roomName: room.name, lines, extras: flow.extras });
-    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
+    const promptText = parallelSummarizerPrompt({ roomName: room.name, topic: flow.topic, lines, extras: flow.extras });
+    const prompt = this.buildPromptContent(room, promptText, flow.summarizer, { quote: flow.quote, content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
     // 汇总期间保留活跃快照（summarizing），汇总者完成后才转 done
     flow.summarizing = true;
     this.emitFlowUpdate(roomId);
@@ -2905,7 +2900,7 @@ export class RoomModeManager {
     const lines = flow.outputs.map((o) => {
       const side = o.side === 0 ? "正方" : "反方";
       const osid = flow.sides[o.side];
-      return `- 第 ${o.round} 轮 ${side} [roomId=${room.roomId} sessionId=${osid ?? ""} flowId=${flow.id} outputLen=${o.text.length}]：${o.text.trim().replace(/\s+/g, " ").slice(0, 400)}`;
+      return `- 第 ${o.round} 轮 ${side} [roomId=${room.roomId} sessionId=${osid ?? ""} flowId=${flow.id} outputLen=${o.text.length}]：${o.text}`;
     });
     const text = debateJudgePrompt({ topic: flow.topic, lines, extras: flow.extras });
     return this.buildPromptContent(room, text, flow.judge, { content: flow.content, artifactContext: flow.artifactContext, missionId: flow.missionId, missionGuidance: "none" });
@@ -3069,7 +3064,7 @@ export class RoomModeManager {
       recent.length > 0
         ? recent
             .slice(-5)
-            .map((e) => `- ${e.from}: ${e.text}`)
+            .map((e) => `- ${e.from}: ${e.detail || e.text}`)
             .join("\n")
         : "（暂无）";
     const quoteText = options?.quote

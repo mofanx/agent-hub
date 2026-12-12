@@ -1674,7 +1674,6 @@ function onAgentEvent(event: HubEvent): void {
     return;
   }
   if (event.method === "prompt.done") {
-    const { output } = event.params;
     const internalOutput = promptDoneInternalOutput(event.params);
     const meta = sessionMetas.get(sessionId!);
     const baseName = meta?.name ?? sessionId!;
@@ -1682,7 +1681,7 @@ function onAgentEvent(event: HubEvent): void {
     const displayName = origin ? `${baseName} (${origin})` : baseName;
     const turnRoomId = roomIdForSessionTurn(sessionId!);
     if (!roomModeManager.isHiddenSession(sessionId!) && turnRoomId) {
-      if (rooms.recordOutput(turnRoomId, sessionId!, displayName, output)) {
+      if (rooms.recordOutput(turnRoomId, sessionId!, displayName, internalOutput)) {
         broadcast({
           method: "room.blackboardUpdate",
           params: { roomId: turnRoomId, blackboard: rooms.getBlackboard(turnRoomId) },

@@ -379,7 +379,7 @@ describe("room-modes", () => {
     assert.match(String(prompts.at(-1)?.content), /关键结论在开头/);
   });
 
-  it("pipeline 和 debate 能把长输出开头传给下一阶段", async () => {
+  it("pipeline 和 debate 将完整发言传给下一阶段和裁判", async () => {
     for (const mode of ["pipeline", "debate"] as const) {
       const rooms = new RoomManager();
       const members = [
@@ -408,9 +408,16 @@ describe("room-modes", () => {
         () => {},
       );
       await manager.handle(modeRoom, "继续处理");
-      await manager.onPromptDone("s1", complete("s1", `首段关键证据。${"长内容".repeat(300)}`));
+      const first = `首段关键证据。${"长内容".repeat(1600)}正方尾部`;
+      await manager.onPromptDone("s1", complete("s1", first));
       assert.equal(prompts.at(-1)?.sessionId, "s2");
-      assert.match(String(prompts.at(-1)?.content), /首段关键证据/);
+      assert.ok(String(prompts.at(-1)?.content).includes(first));
+      if (mode === "debate") {
+        const second = "反例".repeat(2500) + "反方尾部";
+        await manager.onPromptDone("s2", complete("s2", second));
+        assert.equal(prompts.at(-1)?.sessionId, "s3");
+        for (const answer of [first, second]) assert.ok(String(prompts.at(-1)?.content).includes(answer));
+      }
     }
   });
 
@@ -1732,7 +1739,7 @@ describe("A/E 回归", () => {
     assert.ok(res.sent.length <= 1, "无 @ 不广播全员");
   });
 
-  it("parallel >400 字输出尾部经 flow.tasks.output 可取，汇总行含引用元数据", async () => {
+  it("parallel 汇总直接收到 3601、4597 字符的完整回答和来源，不依赖回查", async () => {
     const rooms = new RoomManager();
     const room = rooms.create("par", [
       { sessionId: "s1", name: "sum" },
@@ -1747,17 +1754,19 @@ describe("A/E 回归", () => {
     };
     const manager = new RoomModeManager(agent, rooms, () => {});
     await manager.handle(room, "评估方案", { missionId: "ms_parallel" });
-    const longTail = "X".repeat(500) + "TAIL_MARKER_12345";
+    const longTail = "TAIL_MARKER_12345".padStart(4597, "X");
+    const other = "R2_END".padStart(3601, "Y");
     busy.delete("s2");
     await manager.onPromptDone("s2", longTail);
     busy.delete("s1");
-    await manager.onPromptDone("s1", "short sum input");
+    await manager.onPromptDone("s1", other);
     const view = manager.getFlow(room.roomId) as { tasks?: { sessionId: string; output?: string }[] } | undefined;
     const t2 = view?.tasks?.find((t) => t.sessionId === "s2");
     assert.ok(t2?.output?.includes("TAIL_MARKER_12345"), "原始输出尾部应保留在 flow.tasks.output");
     const sumPrompt = prompts.filter((p) => p.sessionId === "s1").at(-1);
     assert.ok(sumPrompt, "应有汇总 prompt");
-    assert.ok(sumPrompt!.text.includes("outputLen="), "汇总行应含原始长度");
+    assert.ok(sumPrompt.text.includes("评估方案"));
+    for (const answer of [longTail, other]) assert.ok(sumPrompt.text.includes(`outputLen=${answer.length}]: ${answer}`));
     assert.ok(sumPrompt!.text.includes(`sessionId=s2`), "汇总行应含 sessionId");
     assert.ok(sumPrompt!.text.includes(`flowId=`), "汇总行应含 flowId");
     assert.ok(sumPrompt!.text.includes(`roomId=${room.roomId}`), "汇总行应含 roomId");

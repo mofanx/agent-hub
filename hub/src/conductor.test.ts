@@ -2522,7 +2522,7 @@ describe("conductor", () => {
     }
   });
 
-  it("超长 worker 结果在 review prompt 中被截断", async () => {
+  it("验收、交付和 flow 保留超长 worker 结果、结构化证据和块外补充", async () => {
     const rooms = new RoomManager();
     const r = rooms.create(
       "long-result",
@@ -2549,15 +2549,23 @@ describe("conductor", () => {
       "conductor",
       '```json\n{"tasks":[{"id":"t1","to":"worker","task":"做"}]}\n```',
     );
-    const tailMarker = "TAIL_MARKER_NEVER_IN_PROMPT";
+    const text = "结果".repeat(3000) + "TAIL_MARKER";
+    const verifyStderr = "x".repeat(2000) + "STDERR_END";
     await orchestrator.onPromptDone(
       "worker",
-      `\`\`\`json\n${JSON.stringify({ text: "结果".repeat(3000) + tailMarker, artifacts: [] })}\n\`\`\``,
+      `\`\`\`json\n${JSON.stringify({ text, verifyStderr, artifacts: [] })}\n\`\`\`\n补充：尚未部署`,
     );
     assert.equal((orchestrator.getFlow(r.roomId) as { phase: string }).phase, "reviewing");
     const reviewPrompt = prompts.filter((p) => p.sessionId === "conductor").at(-1)!;
     assert.ok(reviewPrompt.content.includes("验收标准"));
-    assert.ok(!reviewPrompt.content.includes(tailMarker), "tail of long result must be truncated");
+    const tasks = orchestrator.getFlow(r.roomId)!.tasks as { output: string }[];
+    assert.equal(tasks[0]!.output, `${text}\n补充：尚未部署`);
+    await orchestrator.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"已满足"}\n```');
+    assert.equal(orchestrator.getFlow(r.roomId)!.phase, "summarizing");
+    for (const prompt of [reviewPrompt, prompts.at(-1)!]) {
+      assert.ok(prompt.content.includes(`${text}\n  补充：尚未部署`));
+      assert.ok(prompt.content.includes(verifyStderr));
+    }
   });
 
   it("review continue 只含空 task 时不增加 iteration，直接 summarizing", async () => {
@@ -2685,7 +2693,7 @@ describe("conductor", () => {
     // worker1 发起定向求助，任务保持 running 并等待
     const consumed = await orchestrator.onPromptDone(
       "worker1",
-      '需要澄清\n```json\n{"help":{"to":"b","question":"验收口径是什么？"}}\n```',
+      `${"x".repeat(3000)}上下文末尾\n\`\`\`json\n{"help":{"to":"b","question":"验收口径是什么？"}}\n\`\`\``,
     );
     assert.equal(consumed, r.roomId);
     const flow = orchestrator.getFlow(r.roomId)!;
@@ -2695,10 +2703,11 @@ describe("conductor", () => {
     const helpPrompt = prompts.find((p) => p.sessionId === "worker2");
     assert.ok(helpPrompt);
     assert.match(helpPrompt!.content, /验收口径是什么/);
+    assert.match(helpPrompt!.content, /上下文末尾/);
     assert.ok(notices.some((m) => m.includes("求助")));
 
     // worker2 的回复被消费为答案，唤醒 worker1
-    await orchestrator.onPromptDone("worker2", "口径：覆盖率 80%");
+    await orchestrator.onPromptDone("worker2", "口径：" + "x".repeat(3000) + "覆盖率 80%");
     const resume = prompts.filter((p) => p.sessionId === "worker1").at(-1)!;
     assert.match(resume.content, /覆盖率 80%/);
     assert.match(resume.content, /实现接口/);
@@ -3073,11 +3082,10 @@ describe("conductor", () => {
     );
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
 
-    await orchestrator.onPromptDone(
-      "worker1",
-      '```json\n{"text":"实现完成","artifacts":[]}\n```',
-    );
+    const upstream = "实现完成\n" + "x".repeat(5000) + "上游末尾";
+    await orchestrator.onPromptDone("worker1", upstream);
     for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r));
+    assert.ok(prompts.find((p) => p.sessionId === "worker2")?.content.includes(upstream.replace("\n", "\n  ")));
     await orchestrator.onPromptDone(
       "worker2",
       '复现通过\n```json\n{"text":"验证完毕","verify":[{"task":"t1","verdict":"pass","evidence":"npm test 12/12 通过"}]}\n```',

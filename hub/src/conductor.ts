@@ -355,7 +355,6 @@ export function flowOwnedBy(flow: { missionId?: unknown } | undefined, missionId
   return flowOwnerOf(flow) === missionId;
 }
 
-const PLAN_RESULT_LEN = 4000;
 const DEFAULT_ACCEPTANCE_CRITERIA = ["交付结果满足用户目标，并包含必要的实现与验证证据"];
 const BUSY_RETRY_MS = 5000;
 /** 派发失败重试链：同一 task 连续失败上限（超限标 failed 并交还用户） */
@@ -615,6 +614,19 @@ function normalizeEvidence(raw: unknown): VerificationEvidence {
     return evidence;
   }
   return {};
+}
+
+function resultEvidenceLines(result: TaskResult): string[] {
+  const lines: string[] = [];
+  if (result.baseline) lines.push(`  baseline（修改前）：${result.baseline}`);
+  if (result.diff) lines.push(`  diff（实际修改）：${result.diff}`);
+  if (result.reproSteps?.length) lines.push(`  reproSteps：${result.reproSteps.join("；")}`);
+  if (result.verifyCommand || result.verifyExitCode !== undefined) {
+    lines.push(`  verifyCommand：${result.verifyCommand ?? "unknown"}（exitCode=${result.verifyExitCode ?? "unknown"}）`);
+  }
+  if (result.verifyStdout) lines.push(`  stdout：${result.verifyStdout}`);
+  if (result.verifyStderr) lines.push(`  stderr：${result.verifyStderr}`);
+  return lines;
 }
 
 function summarizeEvidence(ev: VerificationEvidence): string {
@@ -1202,18 +1214,14 @@ export class ConductorOrchestrator {
         backendClaimStatus: claimStatus,
         backendClaimMatch: claimStatus === "matched",
         ...(t.failureMessage !== undefined ? { failureMessage: t.failureMessage } : {}),
-        ...(result?.text ? { output: result.text.slice(0, 2000) } : {}),
-        ...(result?.baseline ? { baseline: result.baseline.slice(0, 2000) } : {}),
-        ...(result?.diff ? { diff: result.diff.slice(0, 4000) } : {}),
+        ...(result?.text ? { output: result.text } : {}),
+        ...(result?.baseline ? { baseline: result.baseline } : {}),
+        ...(result?.diff ? { diff: result.diff } : {}),
         ...(result?.reproSteps?.length ? { reproSteps: result.reproSteps } : {}),
-        ...(result?.verifyCommand
-          ? {
-              verifyCommand: result.verifyCommand,
-              ...(result.verifyExitCode !== undefined ? { verifyExitCode: result.verifyExitCode } : {}),
-              ...(result.verifyStdout ? { verifyStdout: result.verifyStdout.slice(0, 1000) } : {}),
-              ...(result.verifyStderr ? { verifyStderr: result.verifyStderr.slice(0, 1000) } : {}),
-            }
-          : {}),
+        ...(result?.verifyCommand ? { verifyCommand: result.verifyCommand } : {}),
+        ...(result?.verifyExitCode !== undefined ? { verifyExitCode: result.verifyExitCode } : {}),
+        ...(result?.verifyStdout ? { verifyStdout: result.verifyStdout } : {}),
+        ...(result?.verifyStderr ? { verifyStderr: result.verifyStderr } : {}),
         ...(result?.verifyCheckId ? { verifyCheckId: result.verifyCheckId } : {}),
         ...(t.retries !== undefined && t.retries > 0 ? { retries: t.retries } : {}),
       };
@@ -1248,7 +1256,7 @@ export class ConductorOrchestrator {
           }
         : {}),
       ...(flow.supplements.length > 0
-        ? { supplements: flow.supplements.map((s) => s.text.slice(0, 300)) }
+        ? { supplements: flow.supplements.map((s) => s.text) }
         : {}),
     };
   }
@@ -1523,7 +1531,7 @@ export class ConductorOrchestrator {
     }
     const recent = this.rooms.getBlackboard(room.roomId)
       .filter((e) => (e.type ?? "note") === "note").slice(-8)
-      .map((e) => `${e.from}: ${e.text}`).join("\n");
+      .map((e) => `${e.from}: ${e.detail || e.text}`).join("\n");
     return conductorPlanningPrompt({
       roomName: room.name,
       memberList: conductorMemberList(room.members, room.conductorId),
@@ -1818,7 +1826,7 @@ export class ConductorOrchestrator {
       "",
       "派工前向用户确认的问题与答复（务必遵循）：",
       ...flow.clarification.questions.map((q, i) => `${i + 1}. ${q}`),
-      `用户答复：${flow.clarificationAnswer.slice(0, 2000)}`,
+      `用户答复：${flow.clarificationAnswer}`,
     ];
   }
 
@@ -1834,7 +1842,7 @@ export class ConductorOrchestrator {
     const flow = this.flows.get(roomId);
     if (!flow || flow.phase !== "awaiting-input" || !flow.clarification) return false;
     if (id !== undefined && id !== flow.clarification.id) return false;
-    const answer = text.trim().slice(0, 2000);
+    const answer = text.trim();
     if (!answer) return false;
     const room = this.rooms.get(roomId);
     if (!room) return false;
@@ -1902,7 +1910,7 @@ export class ConductorOrchestrator {
       from: task.sessionId,
       to: toUser ? "user" : target!.sessionId,
       question: req.question,
-      context: output.trim().slice(0, 800),
+      context: output.trim(),
       status: "pending",
       dispatched: false,
     };
@@ -2439,27 +2447,14 @@ export class ConductorOrchestrator {
         const depName = depTask
           ? this.rooms.displayNameForId(room.roomId, depTask.sessionId)
           : depId;
-        upstreamLines.push(`- [${depId}] @${depName}：${depResult.text.slice(0, PLAN_RESULT_LEN)}`);
+        upstreamLines.push(`- [${depId}] @${depName}：${depResult.text}`);
         for (const a of depResult.artifacts) {
           const parts = [`[${a.type}]`];
           if (a.path) parts.push(a.path);
           parts.push(a.summary);
           upstreamLines.push(`  artifacts: ${parts.join(" ")}`);
         }
-        if (depResult.baseline) {
-          upstreamLines.push(`  baseline（修改前）：${depResult.baseline.slice(0, 2000)}`);
-        }
-        if (depResult.diff) {
-          upstreamLines.push(`  diff（实际修改）：${depResult.diff.slice(0, 4000)}`);
-        }
-        if (depResult.reproSteps?.length) {
-          upstreamLines.push(`  reproSteps：${depResult.reproSteps.join("；")}`);
-        }
-        if (depResult.verifyCommand) {
-          upstreamLines.push(
-            `  verifyCommand：${depResult.verifyCommand}（exitCode=${depResult.verifyExitCode ?? "unknown"}${depResult.verifyStdout ? `, stdout=${depResult.verifyStdout.slice(0, 500)}` : ""}）`,
-          );
-        }
+        upstreamLines.push(...resultEvidenceLines(depResult));
       }
       const taskBody = workerTaskPrompt({
         taskId: t.id,
@@ -2660,35 +2655,7 @@ export class ConductorOrchestrator {
       roomId: flow.roomId,
       message: flow.maxIterations === null ? `第 ${flow.iteration} 轮任务完成，指挥家验收中…` : `第 ${flow.iteration}/${flow.maxIterations} 轮任务完成，指挥家验收中…`,
     });
-    const lines: string[] = [];
-    const hashCache = new Map<string, string | undefined>();
-    for (const t of flow.tasks.values()) {
-      const name = this.rooms.displayNameForId(room.roomId, t.sessionId);
-      const result = flow.results.get(t.id);
-      if (!result) continue;
-      const artifacts = result.artifacts
-        .map((a) => {
-          const parts = [`[${a.type}]`];
-          if (a.path) parts.push(a.path);
-          parts.push(a.summary.slice(0, 1000));
-          return `    - ${parts.join(" ")}`;
-        })
-        .join("\n");
-      const verifs = (t.verifications ?? [])
-        .map(
-          (v) =>
-            `    - @${this.rooms.displayNameForId(room.roomId, v.by)}：${v.verdict}${v.evidence ? `（${summarizeEvidence(v.evidence).slice(0, 300)}）` : ""}`,
-        )
-        .join("\n");
-      lines.push([
-        `- [${t.id}] @${name}: ${result.text.slice(0, PLAN_RESULT_LEN)}`,
-        ...(result.artifacts.length > 0 ? ["  artifacts:", artifacts] : []),
-        ...(verifs ? ["  独立验证:", verifs] : []),
-        ...(t.automaticCheck
-          ? [`  ${describeAutomaticCheck(t.automaticCheck, this.snapshotCurrentFor(t, hashCache))}`]
-          : []),
-      ].join("\n"));
-    }
+    const lines = this.resultLines(flow, room);
     const hasChecks = [...flow.tasks.values()].some((t) => t.automaticCheck);
     const unverifiedDone = this.unverifiedDoneIds(flow);
     const prompt = conductorReviewPrompt({
@@ -2786,20 +2753,7 @@ export class ConductorOrchestrator {
     await this.summarize(flow, room);
   }
 
-  private async summarize(flow: Flow, room: Room): Promise<void> {
-    if (this.flows.get(flow.roomId) !== flow) return;
-    if (flow.phase !== "working" && flow.phase !== "reviewing" && flow.phase !== "summarizing") return;
-    if (this.conductorGone(flow, room)) return;
-    if (this.stagePrompts.get(flow)?.key === this.stagePromptKey(flow, "summarizing")) return;
-    if (flow.phase === "summarizing" && this.agent.isBusy(room.conductorId!)) return;
-    if ([...flow.tasks.values()].some((t) => t.status === "pending" || t.status === "running")) {
-      this.handbackFlowToUser(flow, "仍有未完成任务，未进入最终汇总", "working");
-      return;
-    }
-    flow.phase = "summarizing";
-    this.emitFlow?.(flow.roomId);
-    const failedTasks = [...flow.tasks.values()].filter((t) => t.status === "failed");
-    const hasFailures = failedTasks.length > 0;
+  private resultLines(flow: Flow, room: Room): string[] {
     // 按照 task 在 tasks Map 中的创建顺序（即指挥家给出的顺序）生成汇总
     const lines: string[] = [];
     const hashCache = new Map<string, string | undefined>();
@@ -2815,18 +2769,19 @@ export class ConductorOrchestrator {
         .map((a) => {
           const parts = [`[${a.type}]`];
           if (a.path) parts.push(a.path);
-          parts.push(a.summary.slice(0, 1000));
+          parts.push(a.summary);
           return `    - ${parts.join(" ")}`;
         })
         .join("\n");
       const verifs = (t.verifications ?? [])
         .map(
           (v) =>
-            `    - @${this.rooms.displayNameForId(room.roomId, v.by)}：${v.verdict}${v.evidence ? `（${summarizeEvidence(v.evidence).slice(0, 300)}）` : ""}`,
+            `    - @${this.rooms.displayNameForId(room.roomId, v.by)}：${v.verdict}${v.evidence ? `（${JSON.stringify(v.evidence)}）` : ""}`,
         )
         .join("\n");
       lines.push([
-        `- [${t.id}] @${name}: ${result.text.slice(0, PLAN_RESULT_LEN)}`,
+        `- [${t.id}] @${name}: ${result.text}`,
+        ...resultEvidenceLines(result),
         ...(result.artifacts.length > 0 ? ["  artifacts:", artifacts] : []),
         ...(verifs ? ["  独立验证:", verifs] : []),
         ...(t.automaticCheck
@@ -2834,6 +2789,24 @@ export class ConductorOrchestrator {
           : []),
       ].join("\n"));
     }
+    return lines;
+  }
+
+  private async summarize(flow: Flow, room: Room): Promise<void> {
+    if (this.flows.get(flow.roomId) !== flow) return;
+    if (flow.phase !== "working" && flow.phase !== "reviewing" && flow.phase !== "summarizing") return;
+    if (this.conductorGone(flow, room)) return;
+    if (this.stagePrompts.get(flow)?.key === this.stagePromptKey(flow, "summarizing")) return;
+    if (flow.phase === "summarizing" && this.agent.isBusy(room.conductorId!)) return;
+    if ([...flow.tasks.values()].some((t) => t.status === "pending" || t.status === "running")) {
+      this.handbackFlowToUser(flow, "仍有未完成任务，未进入最终汇总", "working");
+      return;
+    }
+    flow.phase = "summarizing";
+    this.emitFlow?.(flow.roomId);
+    const failedTasks = [...flow.tasks.values()].filter((t) => t.status === "failed");
+    const hasFailures = failedTasks.length > 0;
+    const lines = this.resultLines(flow, room);
     const hasChecks = [...flow.tasks.values()].some((t) => t.automaticCheck);
     const unverifiedDone = this.unverifiedDoneIds(flow);
     const prompt = conductorSummarizePrompt({
@@ -3130,7 +3103,7 @@ export class ConductorOrchestrator {
           ? { stageFailures: f.stageFailures } : {}),
         ...(typeof f.clarificationAsked === "boolean" ? { clarificationAsked: f.clarificationAsked } : {}),
         ...(typeof f.clarificationAnswer === "string" && f.clarificationAnswer
-          ? { clarificationAnswer: f.clarificationAnswer.slice(0, 2000) }
+          ? { clarificationAnswer: f.clarificationAnswer }
           : {}),
         ...(typeof f.challengeScheduled === "boolean" ? { challengeScheduled: f.challengeScheduled } : {}),
         ...(typeof f.challengeTaskId === "string" && f.challengeTaskId
@@ -3448,12 +3421,8 @@ export class ConductorOrchestrator {
 function extractTaskResult(output: string): TaskResult {
   // 1. 尝试提取 `text` 与 `artifacts` JSON code fence
   const fenceRe = /```(?:json)?\s*([\s\S]*?)```/g;
-  const candidates: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = fenceRe.exec(output)) !== null) {
-    if (m[1]) candidates.push(m[1].trim());
-  }
-  for (const raw of candidates) {
+  for (const match of output.matchAll(fenceRe)) {
+    const raw = match[1]!.trim();
     try {
       const obj = JSON.parse(raw) as Record<string, unknown>;
       const text = typeof obj.text === "string" ? obj.text.trim() : "";
@@ -3491,12 +3460,13 @@ function extractTaskResult(output: string): TaskResult {
       }
       if (text || artifacts.length > 0 || verifications.length > 0) {
         // 去掉 JSON code fence 后的内容作为额外文本
-        const plain = output.replace(fenceRe, "").trim().replace(/\s+/g, " ");
+        const before = output.slice(0, match.index).trim();
+        const after = output.slice(match.index + match[0].length).trim();
         const reproSteps = Array.isArray(obj.reproSteps)
           ? obj.reproSteps.filter((x): x is string => typeof x === "string")
           : undefined;
         const result: TaskResult = {
-          text: text || plain.slice(0, PLAN_RESULT_LEN),
+          text: [before, text, after].filter(Boolean).join("\n"),
           artifacts,
           ...(verifications.length > 0 ? { verifications } : {}),
         };
@@ -3572,9 +3542,8 @@ function extractTaskResult(output: string): TaskResult {
 
   const artifacts: TaskArtifact[] = autoArtifacts.slice(0, 10);
 
-  // 3. 兜底：返回截断文本
   return {
-    text: output.trim().replace(/\s+/g, " ").slice(0, PLAN_RESULT_LEN),
+    text: output.trim(),
     artifacts,
   };
 }

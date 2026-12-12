@@ -96,7 +96,7 @@ export function conductorPlanningPrompt(args: {
       "",
       "你此前就本任务向用户提问，答复如下：",
       ...qa.questions.map((q, i) => `${i + 1}. ${q}`),
-      `用户答复：${qa.answer.slice(0, 2000)}`,
+      `用户答复：${sanitizeBlock(qa.answer)}`,
       ...(qa.criteria.length > 0
         ? ["", "验收标准：", ...qa.criteria.map((c, i) => `${i + 1}. ${sanitizeBlock(c)}`)]
         : []),
@@ -104,7 +104,7 @@ export function conductorPlanningPrompt(args: {
         ? [
             "",
             "用户在等待答复期间补充的要求（请一并纳入拆解与验收）：",
-            ...qa.supplements.map((s) => `- ${sanitizeBlock(s.slice(0, 400))}`),
+            ...qa.supplements.map((s) => `- ${sanitizeBlock(s)}`),
           ]
         : []),
       "",
@@ -152,7 +152,7 @@ export function workerTaskPrompt(args: {
       ? [
           "",
           "用户在执行中补充了要求（请遵循）：",
-          ...args.supplements.map((s) => `- ${sanitizeBlock(s.slice(0, 400))}`),
+          ...args.supplements.map((s) => `- ${sanitizeBlock(s)}`),
         ]
       : []),
     "",
@@ -188,9 +188,9 @@ export function helpRequestPrompt(args: {
   context?: string | undefined;
 }): string {
   return [
-    `群聊「${sanitizeInline(args.roomName)}」成员 @${sanitizeInline(args.fromName)} 在执行子任务「${sanitizeBlock(args.task.slice(0, 200))}」时向你求助：`,
+    `群聊「${sanitizeInline(args.roomName)}」成员 @${sanitizeInline(args.fromName)} 在执行子任务「${sanitizeBlock(args.task)}」时向你求助：`,
     "",
-    args.question,
+    sanitizeBlock(args.question),
     ...(args.context ? ["", `相关上下文：${sanitizeBlock(args.context)}`] : []),
     "",
     "请直接给出结论与依据；这不是派工，无需执行完整任务。",
@@ -209,7 +209,7 @@ export function helpResumePrompt(args: {
   return [
     `你此前在执行子任务（id: ${args.taskId}）时向 ${sanitizeInline(args.fromLabel)} 求助。`,
     `你的问题：${sanitizeBlock(args.question)}`,
-    `${sanitizeInline(args.fromLabel)} 的回复：${sanitizeBlock((args.answer ?? "（未获得回复）").slice(0, 2000))}`,
+    `${sanitizeInline(args.fromLabel)} 的回复：${sanitizeBlock(args.answer ?? "（未获得回复）")}`,
     "",
     `请据此继续完成子任务：${sanitizeBlock(args.task)}`,
     args.remaining === null
@@ -274,7 +274,7 @@ export function conductorReviewPrompt(args: {
       ? [
           "",
           "用户在执行中补充的要求（验收时请一并核查）：",
-          ...args.supplements.map((s) => `- ${s.slice(0, 400)}`),
+          ...args.supplements.map((s) => `- ${sanitizeBlock(s)}`),
         ]
       : []),
     "",
@@ -331,7 +331,7 @@ export function conductorSummarizePrompt(args: {
       ? [
           "",
           "用户在执行中补充的要求：",
-          ...args.supplements.map((s) => `- ${s.slice(0, 400)}`),
+          ...args.supplements.map((s) => `- ${sanitizeBlock(s)}`),
         ]
       : []),
     args.hasChecks
@@ -452,17 +452,18 @@ export function autoDecisionPrompt(args: {
 /** 用户补充要求块：parallel 汇总 / pipeline / debate 共用片段 */
 export function extrasBlock(extras: readonly string[] | undefined): string {
   return extras && extras.length > 0
-    ? `\n\n用户补充要求：\n${extras.map((e) => `- ${e.slice(0, 300)}`).join("\n")}`
+    ? `\n\n用户补充要求：\n${extras.map((e) => `- ${sanitizeBlock(e)}`).join("\n")}`
     : "";
 }
 
 /** parallel 汇总者 prompt */
 export function parallelSummarizerPrompt(args: {
   roomName: string;
+  topic: string;
   lines: string[];
   extras?: readonly string[] | undefined;
 }): string {
-  return `你是群聊「${sanitizeInline(args.roomName)}」的汇总者。多位成员就同一问题给出了独立回答：\n${(cleanLines(args.lines) ?? []).join("\n")}${extrasBlock(args.extras)}\n\n请给用户一个清晰的最终回答，分别说明共识、关键分歧及反例、证据来源、未解决项。摘要被截断或证据不足时，先通过既有 room.flow 获取完整 tasks[].output，或通过 room.history.search 按 roomId/author/时间窗检索原始回答；不得把未读到的尾部内容当作不存在。`;
+  return `你是群聊「${sanitizeInline(args.roomName)}」的汇总者。原始问题：${sanitizeBlock(args.topic)}\n成员独立回答：\n${(cleanLines(args.lines) ?? []).join("\n")}${extrasBlock(args.extras)}\n\n请逐一核对每位成员的完整回答，给用户一个清晰的最终回答，分别说明共识、关键分歧及反例、证据来源、未解决项。证据不足时明确指出，不得把未读到的内容当作不存在。`;
 }
 
 /** pipeline 阶段任务正文与引用（首阶段带 note，后续阶段引用上一阶段输出） */
@@ -512,5 +513,5 @@ export function debateJudgePrompt(args: {
   lines: string[];
   extras?: readonly string[] | undefined;
 }): string {
-  return `你是辩论裁判。辩题：${sanitizeBlock(args.topic)}\n\n辩论记录：\n${(cleanLines(args.lines) ?? []).join("\n")}${extrasBlock(args.extras)}\n\n请做出公正总结，指出共识与分歧，给出最终判断。请保留关键反例、证据来源及未解决分歧。摘要不足时通过 room.flow 的 tasks[].output 或 room.history.search 检索完整内容，不得仅凭前缀摘要判定胜负。`;
+  return `你是辩论裁判。辩题：${sanitizeBlock(args.topic)}\n\n辩论记录：\n${(cleanLines(args.lines) ?? []).join("\n")}${extrasBlock(args.extras)}\n\n请逐轮核对双方完整发言，做出公正总结，指出共识与分歧，给出最终判断。请保留关键反例、证据来源及未解决分歧。证据不足时明确指出。`;
 }
