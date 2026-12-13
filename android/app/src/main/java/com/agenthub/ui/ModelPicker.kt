@@ -1,9 +1,7 @@
 package com.agenthub.ui
 
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -24,7 +22,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -74,83 +71,6 @@ import com.agenthub.sessionCapsFor
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-fun ModelQuickBar(vm: ChatViewModel) {
-    val S = LocalStrings.current
-    val room = vm.currentRoom
-    val targetSid = if (room != null) {
-        vm.selectedMemberSession ?: vm.roomMemberModels.keys.firstOrNull() ?: room.members.firstOrNull()?.first
-    } else {
-        vm.currentSession?.sessionId
-    }
-    if (targetSid == null) return
-    LaunchedEffect(targetSid, room?.roomId, vm.currentSession?.sessionId) {
-        vm.prepareQuickModelState()
-    }
-    val uid = vm.quickModelUid()
-    val targetName = vm.quickModelTargetName()
-    val configSummary = vm.quickConfigSummary()
-    Surface(
-        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 2.dp),
-        shape = RoundedCornerShape(24.dp),
-        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(start = 10.dp, end = 2.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(18.dp))
-                    .combinedClickable(
-                        enabled = !vm.quickModelSwitching,
-                        onClick = { vm.quickSwitchModel() },
-                        onLongClick = { vm.loadModelList() },
-                    )
-                    .padding(horizontal = 4.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Icon(
-                    Icons.Filled.Bolt,
-                    contentDescription = S.modelQuickSwitchHint,
-                    modifier = Modifier.size(14.dp),
-                    tint = MaterialTheme.colorScheme.primary,
-                )
-                Spacer(Modifier.width(6.dp))
-                Column {
-                    Text(
-                        buildString {
-                            if (!targetName.isNullOrBlank()) append("@$targetName · ")
-                            append(uid.ifBlank { "…" })
-                            if (vm.quickModelSwitching) append(" …")
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (configSummary.isNotBlank()) {
-                        Text(
-                            configSummary,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-            }
-            TextButton(
-                onClick = { vm.loadModelList() },
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
-            ) {
-                Text(S.modelQuickOpenPicker, style = MaterialTheme.typography.labelSmall, maxLines = 1)
-            }
-        }
-    }
-}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable

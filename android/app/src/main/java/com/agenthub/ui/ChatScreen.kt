@@ -1000,6 +1000,16 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                             }
                             DropdownMenu(expanded = sessionMenu, onDismissRequest = { sessionMenu = false }) {
                                 DropdownMenuItem(
+                                    text = {
+                                        Text(S.modelQuickSwitch + (vm.quickModelTargetName()?.let { " · @$it" } ?: ""))
+                                    },
+                                    onClick = { vm.quickSwitchModel(); sessionMenu = false },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(S.modelPickerTitle) },
+                                    onClick = { vm.loadModelList(); sessionMenu = false },
+                                )
+                                DropdownMenuItem(
                                     text = { Text(S.exportHistory) },
                                     onClick = { showExportOptions = true; sessionMenu = false },
                                 )
@@ -1029,6 +1039,16 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                                 }
                             }
                             DropdownMenu(expanded = moreMenu, onDismissRequest = { moreMenu = false }) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(S.modelQuickSwitch + (vm.quickModelTargetName()?.let { " · @$it" } ?: ""))
+                                    },
+                                    onClick = { vm.quickSwitchModel(); moreMenu = false },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(S.modelPickerTitle) },
+                                    onClick = { vm.loadModelList(); moreMenu = false },
+                                )
                                 DropdownMenuItem(
                                     text = { Text(S.exportHistory) },
                                     onClick = { showExportOptions = true; moreMenu = false },
@@ -1688,7 +1708,7 @@ pendingClarification?.let { clarFlow ->
                     )
                 }
             }
-            ModelQuickBar(vm)
+            LaunchedEffect(vm.currentSession?.sessionId, vm.currentRoom?.roomId) { vm.prepareQuickModelState() }
             Row(
                 Modifier
                     .padding(horizontal = 12.dp, vertical = 8.dp)

@@ -254,6 +254,7 @@ interface Strings {
     val modelNoResults: String
     val modelClearFilters: String
     val modelCurrentLabel: String
+    val modelQuickSwitch: String
     val modelQuickSwitchHint: String
     val modelQuickOpenPicker: String
     val modelReadbackMismatch: String
@@ -1008,6 +1009,7 @@ object ZhStrings : Strings {
     override val modelNoResults = "没有匹配的模型"
     override val modelClearFilters = "清除筛选"
     override val modelCurrentLabel = "当前"
+    override val modelQuickSwitch = "快速切换模型"
     override val modelQuickSwitchHint = "点按在最近模型间切换，长按查看全部"
     override val modelQuickOpenPicker = "全部模型"
     override val modelReadbackMismatch = "模型回读不一致：期望 %s，实际 %s"
@@ -1770,6 +1772,7 @@ object EnStrings : Strings {
     override val modelNoResults = "No matching models"
     override val modelClearFilters = "Clear filters"
     override val modelCurrentLabel = "Current"
+    override val modelQuickSwitch = "Quick switch model"
     override val modelQuickSwitchHint = "Tap to cycle recent models; long-press for all models"
     override val modelQuickOpenPicker = "All models"
     override val modelReadbackMismatch = "Model readback mismatch: expected %s, got %s"
