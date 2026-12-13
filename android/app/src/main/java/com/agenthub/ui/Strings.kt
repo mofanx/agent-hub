@@ -571,7 +571,7 @@ interface Strings {
     val notifChannelServiceDesc: String
     val serviceRunning: String
     val approvalNotificationFmt: String
-    val devinUsage: String
+    val backendUsageFmt: String
     val dailyUsed: String
     val weeklyUsed: String
     val quotaResetFmt: String
@@ -1334,7 +1334,7 @@ object ZhStrings : Strings {
     override val notifChannelServiceDesc = "保持与 Hub 的后台连接（常驻，可隐藏）"
     override val serviceRunning = "后台连接保持中"
     override val approvalNotificationFmt = "审批请求 · %s"
-    override val devinUsage = "Devin 用量"
+    override val backendUsageFmt = "%s 用量"
     override val dailyUsed = "今日已用"
     override val weeklyUsed = "本周已用"
     override val quotaResetFmt = "重置 %s"
@@ -2097,7 +2097,7 @@ object EnStrings : Strings {
     override val notifChannelServiceDesc = "Keeps a background connection to the Hub (ongoing, hideable)"
     override val serviceRunning = "Background connection active"
     override val approvalNotificationFmt = "Approval request · %s"
-    override val devinUsage = "Devin usage"
+    override val backendUsageFmt = "%s usage"
     override val dailyUsed = "Used today"
     override val weeklyUsed = "Used this week"
     override val quotaResetFmt = "Resets %s"

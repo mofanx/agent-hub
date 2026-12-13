@@ -303,7 +303,7 @@ fun ModelPickerDialog(vm: ChatViewModel, onDismiss: () -> Unit = { vm.showModelP
                                             ) {
                                                 Column(Modifier.fillMaxWidth().padding(12.dp)) {
                                                     Text(
-                                                        "${S.devinUsage}${quota.planName?.let { " · $it" } ?: ""}",
+                                                        S.backendUsageFmt.format(backendDisplayName(S, pickerType ?: pickerBackend ?: "devin")) + (quota.planName?.let { " · $it" } ?: ""),
                                                         style = MaterialTheme.typography.labelLarge,
                                                         maxLines = 1,
                                                         overflow = TextOverflow.Ellipsis,

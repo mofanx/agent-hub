@@ -665,7 +665,7 @@ export interface Strings {
   customOpt: string;
   quotaToday: string;
   quotaWeek: string;
-  devinQuotaLabel: string;
+  backendQuotaFmt: string;
   quotaResetFmt: string;
   missionSection: string;
   missionOwnerLabel: string;
@@ -1477,7 +1477,7 @@ const zh: Strings = {
   customOpt: "自定义",
   quotaToday: "今日已用",
   quotaWeek: "本周已用",
-  devinQuotaLabel: "Devin 用量",
+  backendQuotaFmt: "%s 用量",
   quotaResetFmt: "重置 %s",
   missionSection: "目标执行",
   missionOwnerLabel: "所属工单",
@@ -2289,7 +2289,7 @@ const en: Strings = {
   customOpt: "Custom",
   quotaToday: "Today",
   quotaWeek: "This week",
-  devinQuotaLabel: "Devin usage",
+  backendQuotaFmt: "%s usage",
   quotaResetFmt: "Resets %s",
   missionSection: "Goal run",
   missionOwnerLabel: "Mission",

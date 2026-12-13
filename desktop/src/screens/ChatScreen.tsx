@@ -185,6 +185,18 @@ function formatAuthor(author: string, S: Strings): string {
   return parts.slice(0, -1).join("·") + "·" + localized;
 }
 // author 等价判定：同成员的裸名/旧 name (conn)/新 name·agentType·origin 三种形态互认
+function backendDisplayName(backend: string | undefined, S: Strings): string {
+  const names: Record<string, string> = {
+    devin: "Devin",
+    claude: "Claude Code",
+    codex: "Codex",
+    opencode: "OpenCode",
+    openclaw: "OpenClaw",
+    deepseek: "DeepSeek",
+  };
+  return names[backend ?? ""] ?? (backend === "custom" ? S.customOpt : backend ?? "");
+}
+
 function sameAuthor(a: string, b: string): boolean {
   if (a === b) return true;
   return a.startsWith(`${b}·`) || b.startsWith(`${a}·`) ||
@@ -320,22 +332,27 @@ export function ChatScreen() {
   // 同 sessionId 跨连接碰撞时 connectionId 双键归属，connId 未知回退首个 sessionId 匹配
   const quotaCapableOf = (sid?: string, typeFallback?: string, connId?: string) =>
     store.sessions.find((s) => s.sessionId === sid && (!connId || !s.connectionId || s.connectionId === connId))?.caps?.quota ?? (typeFallback === "devin");
-  const hasDevinMember = store.currentRoom
+  const hasQuotaMember = store.currentRoom
     ? store.currentRoom.members.some(([sid]) => quotaCapableOf(
         sid,
         store.roomMemberModels[sid]?.backendType ?? store.roomMemberModels[sid]?.backend,
         store.roomMemberModels[sid]?.connectionId ?? store.currentRoom?.memberConns?.[sid],
       ))
     : (store.currentSession?.caps?.quota ?? ((store.currentSession?.backendType ?? store.currentSession?.agent) === "devin"));
-  const remoteQuota = Object.values(store.memberQuotas ?? {}).find((q) => q?.available);
-  const effQuota = remoteQuota ?? quota;
+  const remoteQuotaEntry = Object.entries(store.memberQuotas ?? {}).find(([, q]) => q?.available);
+  const effQuota = remoteQuotaEntry?.[1] ?? quota;
+  const quotaBackend = remoteQuotaEntry
+    ? (store.roomMemberModels[remoteQuotaEntry[0]]?.backendType ?? store.roomMemberModels[remoteQuotaEntry[0]]?.backend
+        ?? store.sessions.find((s) => s.sessionId === remoteQuotaEntry[0])?.backendType
+        ?? store.sessions.find((s) => s.sessionId === remoteQuotaEntry[0])?.agent ?? "devin")
+    : (store.currentSession?.backendType ?? store.currentSession?.agent ?? "devin");
   const quotaParts = effQuota?.available
     ? [
         effQuota.daily ? S.quotaDaily.replace("%s", String(effQuota.daily.usedPercent)) : "",
         effQuota.weekly ? S.quotaWeekly.replace("%s", String(effQuota.weekly.usedPercent)) : "",
       ].filter(Boolean)
     : [];
-  const quotaSummary = hasDevinMember && quotaParts.length > 0 ? `Devin ${quotaParts.join(" · ")}` : "";
+  const quotaSummary = hasQuotaMember && quotaParts.length > 0 ? `${backendDisplayName(quotaBackend, S)} ${quotaParts.join(" · ")}` : "";
 
   const searchQuery = inChatSearchQuery.trim();
   const matchPositions = useMemo(() => {
@@ -5172,15 +5189,9 @@ function ModelPicker() {
     return groups;
   }, [filtered]);
 
-  const backendNames: Record<string, string> = {
-    devin: "Devin",
-    claude: "Claude Code",
-    codex: "Codex",
-    opencode: "OpenCode",
-    openclaw: "OpenClaw",
-    deepseek: "DeepSeek",
-    custom: S.customOpt,
-  };
+  const backendNames: Record<string, string> = Object.fromEntries(
+    ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "custom"].map((b) => [b, backendDisplayName(b, S)]),
+  );
 
   const recentRows = useMemo(() => {
     const rows: ModelInfo[] = [];
@@ -5422,7 +5433,7 @@ function ModelPicker() {
             {showQuota && (
               <section className="quota-card model-picker-quota">
                 <div className="quota-card-title">
-                  {S.devinQuotaLabel}{quota.planName ? ` · ${quota.planName}` : ""}
+                  {S.backendQuotaFmt.replace("%s", backendDisplayName(pickerBackend, S))}{quota.planName ? ` · ${quota.planName}` : ""}
                 </div>
                 {([
                   [S.quotaToday, quota.daily],

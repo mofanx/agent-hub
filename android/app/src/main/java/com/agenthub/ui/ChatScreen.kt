@@ -1099,7 +1099,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
             ) {
                 Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp)) {
                     val quota = vm.backendQuota
-                    val hasDevinMember = if (isRoom) {
+                    val hasQuotaMember = if (isRoom) {
                         vm.currentRoom?.members?.any {
                             quotaCapable(
                                 sessionCapsFor(vm.sessions, it.first, vm.roomMemberConns[it.first] ?: vm.currentRoom?.memberConns?.get(it.first)),
@@ -1110,7 +1110,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                         quotaCapable(vm.currentSession?.caps, vm.currentSession?.backendType ?: vm.currentSession?.agent)
                     }
                     val effQuota = (vm.memberQuotas.values.firstOrNull { it.available }) ?: quota
-                    val quotaText = if (effQuota?.available == true && hasDevinMember) {
+                    val quotaText = if (effQuota?.available == true && hasQuotaMember) {
                         listOfNotNull(
                             effQuota.daily?.let { S.quotaDaily.format(it.usedPercent) },
                             effQuota.weekly?.let { S.quotaWeekly.format(it.usedPercent) },
