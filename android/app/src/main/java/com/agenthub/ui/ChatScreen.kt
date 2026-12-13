@@ -323,6 +323,7 @@ private fun ContextUsage.formatCompact(S: Strings): String {
 private data class ContextPressureRow(
     val sid: String,
     val name: String,
+    val shortName: String,
     val usage: ContextUsage?,
     val ratio: Float?,
 )
@@ -339,7 +340,7 @@ private fun contextPressureLevel(ratio: Float?): String = when {
 
 private fun contextPressureForMember(u: ContextUsage?, S: Strings): String {
     if (u == null) return S.contextPressureUnknown
-    val raw = if (u.size > 0) "${formatNumber(u.used)} / ${formatNumber(u.size)}" else formatNumber(u.used)
+    val raw = if (u.size > 0) "${formatNumber(u.used)}/${formatNumber(u.size)}" else formatNumber(u.used)
     val ratio = contextPressureRatio(u) ?: return raw
     return "$raw · ${(ratio * 100 + 0.5f).toInt()}%"
 }
@@ -671,6 +672,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
         ContextPressureRow(
             sid = sid,
             name = vm.currentRoom?.memberDisplay?.get(sid) ?: name,
+            shortName = name,
             usage = usage,
             ratio = contextPressureRatio(usage),
         )
@@ -678,7 +680,7 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     val highestPressure = pressureRows.filter { it.ratio != null }.maxByOrNull { it.ratio!! }
     val roomPressureLevel = contextPressureLevel(highestPressure?.ratio)
     val roomPressureText = highestPressure?.let {
-        S.contextPressureHighestFmt.format(it.name, contextPressureForMember(it.usage, S))
+        S.contextPressureHighestFmt.format(it.shortName, contextPressureForMember(it.usage, S))
     } ?: "${S.contextPressureLabel}: ${S.contextPressureUnknown}"
     val roomPressureWarning = when (roomPressureLevel) {
         "critical" -> S.contextPressureCritical
