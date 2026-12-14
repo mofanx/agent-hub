@@ -282,6 +282,8 @@ export interface RoomInfo {
   mode: string;
   conductorId: string | null;
   members: [string, string][];
+  /** sessionId → hub 拼接展示名（name·agent·origin）；旧 hub 缺省回退 members 原名 */
+  memberDisplay?: Record<string, string>;
   /** sessionId → 归属连接 id：同 sessionId 跨连接碰撞时 caps 查找的双键维度 */
   memberConns?: Record<string, string>;
   archived: boolean;

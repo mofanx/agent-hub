@@ -5743,9 +5743,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             processError = data["error"]?.jsonPrimitive?.contentOrNull,
         )
 
-    // 持久化 author 为 "名字 (来源)"，live 项用房内成员名，两者视为同一作者
+    // 持久化 author 为成员展示名（name·agent·origin，旧格式 "名字 (来源)"），live 项可能只拿成员原名
     private fun sameChatAuthor(a: String, b: String): Boolean =
-        a == b || a.startsWith("$b (") || b.startsWith("$a (")
+        a == b || a.startsWith("$b·") || b.startsWith("$a·") || a.startsWith("$b (") || b.startsWith("$a (")
 
     private fun dedupeTail(key: String, hist: List<ChatItem>, tail: List<ChatItem>): List<ChatItem> {
         fun sameWindow(h: ChatItem, t: ChatItem): Boolean =
@@ -5792,11 +5792,17 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     } }
                 is ChatItem.System ->
                     hist.none { it is ChatItem.System && sameWindow(it, t) && (it.text == t.text || it.text == t.dedupText) }
-                is ChatItem.Assistant ->
+                is ChatItem.Assistant -> {
                     // 指纹级匹配不限 300s 窗口但带时间门控：同作者 + live 不晚于持久化 +
-                    // 全文相等或互为前缀（含持久化截断为前缀）；已定稿 replyText 与落库条目
-                    // 是同一条——断线/迟到恢复时 client at 可大于 server at，不再受时间门控
-                    hist.none { it is ChatItem.Assistant && sameChatAuthor(it.author, t.author) && (t.replyText != null || earlierLive(it, t)) && (it.text == (t.replyText ?: t.text) || it.text.startsWith(t.replyText ?: t.text) || (t.replyText ?: t.text).startsWith(it.text)) }
+                    // 全文相等、互为前缀或连续片段包含（定稿行先到时，迟到尾块常只是全文末尾片段）；
+                    // 已定稿 replyText 与落库条目是同一条——断线/迟到恢复时 client at 可大于 server at，不再受时间门控
+                    fun covers(full: String, part: String): Boolean = full.isNotEmpty() && part.isNotEmpty() && (part.startsWith(full) || full.contains(part))
+                    hist.none {
+                        it is ChatItem.Assistant && sameChatAuthor(it.author, t.author) &&
+                            (t.replyText != null || earlierLive(it, t)) &&
+                            (covers(it.text, t.text) || t.replyText?.let { reply -> covers(it.text, reply) } == true)
+                    }
+                }
                 is ChatItem.Thought -> !absorbedByProcess(t, t.liveSessionId) &&
                     hist.none { it is ChatItem.Thought && sameChatAuthor(it.author, t.author) && earlierLive(it, t) && (it.text == t.text || it.text.startsWith(t.text) || t.text.startsWith(it.text)) }
                 is ChatItem.Tool -> !absorbedByProcess(t, t.liveSessionId) &&
@@ -5824,6 +5830,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         val text = output?.takeIf { it.isNotBlank() } ?: indices.joinToString("") { chatItems[it].text }
         indices.forEach { chatItems[it] = (chatItems[it] as ChatItem.Assistant).copy(replyText = text) }
+
+        // 定稿行可能先于最后一批 chunk 归位：被吸收的前缀气泡随后会以"纯尾部片段"重建。
+        // prompt.done 是最后结算点，立即用已落库全文吸收这些片段，避免残段排到汇总之后。
+        val key = scopeKey()
+        fun covers(full: String, part: String): Boolean = full.isNotEmpty() && part.isNotEmpty() && (part.startsWith(full) || full.contains(part))
+        val persisted = chatItems.filterIsInstance<ChatItem.Assistant>().filter {
+            val historyId = historyIdOf(it)
+            historyId != null && sameChatAuthor(it.author, author) &&
+                (key == null || !deliveryRecovery.isDraftId(key, historyId))
+        }
+        if (persisted.isNotEmpty()) {
+            val doomed = chatItems.filterIsInstance<ChatItem.Assistant>().filter { item ->
+                item.id > 0 && item.replyText != null && sameChatAuthor(item.author, author) &&
+                    persisted.any { covers(it.text, item.text) || covers(it.text, item.replyText!!) }
+            }.mapTo(mutableSetOf()) { it.id }
+            if (doomed.isNotEmpty()) chatItems.removeAll { it.id in doomed }
+        }
     }
 
     private fun historyPageCursor(rows: List<JsonObject>): Pair<Long, Long>? {

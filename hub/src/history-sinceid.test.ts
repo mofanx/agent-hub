@@ -7,9 +7,11 @@ import { Store } from "./store.js";
 
 function withStore(fn: (store: Store) => void) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-sinceid-"));
+  const store = new Store(dir);
   try {
-    fn(new Store(dir));
+    fn(store);
   } finally {
+    store.close();
     fs.rmSync(dir, { recursive: true, force: true });
   }
 }

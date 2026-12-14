@@ -510,3 +510,51 @@ test("uncertain outbox 无落库行时按 not_found 契约同 CID 重发并放�
   assert.deepEqual(e.calls.filter((r) => r.method === "room.message").map((r) => r.params?.clientMessageId), [cid1, cid1, cid2]);
   assert.equal(e.roomRows.get("r1")!.filter((it) => it.clientMessageId === cid1).length, 1, "同 CID 重放最终只落库一次");
 });
+
+test("长回复尾块晚于定稿行到达时，live 尾部片段被完整落库文本吸收", async (t) => {
+  const e = await environment(t);
+  e.roomRows.set("r1", []);
+  const canonicalAuthor = "Worker·devin·local";
+  e.route((req, socket) => req.method === "room.list"
+    ? { rooms: [{ ...room, members: [{ sessionId: "s1", name: "Worker", displayName: canonicalAuthor }] }] }
+    : e.base(req));
+  await e.connect();
+  assert.equal(e.get().rooms.find((it: Obj) => it.roomId === "r1")?.memberDisplay?.s1, canonicalAuthor);
+  await e.viewRoom();
+  e.set({ currentRoom: { ...room, memberDisplay: { s1: canonicalAuthor } } });
+  e.sockets.at(-1)!.emit({ method: "session.generating", params: { sessionId: "s1", stoppable: true } });
+
+  const prefix = `## 完成情况\n\n${"前置过程与验证细节。".repeat(80)}\n`;
+  const suffix = `\n\`\`\`json\n{"evidence":{"tail":${"true,".repeat(90)}true}}\n\`\`\`\n`;
+  const full = `${prefix}${suffix}`;
+  e.get().applyUpdate("s1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: prefix } });
+  await until(() => e.get().chatItems.some((it: Obj) => it.kind === "assistant" && it.streaming && it.text === prefix));
+
+  const finalRow = row(200, full, { at: 9000, draft: 0, author: canonicalAuthor });
+  e.roomRows.get("r1")!.push(finalRow);
+  e.emitRoom("r1", finalRow);
+  await until(() => e.get().chatItems.some((it: Obj) => it.historyId === 200));
+  assert.equal(
+    e.get().chatItems.filter((it: Obj) => it.kind === "assistant" && it.historyId == null).length,
+    0,
+    "定稿行先到时，前缀流式气泡应先被吸收",
+  );
+
+  e.get().applyUpdate("s1", { sessionUpdate: "agent_message_chunk", content: { type: "text", text: suffix } });
+  e.sockets.at(-1)!.emit({
+    method: "prompt.done",
+    params: { sessionId: "s1", stopReason: "end_turn", output: full.slice(-800) },
+  });
+  await new Promise((r) => setTimeout(r, 20));
+
+  assert.equal(
+    e.get().chatItems.filter((it: Obj) => it.kind === "assistant" && it.historyId === 200).length,
+    1,
+    "完整定稿只能保留一条",
+  );
+  assert.equal(
+    e.get().chatItems.filter((it: Obj) => it.kind === "assistant" && it.historyId == null).length,
+    0,
+    "迟到尾块不得在定稿旁残留成第二份回复",
+  );
+});

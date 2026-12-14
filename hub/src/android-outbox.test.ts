@@ -41,7 +41,7 @@ const cases = [
   "viewmodel_context", "viewmodel_payload", "session_cards",
   "attention_identity", "attention_recovery", "attention_limits",
   "viewmodel_anchor", "stream_scope", "stream_interleave_no_fragment", "active_subscription", "timeline",
-  "timeline_flowcard_barrier", "entry_live_absorb",
+  "finalize_tail_fragment_absorb", "timeline_flowcard_barrier", "entry_live_absorb",
   "recovery_mutable_entries", "recovery_dedupe_draft150", "recovery_cursor_isolation",
   "recovery_loadmore_viewseq", "recovery_concurrent_afterreset", "recovery_compact_completed_local", "recovery_race_tail_process_done", "recovery_race_targeted_entryids", "recovery_race_initial_anchor",
 ];
@@ -411,7 +411,7 @@ internal class TimelineBridge {
     throw error;
   }
   assert.deepEqual(result.split(/\r?\n/).filter((line) => line.startsWith("PASS ")).map((line) => line.slice(5)), cases);
-  assert.match(result, /^RESULT cases=45$/m);
+  assert.match(result, /^RESULT cases=46$/m);
   t.diagnostic(result.trim());
 });
 
@@ -1565,6 +1565,21 @@ fun main() = runBlocking {
         val other = tool.copy(id = 7, liveSessionId = "s2")
         val next = tool.copy(id = 8, birthHistoryId = 502)
         check(b.order(listOf(card), listOf(tool, other, next)) == listOf(card, other, next))
+    }
+    scenario("finalize_tail_fragment_absorb") {
+        // 长回复定稿行先于尾部 chunk 到达：prompt.done 结算时必须立即吸收纯尾部 live 片段，
+        // 否则 Android 的在途条目尾键会把它钉到汇总之后，形成“过程尾巴盖过结论”的阅读顺序
+        val b = TimelineBridge()
+        try {
+            val full = "## 完成情况\n前缀过程与验证细节\njson-evidence-tail"
+            val tail = "json-evidence-tail"
+            b.chatItems.add(ChatItem.Assistant(-500, full, "worker", 200))
+            b.chatItems.add(ChatItem.Assistant(7, tail, "worker", 300))
+            b.finish(tail)
+            val liveLeft = b.chatItems.filterIsInstance<ChatItem.Assistant>().count { it.id > 0L }
+            val finalCount = b.chatItems.count { it is ChatItem.Assistant && it.id == -500L }
+            check(liveLeft == 0 && finalCount == 1) { "tail liveLeft=\$liveLeft finalCount=\$finalCount" }
+        } finally { b.close() }
     }
     scenario("timeline_flowcard_barrier") {
         // B4 回归：中段陈旧在途项不构成屏障——卡落在尾部连续在途段之前、最后落库行之后

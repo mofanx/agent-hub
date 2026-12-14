@@ -909,9 +909,11 @@ export const useHubStore = create<State & Actions>((set, get) => {
     }
   };
 
-  // 持久化 author 为 "名字 (来源)"，live 项用房内成员名，两者视为同一作者
+  // 持久化 author 为成员展示名（name·agent·origin，旧格式 "名字 (来源)"），live 项可能只拿成员原名
   const sameAuthor = (h: Pick<ChatItem, "author">, it: Pick<ChatItem, "author">): boolean =>
     h.author === it.author ||
+    (h.author ?? "").startsWith(`${it.author}·`) ||
+    (it.author ?? "").startsWith(`${h.author}·`) ||
     (h.author ?? "").startsWith(`${it.author} (`) ||
     (it.author ?? "").startsWith(`${h.author} (`);
 
@@ -941,18 +943,22 @@ export const useHubStore = create<State & Actions>((set, get) => {
         );
       case "system":
         return near.some((h) => h.kind === "system" && h.text === it.text);
-      case "assistant":
+      case "assistant": {
         // 指纹级匹配不限 300s 窗口但带时序门控：同作者 +（live 不晚于持久化 at，
         // 或历史行 id 晚于 live 条目出生水位——新行免疫时钟偏斜）+
-        // 全文相等或互为前缀（含持久化截断为前缀）
+        // 全文相等、互为前缀或连续片段包含（定稿行先到时，迟到尾块常只是全文中间/末尾片段）。
+        // replyText 已由 prompt.done 盖章为同回合输出，豁免时序门控——否则定稿行先归位会把
+        // maxHistIdSeen 推进，其后重建的迟到尾块反而被出生水位永久拒之门外。
+        const covers = (full: string, part: string) => full.length > 0 && part.length > 0 && (part.startsWith(full) || full.includes(part));
         return hist.some(
           (h) =>
             h.kind === "assistant" &&
             sameAuthor(h, it) &&
-            (h.at == null || it.at == null || (serverAtOf(it) ?? it.at) <= h.at ||
+            (it.replyText != null || h.at == null || it.at == null || (serverAtOf(it) ?? it.at) <= h.at ||
               (it.birthHistoryId != null && h.historyId != null && h.historyId > it.birthHistoryId)) &&
-            (h.text === (it.replyText ?? it.text) || h.text.startsWith(it.replyText ?? it.text) || (it.replyText ?? it.text).startsWith(h.text)),
+            (covers(h.text, it.text) || (it.replyText != null && covers(h.text, it.replyText))),
         );
+      }
       case "thought":
         return hist.some(
           (h) =>
@@ -1561,9 +1567,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
       return it;
     });
+    // 定稿行可能先于最后一批 chunk 归位：尾块被吸收后又以"纯尾部片段"重建。
+    // prompt.done 是最后一次结算点，立即按现有历史吸收这些片段，不等下一次 merge。
+    const hist = next.filter((it) => it.historyId != null);
+    const cleaned = next.filter((it) =>
+      !((it.kind === "assistant" || it.kind === "thought") && it.historyId == null &&
+        sameAuthor(it, { author }) && isCoveredByHistory(it, hist)));
     // 流式标记摘除后按归位键重排：streaming 尾键期 append 的项回到真实 at 序位，
     // 不再滞留尾部等下一次 merge 自愈
-    if (changed) set({ chatItems: next.sort(compareTimeline) });
+    if (changed || cleaned.length !== next.length) set({ chatItems: cleaned.sort(compareTimeline) });
   };
 
   const handleEvent = (obj: Record<string, unknown>) => {
@@ -2747,10 +2759,12 @@ export const useHubStore = create<State & Actions>((set, get) => {
 
   const parseRoom = (o: Record<string, unknown>): RoomInfo => {
     const memberConns: Record<string, string> = {};
+    const memberDisplay: Record<string, string> = {};
     const members = ((o.members as unknown[] | undefined) ?? []).map((it) => {
       const m = it as Record<string, unknown>;
       const sid = String(m.sessionId ?? "");
       if (m.connectionId) memberConns[sid] = String(m.connectionId);
+      if (m.displayName) memberDisplay[sid] = String(m.displayName);
       return [sid, String(m.name ?? "")] as [string, string];
     });
     const stringOrNull = (v: unknown) => (v ? String(v) : null);
@@ -2785,6 +2799,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       roomId: String(o.roomId ?? ""),
       name: String(o.name ?? ""),
       memberConns,
+      memberDisplay,
       mode: String(o.mode ?? "mention"),
       activeSpeaker: stringOrNull(o.activeSpeaker),
       subMode: stringOrNull(o.subMode),
@@ -4630,13 +4645,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
     clearSelection: () => set({ selectedIds: { sessions: [], rooms: [] } }),
 
     sessionName: (sessionId: string) => {
-      const s = get().sessions.find((it) => it.sessionId === sessionId);
-      if (s) return get().displayName(s);
       const r = get().currentRoom;
       if (r) {
+        const display = r.memberDisplay?.[sessionId];
+        if (display) return display;
         const m = r.members.find((it) => it[0] === sessionId);
         if (m) return m[1];
       }
+      const s = get().sessions.find((it) => it.sessionId === sessionId);
+      if (s) return get().displayName(s);
       return sessionId;
     },
 
