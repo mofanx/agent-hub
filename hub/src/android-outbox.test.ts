@@ -2105,7 +2105,7 @@ fun main() = runBlocking {
             check(b.chatCache["room:r1"]?.none { it is ChatItem.Flow && it.flowId == "f-51" } == true) { "anchor 页 f-51 不污染 normal cache" }
         } finally { b.close() }
     }
-    check(count == 45)
+    check(count == 46)
     println("RESULT cases=$count")
 }
 `;
