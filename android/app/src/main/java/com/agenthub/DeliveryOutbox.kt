@@ -596,6 +596,7 @@ internal class DeliveryRecovery(
     private class State {
         val mutex = Mutex()
         var cursor = 0L
+        var cursorAt = 0L
         var revision = 0
         val drafts = mutableSetOf<Long>()
     }
@@ -603,8 +604,28 @@ internal class DeliveryRecovery(
 
     fun clear() = states.clear()
     fun forget(key: String) { states.remove(key) }
+
+    /** 水位快照：cursor/revision/drafts 三元组——热槽回放后增量补漏与 draft 钉扎状态可续用 */
+    data class Watermark(val cursor: Long, val cursorAt: Long, val revision: Int, val drafts: Set<Long>)
+
+    fun snapshotAll(): Map<String, Watermark> = states.mapValues { (_, s) ->
+        Watermark(s.cursor, s.cursorAt, s.revision, s.drafts.toSet())
+    }
+
+    fun restoreAll(snapshot: Map<String, Watermark>) {
+        for ((key, wm) in snapshot) {
+            val s = states.getOrPut(key) { State() }
+            if (wm.cursor >= s.cursor) {
+                s.cursor = wm.cursor
+                s.cursorAt = maxOf(s.cursorAt, wm.cursorAt)
+            }
+            s.revision = maxOf(s.revision, wm.revision)
+            s.drafts.addAll(wm.drafts)
+        }
+    }
     fun changed(key: String) { states.getOrPut(key) { State() }.revision++ }
     fun cursor(key: String) = states[key]?.cursor ?: 0L
+    fun revision(key: String) = states[key]?.revision ?: 0
     fun retainDrafts(key: String, ids: Set<Long>) { states[key]?.drafts?.retainAll(ids) }
     fun isDraftId(key: String, id: Long) = states[key]?.drafts?.contains(id) == true
 
@@ -615,11 +636,18 @@ internal class DeliveryRecovery(
         (row["id"] as? JsonPrimitive)?.takeIf { !it.isString }?.longOrNull?.takeIf { it > 0 }
             ?: error("history_sync_invalid")
 
+    private fun rowAt(row: JsonObject) = (row["at"] as? JsonPrimitive)?.longOrNull ?: 0L
+
     fun remember(key: String, rows: List<JsonObject>, baseline: Boolean = false, advance: Boolean = false) {
         val state = states.getOrPut(key) { State() }
-        val max = rows.maxOfOrNull { rowId(it) } ?: 0L
-        if (advance || (baseline && state.cursor == 0L)) state.cursor = maxOf(state.cursor, max)
+        val maxRow = rows.maxByOrNull { rowId(it) }
+        if (maxRow != null && (advance || (baseline && state.cursor == 0L)) && rowId(maxRow) > state.cursor) {
+            state.cursor = rowId(maxRow)
+            state.cursorAt = rowAt(maxRow)
+        }
         rows.forEach { row ->
+            // 水位行原位定稿（at-bump）重见：at 推进而不动 id——下次 sinceAt 携带新原值避免重复回发
+            if (rowId(row) == state.cursor) state.cursorAt = maxOf(state.cursorAt, rowAt(row))
             when ((row["draft"] as? JsonPrimitive)?.intOrNull) {
                 1 -> state.drafts.add(rowId(row))
                 0 -> state.drafts.remove(rowId(row))
@@ -642,6 +670,15 @@ internal class DeliveryRecovery(
                 put("limit", 50)
                 put("ifcAuthorized", true)
             }
+            fun sinceParams(limit: Int = 200) = buildJsonObject {
+                put("${scope}Id", id)
+                put("sinceId", state.cursor)
+                // 双键语义：sinceAt 传水位行 at 原值——原位定稿（at-bump）行进增量；
+                // 无 cursorAt（旧快照/零值）退化为纯 id 弱语义（契约明示，不多发不漏真增量）
+                if (state.cursorAt > 0) put("sinceAt", state.cursorAt)
+                put("limit", limit)
+                put("ifcAuthorized", true)
+            }
             val cards = mutableSetOf<Long>()
             fun apply(batch: List<JsonObject>, reset: Boolean, revision: Int, requestItems: Set<Any>) {
                 batch.filter { (it["kind"] as? JsonPrimitive)?.contentOrNull in setOf("flow", "decision") }
@@ -649,17 +686,9 @@ internal class DeliveryRecovery(
                 applyRows(key, batch, reset, revision == state.revision, requestItems)
             }
             checkCurrent()
-            if (refreshHistory) {
-                beforeReset(key)
-                val revision = state.revision
-                val requestItems = captureItems(key)
-                val response = rpc("$scope.history", tailParams())
-                checkCurrent()
-                onTail(key, response)
-                val batch = rows(response)
-                apply(batch, true, revision, requestItems)
-                remember(key, batch)
-                state.cursor = batch.maxOfOrNull { rowId(it) } ?: 0L
+
+            // 钉扎 draft/可变条目重读：incremental 双键已覆盖休眠期定稿，此处仅兜底在途草稿
+            suspend fun repin() {
                 val pinned = (state.drafts.toSet() + mutableEntries(key)).distinct()
                 for (ids in pinned.chunked(200)) {
                     val revision = state.revision
@@ -674,6 +703,60 @@ internal class DeliveryRecovery(
                     apply(batch, false, revision, requestItems)
                     remember(key, batch)
                 }
+            }
+
+            // 冷路径 legacy：tail-50 reset 全量 + onTail 分页锚点
+            suspend fun legacyTail() {
+                val revision = state.revision
+                val requestItems = captureItems(key)
+                val response = rpc("$scope.history", tailParams())
+                checkCurrent()
+                onTail(key, response)
+                val batch = rows(response)
+                PerfTrace.mark("recover.tail", "scope=$key n=${batch.size}")
+                apply(batch, true, revision, requestItems)
+                remember(key, batch)
+                state.cursor = batch.maxOfOrNull { rowId(it) } ?: 0L
+                state.cursorAt = batch.maxByOrNull { rowId(it) }?.let { rowAt(it) } ?: 0L
+                repin()
+            }
+
+            // 增量分页：sinceId+sinceAt 升序补漏，merge-by-id 幂等（reset=false）。
+            // 返回 false=truncated/超页数上限——调用方回退 legacy tail 全量
+            suspend fun incrementalPages(first: JsonObject? = null): Boolean {
+                var response = first
+                var pages = 0
+                while (true) {
+                    val revision = state.revision
+                    val requestItems = captureItems(key)
+                    if (response == null) {
+                        response = rpc("$scope.history", sinceParams())
+                        checkCurrent()
+                    }
+                    if ((response["truncated"] as? JsonPrimitive)?.booleanOrNull == true) return false
+                    val batch = rows(response)
+                    if (pages == 0) PerfTrace.mark("recover.since", "scope=$key n=${batch.size} from=${state.cursor}")
+                    apply(batch, false, revision, requestItems)
+                    remember(key, batch, advance = true)
+                    pages++
+                    val hasMore = (response["hasMore"] as? JsonPrimitive)?.booleanOrNull == true ||
+                        (response["entriesHasMore"] as? JsonPrimitive)?.booleanOrNull == true
+                    if (!hasMore || batch.isEmpty()) return true
+                    if (pages >= 20) return false
+                    response = null
+                }
+            }
+
+            val incremental = state.cursor > 0
+            val roomComposite = incremental && scope == "room"
+            if (refreshHistory) {
+                beforeReset(key)
+                if (!incremental) {
+                    legacyTail()
+                } else if (scope == "session") {
+                    if (!incrementalPages()) legacyTail() else repin()
+                }
+                // room+incremental：时间线由 room.sync 复合承担（省 1 RTT），在 roomsync 阶段落地
             }
             val ids = if (refreshHistory) (knownCards(key) + cards).distinct().filter { it > 0 } else emptyList()
             if (scope != "room") {
@@ -700,12 +783,32 @@ internal class DeliveryRecovery(
                         put("roomId", id)
                         put("ifcAuthorized", true)
                         if (protocol == 1) put("knownCardIds", JsonArray(chunk.map { JsonPrimitive(it) }))
+                        if (roomComposite && refreshHistory && protocol == 1) {
+                            put("sinceId", state.cursor)
+                            if (state.cursorAt > 0) put("sinceAt", state.cursorAt)
+                            put("limit", 200)
+                        }
                     })
                     checkCurrent()
                     if (revision != state.revision) continue
                     if (response["flow"] == null) error("history_snapshot_invalid")
+                    PerfTrace.mark("recover.roomsync", "scope=$key")
                     applyRoom(key, response)
                     if (protocol == 1) apply(rows(response, "cards"), false, revision, requestItems)
+                    if (roomComposite && refreshHistory) {
+                        // 复合增量：truncated→legacy tail 回退；否则 entries merge 落库+续页
+                        val entriesTruncated = (response["entriesTruncated"] as? JsonPrimitive)?.booleanOrNull == true
+                        if (entriesTruncated) {
+                            legacyTail()
+                        } else if ((response["entries"] as? JsonArray) != null) {
+                            val ok = incrementalPages(response)
+                            if (ok) repin() else legacyTail()
+                        } else {
+                            // 老 hub 不认识 sinceId（静默忽略→响应无 entries）——增量丢失不可接受，
+                            // 按 truncated 同等回退 legacy tail，行为与旧版客户端完全一致
+                            legacyTail()
+                        }
+                    }
                     snapshot = response
                     applied = true
                     break

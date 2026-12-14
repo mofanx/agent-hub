@@ -108,6 +108,7 @@ const tsAst = requireDesktop(requireDesktop.resolve("typescript")) as {
   transpileModule: (src: string, opts: unknown) => { outputText: string };
   isCaseClause: (n: unknown) => boolean;
   isStringLiteral: (n: unknown) => boolean;
+  isFunctionDeclaration: (n: unknown) => boolean;
   forEachChild: (n: unknown, cb: (n: unknown) => unknown) => void;
   ScriptTarget: { Latest: unknown; ES2020: unknown };
   ScriptKind: { TS: unknown };
@@ -133,9 +134,27 @@ function extractIndexCaseBody(label: string): string {
   return body;
 }
 
+/** 提取 index.ts 顶层工具函数源码（纯函数桩注入沙盒用，与真实实现零漂移） */
+function extractIndexFunction(name: string): string {
+  const text = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const sf = tsAst.createSourceFile("index.ts", text, tsAst.ScriptTarget.Latest, true, tsAst.ScriptKind.TS) as never;
+  let body = "";
+  const visit = (n: { getText?: () => string; name?: { text?: string } } & Record<string, unknown>) => {
+    if (body) return;
+    if (tsAst.isFunctionDeclaration(n) && (n as { name?: { text?: string } }).name?.text === name) {
+      body = (n as { getText: () => string }).getText();
+      return;
+    }
+    tsAst.forEachChild(n, visit as never);
+  };
+  tsAst.forEachChild(sf, visit as never);
+  if (!body) throw new Error("function not found: " + name);
+  return body;
+}
+
 function compileIndexCase(body: string, sandbox: Record<string, unknown>): IndexCaseRunner {
   const fn = tsAst.transpileModule(
-    `module.exports = async (req) => ${body};`,
+    `${extractIndexFunction("parseSinceParams")}\nmodule.exports = async (req) => ${body};`,
     { compilerOptions: { target: tsAst.ScriptTarget.ES2020, module: tsAst.ModuleKind.CommonJS } },
   ).outputText;
   const box: Record<string, unknown> = { module: { exports: null }, console, Date, Promise, Error, String, Array, Number, Object, JSON, Set, Map, RegExp, clientMessageFlowState,

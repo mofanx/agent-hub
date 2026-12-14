@@ -118,6 +118,19 @@ class HubClient(
         }
     }
 
+    /** 活性探针判劣后强制重拨：丢弃当前 socket 立即冷启（connect 幂等分支不会重连活链） */
+    fun forceReconnect() {
+        actor {
+            if (!shouldReconnect || state.terminal) return@actor
+            reconnectJob?.cancel()
+            reconnectJob = null
+            attemptGen++
+            hardClose(notify = true)
+            reconnectDelayMs = 1000L
+            doConnect()
+        }
+    }
+
     fun kickReconnect() {
         actor {
             if (!shouldReconnect || isConnected || state == HubConnectionState.Connecting || state.terminal) return@actor
@@ -172,6 +185,9 @@ class HubClient(
                     onEvent?.invoke(obj)
                     val id = (obj["id"] as? JsonPrimitive)?.intOrNull
                     if (id != null && pending.containsKey(id)) { pending.remove(id)?.complete(obj); return@actor }
+                    // 无 collect 订阅者（service 后台链路仅走 onEvent）时不入 flow——
+                    // 否则 buffer 满后 emitTail 协程链无限泄漏，接管瞬间还会灌入陈旧事件
+                    if (_events.subscriptionCount.value <= 0) return@actor
                     val tailDone = emitTail?.isCompleted != false
                     if (tailDone) emitTail = null
                     if (emitTail == null) {

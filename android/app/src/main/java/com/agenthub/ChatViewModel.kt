@@ -41,6 +41,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -927,12 +928,16 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (key == "background_stop_reason" || key == "attention_status") viewModelScope.launch { refreshBackgroundStatus() }
     }
     /** 统一 RPC 入口：换绑后旧 epoch 完成的应答直接作废，防跨 hub 串台 */
-    suspend fun hubCall(method: String, params: JsonObject = JsonObject(emptyMap())): JsonObject {
+    suspend fun hubCall(method: String, params: JsonObject = JsonObject(emptyMap()), timeoutMs: Long = 30_000): JsonObject {
         val epoch = profileEpoch
-        val result = hub.call(method, params)
+        val result = hub.call(method, params, timeoutMs)
         if (epoch != profileEpoch) throw HubRpcException(JsonPrimitive("stale profile"))
         return result
     }
+
+    /** 水合期幂等只读 RPC：4s 分层超时（业务调用仍走 30s 默认），劣化链路不再 30s×重试干等 */
+    private suspend fun hydrateCall(method: String, params: JsonObject = JsonObject(emptyMap())): JsonObject =
+        hubCall(method, params, 4_000)
 
     val profiles = mutableStateListOf<ConnProfile>()
 
@@ -2355,7 +2360,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (prevKey != null && prevKey != address && connectionWanted) parkToSlot(prevKey)
         var restored = slots.remove(address)
         Log.i("agenthub", "connect to=$address prev=$prevKey slotReplay=${restored != null}")
-        if (restored != null && (prevKey == address || restored.client.state.terminal)) {
+        if (restored != null && prevKey == address) {
             restored.badgeJob?.cancel()
             restored.badgeSyncJob?.cancel()
             restored.client.disconnect()
@@ -2364,7 +2369,14 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         // 无槽位时接管 service 后台链路 socket：已连则免握手直接激活（connect 内幂等分支）
         val adopted = if (restored == null && prevKey != address) HubService.takeLink(address) else null
         if (adopted != null) PerfTrace.mark("ws.adopt", "addr=$address connected=${adopted.isConnected}")
-        val client = restored?.client ?: adopted ?: HubClient(viewModelScope) { stringsFor(lang) }
+        // terminal 槽位：socket 作废（auth 失败等终态不会自愈）但快照保留——先回放 UI 再冷连追平
+        val slotSocketDead = restored != null && (restored.client.state.terminal || restored.socketDied)
+        val client = when {
+            restored != null && !restored.client.state.terminal -> restored.client
+            adopted != null -> adopted
+            else -> HubClient(viewModelScope) { stringsFor(lang) }
+        }
+        if (restored != null && restored.client.state.terminal) restored.client.disconnect()
         hub = client
         resetConnection(clearSaved = savedHubConnection(getApplication()) != profile, disconnectHub = restored == null && adopted == null)
         deliveryOrigin = deliveryOriginFor(address, token, publicToken)
@@ -2380,14 +2392,32 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         connectError = null
         var openedOnce = restored != null
         wireActiveCallbacks(client, epoch)
+        // 热链快车道：槽位 socket 连续无断（休眠期无事件缺口）——发件箱可即时绑定恢复，
+        // 追平与水合全量降为后台；socketDied/新 socket 走常轨 gated 恢复
+        var linkDegraded = false
+        val fastPath = restored != null && !slotSocketDead && client.isConnected
         if (restored != null) {
             // 槽位回放：字段灌回 + 徽章下线 + detail 重订阅 + 恢复追平休眠窗口
             restored.badgeJob?.cancel()
             restored.badgeSyncJob?.cancel()
             restoreSlot(restored)
+            if (::deliveryRecovery.isInitialized) deliveryRecovery.restoreAll(restored.recoveryWatermarks)
             PerfTrace.mark("swap.ready", "addr=$address slot=true")
             hubBadges.remove(address)
             connectionState = client.state
+            if (fastPath) {
+                // 热链即时绑定发件箱身份并抬门：发送正确性由 drain 时 server 端 validation 保证，
+                // 不依赖缓存新鲜度；探针判劣会重新落闸走 gated 恢复
+                adoptDeliveryInfo(buildJsonObject {
+                    put("hubId", restored.deliveryHubId?.let { JsonPrimitive(it) } ?: JsonNull)
+                    put("maxReplayAgeMs", restored.deliveryMaxAgeMs)
+                    put("deliveryProtocol", restored.deliveryProtocol)
+                    if (restored.chunkedAttachments) put("attachments", buildJsonObject { put("version", 1) })
+                })
+                deliveryReady = true
+                PerfTrace.mark("send.ready", "addr=$address hot=true")
+                delivery.resume()
+            }
         }
         hubBadges.remove(address)
         val url = buildWsUrl(address, token)
@@ -2411,7 +2441,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (!openedOnce) screen = Screen.Sessions
                     openedOnce = true
                     subscribeScope()
-                    startDeliveryRecovery(epoch, generation)
+                    startDeliveryRecovery(epoch, generation, fastPath = fastPath && !linkDegraded,
+                        onLinkDegraded = { linkDegraded = true })
                 }
             },
             onFailure = { msg ->
@@ -2484,12 +2515,55 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         delivery.records.filter { currentDelivery(it) }.forEach { recordDelivery(it) }
     }
 
-    private fun startDeliveryRecovery(epoch: Int = profileEpoch, generation: Int = missionConnectionGeneration) {
+    /**
+     * 恢复管线分两档：
+     * - fastPath（热槽 socket 连续无断）：发送门已随回放抬起，1.5s 活性探针判劣即 forceReconnect 降级重走 gated；
+     *   全量水合与 scope 追平纯后台化，不挡输入。
+     * - 常轨：syncRefreshAll + scope 追平串行 gated，但水合 RPC 走 4s/5s 分层超时而非 30s 干等。
+     */
+    private fun startDeliveryRecovery(
+        epoch: Int = profileEpoch,
+        generation: Int = missionConnectionGeneration,
+        fastPath: Boolean = false,
+        onLinkDegraded: (() -> Unit)? = null,
+    ) {
         val seq = ++warmupSeq
-        deliveryReady = false
+        if (!fastPath) deliveryReady = false
         recoveryJob?.cancel()
         recoveryJob = viewModelScope.launch {
-            repeat(3) { attempt ->
+            if (fastPath) {
+                // 活性探针：黑洞 socket（半开 NAT/中继劣化）1.5s 内无应答即弃链重拨，不再 30s 干等
+                launch {
+                    val alive = runCatching {
+                        hubCall("agent.info", timeoutMs = 1_500)
+                        true
+                    }.getOrDefault(false)
+                    if (!alive && currentConnection(epoch, generation)) {
+                        PerfTrace.mark("probe.fail", "addr=${currentProfile?.address}")
+                        deliveryReady = false
+                        onLinkDegraded?.invoke()
+                        hub.forceReconnect()
+                    } else if (alive) {
+                        PerfTrace.mark("probe.ok", "addr=${currentProfile?.address}")
+                    }
+                }
+                launch {
+                    val ok = runCatching { syncRefreshAll(generation, epoch, ::adoptDeliveryInfo) }.getOrDefault(false)
+                    if (!ok && currentConnection(epoch, generation)) {
+                        delay(400)
+                        runCatching { syncRefreshAll(generation, epoch, ::adoptDeliveryInfo, force = true) }
+                    }
+                }
+                val key = scopeKey()
+                if (key != null) launch { runCatching { recoverScope(key) } }
+                openPendingAttention()
+                historyLoading = false
+                return@launch
+            }
+            // 预算耗尽不再恒 false 卡死：前 3 次快退避（250/500/750ms），之后 30s 退避持续重试——
+            // gateway 抖动/中继重注册的长尾恢复无需用户重连即可自愈；连接换代即自然退出
+            var attempt = 0
+            while (currentConnection(epoch, generation) && seq == warmupSeq) {
                 try {
                     if (!syncRefreshAll(generation, epoch, ::adoptDeliveryInfo)) error("recovery_snapshot_unavailable")
                     if (!currentConnection(epoch, generation) || seq != warmupSeq) return@launch
@@ -2513,6 +2587,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     if (!currentConnection(epoch, generation) || seq != warmupSeq) return@launch
                     deliveryReady = true
+                    PerfTrace.mark("send.ready", "addr=${currentProfile?.address} hot=false attempts=$attempt")
                     // 第三闸：recovery 直拷 delivery.error 同样按本连接在途记录过滤瞬态错误
                     deliveryError = if (delivery.error != null && delivery.error in setOf(
                             "context", "sync", "expired", "attachments", "unsupported") &&
@@ -2527,8 +2602,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     if (e is CancellationException) throw e
                     if (!currentConnection(epoch, generation) || seq != warmupSeq) return@launch
                     deliveryError = "sync"
-                    if (attempt < 2) delay(250L * (attempt + 1))
+                    delay(if (attempt < 2) 250L * (attempt + 1) else 30_000L)
                 }
+                attempt++
             }
         }
     }
@@ -2649,6 +2725,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         var subscribedTaskIds = setOf<String>()
         var taskIdSubRoomId: String? = null
         var deliveryReady = false
+        var socketDied = false
+        var recoveryWatermarks = mapOf<String, DeliveryRecovery.Watermark>()
         var deliveryError: String? = null
         var deliveryOrigin = ""
         var deliveryHubId: String? = null
@@ -2766,6 +2844,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         slot.chunkedAttachments = chunkedAttachments
         slot.deliveryMaxAgeMs = deliveryMaxAgeMs
         slot.deliveryFiles = deliveryFiles.toMap()
+        slot.recoveryWatermarks = if (::deliveryRecovery.isInitialized) deliveryRecovery.snapshotAll() else emptyMap()
         slot.recoveryResetBase = recoveryResetBase.toMap()
         slot.anchorScopeKey = anchorScopeKey
         slot.latestServerAt = latestServerAt
@@ -2788,6 +2867,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         processFetchJobs.values.forEach { it.cancel() }
         processFetchJobs.clear()
         // 降级：socket 保活，改订 global 层，事件只进徽章
+        slot.socketDied = !parked.isConnected
         val badge = HubBadge(connected = parked.isConnected)
         badge.waitingFor = slot.badgeWaiting.size
         badge.pendingDecisions = slot.badgeDecisions.size
@@ -2805,7 +2885,10 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 }
             }
         }
-        parked.onClosed = { badge.connected = false }
+        parked.onClosed = {
+            badge.connected = false
+            slot.socketDied = true
+        }
         slot.badgeJob = viewModelScope.launch {
             parked.events.collect { obj ->
                 if (slots[key]?.client !== parked) return@collect
@@ -2955,6 +3038,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         selectedSearchGroup = slot.selectedSearchGroup
         subscribedTaskIds.addAll(slot.subscribedTaskIds)
         taskIdSubRoomId = slot.taskIdSubRoomId
+        deliveryReady = slot.deliveryReady
         deliveryError = slot.deliveryError
         deliveryHubId = slot.deliveryHubId
         deliveryProtocol = slot.deliveryProtocol
@@ -3045,6 +3129,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         taskIdSubRoomId = null
         anchorScopeKey = null
         recoveryResetBase.clear()
+        inflightRecoveries.clear()
+        lastFullSyncAt = 0L
+        syncInflight = null
         profileEpoch++
         missionConnectionGeneration++
         connectionWanted = false
@@ -3214,15 +3301,41 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         while (list.size > incoming.size) list.removeAt(list.size - 1)
     }
 
+    /** in-flight 单飞 + 新鲜度窗口：切 hub+进房典型路径不再并发重复 2-3 遍全量刷新 */
+    private var syncInflight: Deferred<Boolean>? = null
+    private var syncInflightKey = -1 to -1
+    private var lastFullSyncAt = 0L
+
     private suspend fun syncRefreshAll(
+        generation: Int = missionConnectionGeneration,
+        epoch: Int = profileEpoch,
+        onInfo: (JsonObject) -> Unit = {},
+        force: Boolean = false,
+    ): Boolean {
+        val inflight = syncInflight
+        if (inflight != null && inflight.isActive && syncInflightKey == (generation to epoch)) return inflight.await()
+        if (!force && lastFullSyncAt > 0 && System.currentTimeMillis() - lastFullSyncAt < 10_000) return true
+        val job = viewModelScope.async { runSyncRefreshAll(generation, epoch, onInfo) }
+        syncInflight = job
+        syncInflightKey = generation to epoch
+        try {
+            val result = job.await()
+            if (result) lastFullSyncAt = System.currentTimeMillis()
+            return result
+        } finally {
+            if (syncInflight === job) syncInflight = null
+        }
+    }
+
+    private suspend fun runSyncRefreshAll(
         generation: Int = missionConnectionGeneration,
         epoch: Int = profileEpoch,
         onInfo: (JsonObject) -> Unit = {},
     ): Boolean = coroutineScope {
         fun valid() = currentConnection(epoch, generation)
         if (!valid()) return@coroutineScope false
-        val infoReq = async { runCatching { hubCall("agent.info") } }
-        val connReq = async { runCatching { hubCall("connection.list") } }
+        val infoReq = async { runCatching { hydrateCall("agent.info") } }
+        val connReq = async { runCatching { hydrateCall("connection.list") } }
         try {
             val info = infoReq.await().getOrThrow()
             if (!valid()) return@coroutineScope false
@@ -3242,7 +3355,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             val cResult = connReq.await().getOrThrow()
             if (!valid()) return@coroutineScope false
             val cList = cResult["connections"]?.jsonArray ?: JsonArray(emptyList())
-                diffMergeList(connections, cList.map { c ->
+                PerfTrace.mark("sync.info", "conns=${cList.size}")
+            diffMergeList(connections, cList.map { c ->
                     val o = c.jsonObject
                     ConnectionInfo(
                         o["id"]!!.jsonPrimitive.content,
@@ -3267,7 +3381,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         async {
             try {
                 val busyRequest = ++busySeq
-                val result = hubCall("session.list")
+                val result = hydrateCall("session.list")
                 if (!valid()) return@async
                 val list = result["sessions"]?.jsonArray ?: return@async
                 val parsed = ArrayList<SessionInfo>(list.size)
@@ -3307,7 +3421,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         },
         async {
             try {
-                val result = hubCall("role.list")
+                val result = hydrateCall("role.list")
                 if (!valid()) return@async
                 val list = result["roles"]?.jsonArray ?: return@async
                 diffMergeList(roles, list.map { r ->
@@ -3330,7 +3444,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         async {
             try {
                 val connId = connections.firstOrNull()?.id
-                val result = if (connId != null) hubCall("skill.list", buildJsonObject { put("connectionId", connId) }) else hubCall("skill.list")
+                val result = if (connId != null) hydrateCall("skill.list", buildJsonObject { put("connectionId", connId) }) else hydrateCall("skill.list")
                 if (!valid()) return@async
                 val list = result["skills"]?.jsonArray ?: return@async
                 diffMergeList(skills, list.map { s ->
@@ -3348,7 +3462,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         },
         async {
             try {
-                val result = hubCall("room.list")
+                val result = hydrateCall("room.list")
                 if (!valid()) return@async
                 val list = result["rooms"]?.jsonArray ?: return@async
                 diffMergeList(rooms, list.map { parseRoom(it.jsonObject) }) { it.roomId }
@@ -3360,7 +3474,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         },
         async {
             try {
-                val result = hubCall("task.list")
+                val result = hydrateCall("task.list")
                 if (!valid()) return@async
                 val list = result["tasks"]?.jsonArray ?: return@async
                 diffMergeList(scheduledTasks, list.map { parseTask(it.jsonObject) }) { it.id }
@@ -3374,8 +3488,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         },
         )
         jobs.awaitAll()
+        PerfTrace.mark("sync.lists", "sessions=$sessionsReady rooms=$roomsReady")
         val decisionsReady = valid() && syncRefreshDecisions()
-        valid() && sessionsReady && roomsReady && tasksReady && missionsReady && decisionsReady
+        val done = valid() && sessionsReady && roomsReady && tasksReady && missionsReady && decisionsReady
+        if (done) PerfTrace.mark("sync.decisions", "ok=$decisionsReady")
+        done
     }
 
     private suspend fun syncRefreshMissions(retry: Boolean = true): Boolean {
@@ -3385,7 +3502,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val rev = missionEventRev
         missionLoading = true
         try {
-            val result = hubCall("mission.list")
+            val result = hydrateCall("mission.list")
             if (gen != missionConnectionGeneration || seq != missionListSeq) return false
             if (rev != missionEventRev) {
                 return retry && syncRefreshMissions(false)
@@ -3431,7 +3548,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val rev = decisionEventRev
         decisionLoading = true
         try {
-            val result = hubCall("decision.list")
+            val result = hydrateCall("decision.list")
             if (gen != missionConnectionGeneration || seq != decisionListSeq) return false
             if (rev != decisionEventRev) return retry && syncRefreshDecisions(false)
             val list = result["decisions"] as? JsonArray ?: return false
@@ -4494,21 +4611,23 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun refreshOpenedRoom(roomId: String, seq: Int, readOnly: Boolean) {
         viewModelScope.launch {
             try {
+                // single-flight+10s 新鲜度窗口：激活 recovery 刚同步过时此处直接跳过
                 syncRefreshAll()
                 if (seq != roomOpenSeq) return@launch
+                if (seq != roomOpenSeq || currentRoom?.roomId != roomId) return@launch
+                rooms.find { it.roomId == roomId }?.let { currentRoom = it }
+                // offline 成员后台预热：session/load 秒级开销不再阻塞开房与输入管线，
+                // 成员恢复完成后补一轮强制刷新对齐状态；sessionId 去重已在 hub 侧防重
                 if (!readOnly) {
                     val members = rooms.find { it.roomId == roomId }?.members.orEmpty()
                     val toResume = members.mapNotNull { (sid, _) -> sessions.find { it.sessionId == sid && it.offline } }
-                    // 成员会话并发恢复：N×session/load 串行是进房慢的主因，sessionId 去重已在 hub 侧防重；
-                    // runCatching 防单成员失败经 awaitAll 取消兄弟协程拖垮整房恢复
                     if (toResume.isNotEmpty()) {
-                        toResume.map { s -> async { runCatching { resumeOne(s) } } }.awaitAll()
-                        if (seq != roomOpenSeq) return@launch
-                        syncRefreshAll()
+                        viewModelScope.launch {
+                            toResume.map { s -> async { runCatching { resumeOne(s) } } }.awaitAll()
+                            if (seq == roomOpenSeq) syncRefreshAll(force = true)
+                        }
                     }
                 }
-                if (seq != roomOpenSeq || currentRoom?.roomId != roomId) return@launch
-                rooms.find { it.roomId == roomId }?.let { currentRoom = it }
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 connectError = e.message
@@ -4915,30 +5034,56 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    /** recoverScope 在途去重：同 generation/epoch/参数的在途调用直接 join 首个结果——
+     *  激活 recovery 与 openRoom/loadHistory 并发触发时 tail+roomsync 只跑一遍；
+     *  顺序调用不复用（draft 终结等权威状态每次必拉，契约语义不变）。 */
+    private class InflightRecovery(val generation: Int, val epoch: Int, val refreshHistory: Boolean, val deferred: Deferred<JsonObject?>)
+    private val inflightRecoveries = mutableMapOf<String, InflightRecovery>()
+
     private suspend fun recoverScope(key: String, refreshHistory: Boolean = true): JsonObject? {
         val generation = missionConnectionGeneration
         val epoch = profileEpoch
         val seq = roomOpenSeq
         val viewSeq = historyViewSeq
-        val ownsLoading = refreshHistory && scopeKey() == key && anchorScopeKey != key
-        if (ownsLoading) historyLoading = true
-        val visible = scopeItems(key) + if (anchorScopeKey == key && scopeKey() == key) chatItems else emptyList()
-        deliveryRecovery.retainDrafts(key, visible.mapNotNull { historyIdOf(it) }.toSet())
+        val inflight = inflightRecoveries[key]
+        if (inflight != null && inflight.generation == generation && inflight.epoch == epoch &&
+            inflight.refreshHistory == refreshHistory && inflight.deferred.isActive) {
+            try {
+                return inflight.deferred.await()
+            } catch (e: CancellationException) {
+                // 首个调用者失效（如 roomOpenSeq 推进使其 recovery_stale）——自身捕获的 seq 更新，
+                // 落到自身恢复路径重试而非静默跳过 tail 拉取；自身协程被取消则照常传播
+                if (!kotlinx.coroutines.currentCoroutineContext().isActive) throw e
+            }
+        }
+        val deferred = viewModelScope.async {
+            val ownsLoading = refreshHistory && scopeKey() == key && anchorScopeKey != key
+            if (ownsLoading) historyLoading = true
+            val visible = scopeItems(key) + if (anchorScopeKey == key && scopeKey() == key) chatItems else emptyList()
+            deliveryRecovery.retainDrafts(key, visible.mapNotNull { historyIdOf(it) }.toSet())
+            try {
+                deliveryRecovery.recover(key, deliveryProtocol, refreshHistory) {
+                    currentConnection(epoch, generation) && (!refreshHistory || roomOpenSeq == seq)
+                }
+            } finally {
+                if (ownsLoading && historyViewSeq == viewSeq && scopeKey() == key && anchorScopeKey != key) {
+                    historyLoading = false
+                }
+            }
+        }
+        val entry = InflightRecovery(generation, epoch, refreshHistory, deferred)
+        inflightRecoveries[key] = entry
         try {
-            return deliveryRecovery.recover(key, deliveryProtocol, refreshHistory) {
-                currentConnection(epoch, generation) && (!refreshHistory || roomOpenSeq == seq)
-            }
+            return deferred.await()
         } finally {
-            if (ownsLoading && historyViewSeq == viewSeq && scopeKey() == key && anchorScopeKey != key) {
-                historyLoading = false
-            }
+            if (inflightRecoveries[key] === entry) inflightRecoveries.remove(key)
         }
     }
 
     private suspend fun recoveryRpc(method: String, params: JsonObject): JsonObject {
         val generation = missionConnectionGeneration
         val epoch = profileEpoch
-        val result = hubCall(method, params)
+        val result = hubCall(method, params, 5_000)
         check(currentConnection(epoch, generation)) { "recovery_stale" }
         return result
     }

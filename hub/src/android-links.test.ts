@@ -58,12 +58,14 @@ test("Android HubLinkManager: real JVM source with fake WebSockets", { timeout: 
   const strings = path.join(directory, "Strings.kt");
   const fixture = path.join(directory, "Test.kt");
   const attention = path.join(directory, "Attention.kt");
+  const perfTrace = path.join(directory, "PerfTrace.kt");
   const notifier = fs.readFileSync(path.join(root, "android/app/src/main/java/com/agenthub/Notifier.kt"), "utf8");
   const pure = notifier.slice(notifier.indexOf("internal data class AttentionTarget"), notifier.indexOf("object Notifier"));
   assert.ok(pure.includes("internal class AttentionLedger"));
   fs.writeFileSync(attention, "package com.agenthub\nimport kotlinx.serialization.json.*\n" +
     "import kotlinx.coroutines.NonCancellable\nimport kotlinx.coroutines.withContext\n" +
     "import kotlinx.coroutines.sync.Mutex\nimport kotlinx.coroutines.sync.withLock\n" + pure);
+  fs.writeFileSync(perfTrace, "package com.agenthub\ninternal object PerfTrace { fun mark(event: String, extra: String = \"\") {} }\n");
   fs.writeFileSync(strings, stringsStub);
   fs.writeFileSync(fixture, kotlinFixture);
   execFileSync(java, ["-Xmx512m", "-cp", jars.join(path.delimiter),
@@ -71,7 +73,7 @@ test("Android HubLinkManager: real JVM source with fake WebSockets", { timeout: 
     "-jvm-target", "17", "-d", output,
     ...["HubClient.kt", "HubLinkManager.kt", "DeliveryOutbox.kt"].map((name) =>
       path.join(root, "android", "app", "src", "main", "java", "com", "agenthub", name)),
-    strings, fixture, attention], { encoding: "utf8", timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] });
+    strings, fixture, attention, perfTrace], { encoding: "utf8", timeout: 90_000, stdio: ["ignore", "pipe", "pipe"] });
   let result: string;
   try {
     result = execFileSync(java, ["-cp", [output, runtime].join(path.delimiter), "TestKt"],

@@ -269,6 +269,22 @@ function repairHistoryAtStartup(): void {
 
 repairHistoryAtStartup();
 
+/** 双键水位参数解析：sinceId（必填触发）+ sinceAt（可选增强）。
+ *  语义契约见 Store.readSinceId——id 增量 ∪ 原位定稿行；sinceId 非法即抛错。 */
+function parseSinceParams(
+  params: Record<string, unknown> | undefined,
+): { sinceId: number; sinceAt: number | undefined } | undefined {
+  const raw = params?.sinceId;
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "number" || !Number.isSafeInteger(raw) || raw < 0) {
+    throw new Error("sinceId must be a non-negative safe integer");
+  }
+  const atRaw = params?.sinceAt;
+  const sinceAt =
+    typeof atRaw === "number" && Number.isFinite(atRaw) && atRaw > 0 ? atRaw : undefined;
+  return { sinceId: raw, sinceAt };
+}
+
 function parseEventAction(raw: unknown): EventAction {
   const actions: EventAction[] = ["add", "modify", "delete", "rename", "command", "test", "decision", "filter"];
   const a = String(raw ?? "").toLowerCase();
@@ -2909,6 +2925,11 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         return { entries: store.readEntries("session", sessionId, [...new Set(entryIds)]), hasMore: false };
       }
       const limit = Number(req.params?.limit ?? 200);
+      const since = parseSinceParams(req.params);
+      if (since) {
+        const inc = store.readSinceId("session", sessionId, since.sinceId, since.sinceAt, limit);
+        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
+      }
       const afterId = req.params?.afterId;
       const afterIdNum =
         typeof afterId === "number" && Number.isFinite(afterId) ? afterId : undefined;
@@ -2953,6 +2974,11 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         return { entries: store.readEntries("room", roomId, [...new Set(entryIds)]), hasMore: false };
       }
       const limit = Number(req.params?.limit ?? 200);
+      const since = parseSinceParams(req.params);
+      if (since) {
+        const inc = store.readSinceId("room", roomId, since.sinceId, since.sinceAt, limit);
+        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
+      }
       const afterId = req.params?.afterId;
       const afterIdNum =
         typeof afterId === "number" && Number.isFinite(afterId) ? afterId : undefined;
@@ -3196,6 +3222,16 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         throw new Error("knownCardIds must be positive integers, max 200");
       }
       const ids = (dedup ?? []) as number[];
+      // 水位增量补漏：sinceId+sinceAt 双键——主流 id 增量 ∪ 原位定稿（at bump）行，
+      // 替代 tail 全量重拉；truncated 时调用方回退 room.history 全量
+      const since = parseSinceParams(req.params);
+      const syncLimitRaw = Number(req.params?.limit ?? 200);
+      const syncLimit = Number.isSafeInteger(syncLimitRaw) && syncLimitRaw > 0
+        ? Math.min(syncLimitRaw, 500)
+        : 200;
+      const inc = since
+        ? store.readSinceId("room", roomId, since.sinceId, since.sinceAt, syncLimit)
+        : undefined;
       return {
         mode: room.mode,
         flow: roomModeManager.getFlow(roomId) ?? null,
@@ -3203,6 +3239,9 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         subMode: sub?.mode ?? null,
         activeSpeaker: sub?.activeSpeaker ?? null,
         ...(knownCardIds !== undefined ? { cards: store.readRoomCards(roomId, ids) } : {}),
+        ...(inc !== undefined
+          ? { entries: inc.entries, entriesHasMore: inc.entries.length === syncLimit, entriesTruncated: inc.truncated }
+          : {}),
       };
     }
     case "room.memory": {

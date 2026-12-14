@@ -1000,6 +1000,53 @@ export class Store {
     return { entries, truncated: false };
   }
 
+  /**
+   * 双键水位增量读：(sinceId, sinceAt) 之后的变更全集。
+   * - 主流：id > sinceId 的追加行（含进行中 draft 新行）；
+   * - 并集：at > sinceAt 且 id <= sinceId 的原位定稿行——draft 定稿/打断会 bump at，
+   *   纯 id 水位永远漏掉这类"老行换新内容"，tail 全量重拉才不会漏，本方法是其增量等价物；
+   * - sinceAt 省略时退化为纯 id 语义（弱模式：原位定稿不可见，契约明示）；
+   * - 两路按 id 去重升序；调用方 merge-by-id 幂等，分页时 sinceAt 原样重传即可。
+   * truncated=true 语义同 readAfterId：水位行不存在（清理/重置），调用方回退全量。
+   * 注意编排卡等 updateEntry 原位覆写不 bump at、不在本方法覆盖范围——房卡同步走
+   * room.sync 的 knownCardIds 全量快照通道，这是既有分工。
+   */
+  readSinceId(
+    scope: "session" | "room",
+    id: string,
+    sinceId: number,
+    sinceAt?: number,
+    limit = 200,
+  ): { entries: HistoryItem[]; truncated: boolean } {
+    const exists = this.prep(
+        "SELECT 1 FROM history WHERE scope = ? AND scope_id = ? AND id = ? LIMIT 1",
+      )
+      .get(scope, id, sinceId);
+    if (sinceId !== 0 && !exists) return { entries: [], truncated: true };
+    const cols = "id, at, kind, author, text, draft, client_message_id AS clientMessageId, mission_id AS missionId";
+    const mainstream = this.prep(
+        `SELECT ${cols} FROM history
+         WHERE scope = ? AND scope_id = ? AND id > ?
+         ORDER BY id ASC LIMIT ?`,
+      )
+      .all(scope, id, sinceId, limit) as HistoryItem[];
+    const seen = new Set(mainstream.map((e) => e.id));
+    let finalized: HistoryItem[] = [];
+    if (typeof sinceAt === "number" && Number.isFinite(sinceAt) && sinceAt > 0) {
+      finalized = (this.prep(
+          `SELECT ${cols} FROM history
+           WHERE scope = ? AND scope_id = ? AND at > ? AND id <= ?
+           ORDER BY id ASC LIMIT 200`,
+        )
+        .all(scope, id, sinceAt, sinceId) as HistoryItem[])
+        .filter((e) => !seen.has(e.id));
+    }
+    const entries = normalizeItems(
+      [...mainstream, ...finalized].sort((a, b) => a.id - b.id),
+    );
+    return { entries, truncated: false };
+  }
+
   readExportPage(
     scope: "session" | "room",
     id: string,

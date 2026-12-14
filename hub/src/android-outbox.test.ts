@@ -34,7 +34,9 @@ const cases = [
   "durability", "fifo", "uncertain_autoresolve", "identity_fences", "dismiss_and_bulk",
   "context_and_busy", "codec", "bounds_and_snapshot", "attachment_tombstone",
   "receipt_cleanup_failure", "lifecycle_and_fast_worker", "expiry_and_protocol",
-  "recovery_watermarks", "recovery_reset_and_draft", "recovery_fences",
+  "recovery_watermarks", "watermark_snapshot_restore",
+  "recovery_sinceid_session", "recovery_sinceid_truncated", "recovery_sinceid_roomsync", "recovery_joiner_retry",
+  "recovery_reset_and_draft", "recovery_fences",
   "recovery_tail_reset_order", "recovery_refresh_false", "recovery_tail_stale_no_callback",
   "viewmodel_context", "viewmodel_payload", "session_cards",
   "attention_identity", "attention_recovery", "attention_limits",
@@ -96,6 +98,72 @@ test("Android sender wiring: durable acceptance, recovery gate, original bubbles
   const save = vm.slice(vm.indexOf("private fun saveCurrentScope("), vm.indexOf("private fun restoreScopeCounts("));
   assert.ok(save.indexOf("flushStreamChunks()") < save.indexOf("chatCache[key] ="));
   assert.match(vm, /withLiveItems \{ handleEventNow\(obj\) \}/);
+});
+
+test("Android instant hub switch: slot continuity, single-flight sync, probe, tiered timeouts", () => {
+  const native = path.join(root, "android/app/src/main/java/com/agenthub");
+  const vm = fs.readFileSync(path.join(native, "ChatViewModel.kt"), "utf8");
+  const client = fs.readFileSync(path.join(native, "HubClient.kt"), "utf8");
+  const outbox = fs.readFileSync(path.join(native, "DeliveryOutbox.kt"), "utf8");
+
+  // ① 槽位快照保全 deliveryReady + 水位,terminal socket 只弃 socket 不弃快照
+  assert.match(vm, /var socketDied = false/);
+  assert.match(vm, /var recoveryWatermarks = mapOf<String, DeliveryRecovery\.Watermark>\(\)/);
+  const park = vm.slice(vm.indexOf("private fun parkToSlot("), vm.indexOf("private fun restoreSlot("));
+  assert.match(park, /slot\.recoveryWatermarks = if \(::deliveryRecovery\.isInitialized\) deliveryRecovery\.snapshotAll\(\)/);
+  assert.match(park, /slot\.socketDied = !parked\.isConnected/);
+  assert.ok(vm.indexOf("deliveryReady = slot.deliveryReady") > vm.indexOf("private fun restoreSlot("), "restoreSlot 恢复 deliveryReady");
+  const conn = vm.slice(vm.indexOf("fun connect(address: String"), vm.indexOf("private fun startDeliveryRecovery("));
+  assert.doesNotMatch(conn, /restored\.client\.state\.terminal\)\s*\{[\s\S]{0,200}restored = null/, "terminal 槽位不再整槽丢弃");
+  assert.match(conn, /deliveryRecovery\.restoreAll\(restored\.recoveryWatermarks\)/);
+  assert.match(conn, /val fastPath = restored != null && !slotSocketDead && client\.isConnected/);
+  assert.match(conn, /adoptDeliveryInfo\(buildJsonObject \{/);
+
+  // 热链即时抬门 + 活性探针判劣降级
+  const recovery = vm.slice(vm.indexOf("private fun startDeliveryRecovery("), vm.indexOf("data class HubBadge"));
+  assert.match(recovery, /hubCall\("agent\.info", timeoutMs = 1_500\)/);
+  assert.match(recovery, /hub\.forceReconnect\(\)/);
+  assert.match(recovery, /PerfTrace\.mark\("send\.ready"/);
+  assert.ok(recovery.indexOf("if (fastPath) {") < recovery.indexOf("while (currentConnection(epoch, generation)"), "fastPath 分支先于 gated 路径");
+  assert.match(recovery, /delay\(if \(attempt < 2\) 250L \* \(attempt \+ 1\) else 30_000L\)/);
+
+  // ② syncRefreshAll 单飞 + 新鲜度窗口 + force 参数
+  assert.match(vm, /private var syncInflight: Deferred<Boolean>\? = null/);
+  assert.match(vm, /System\.currentTimeMillis\(\) - lastFullSyncAt < 10_000/);
+  assert.match(vm, /force: Boolean = false/);
+  assert.match(vm, /private suspend fun runSyncRefreshAll\(/);
+  const reset = vm.slice(vm.indexOf("private fun resetConnection("), vm.indexOf("private fun resetConnection(") + 1200);
+  assert.match(reset, /lastFullSyncAt = 0L/, "切 profile 新鲜度窗口清零");
+
+  // recoverScope 在途 joining 去重（顺序语义不变）
+  assert.match(vm, /private class InflightRecovery\(val generation: Int, val epoch: Int, val refreshHistory: Boolean, val deferred: Deferred<JsonObject\?>\)/);
+  assert.match(vm, /inflight\.deferred\.isActive/);
+  assert.match(vm, /return inflight\.deferred\.await\(\)/);
+
+  // ⑤ 水合 RPC 超时分层
+  assert.match(vm, /timeoutMs: Long = 30_000/);
+  assert.match(vm, /private suspend fun hydrateCall\(method: String, params: JsonObject = JsonObject\(emptyMap\(\)\)\): JsonObject =\s*hubCall\(method, params, 4_000\)/);
+  assert.match(vm, /hubCall\(method, params, 5_000\)/);
+
+  // ⑥ offline 成员 resume 后台预热不阻塞开房
+  const openRoom = vm.slice(vm.indexOf("private fun refreshOpenedRoom("), vm.indexOf("private fun refreshOpenedRoom(") + 1500);
+  assert.match(openRoom, /viewModelScope\.launch \{[\s\S]{0,200}resumeOne/);
+  assert.match(openRoom, /syncRefreshAll\(force = true\)/);
+
+  // ③ SharedFlow 背压泄漏修复 + forceReconnect
+  assert.match(client, /_events\.subscriptionCount\.value <= 0/);
+  assert.match(client, /fun forceReconnect\(\)/);
+
+  // ⑦ 细粒度打点
+  for (const mark of ["sync.info", "sync.lists", "sync.decisions"]) {
+    assert.ok(vm.includes(`"${mark}"`), `缺少打点 ${mark}`);
+  }
+  assert.ok(outbox.includes('"recover.tail"') && outbox.includes('"recover.roomsync"'), "recover 分阶段打点");
+
+  // DeliveryRecovery 水位快照 API
+  assert.match(outbox, /fun snapshotAll\(\): Map<String, Watermark>/);
+  assert.match(outbox, /fun restoreAll\(snapshot: Map<String, Watermark>\)/);
+  assert.match(outbox, /fun revision\(key: String\)/);
 });
 
 test("Android Outbox: actual Kotlin persistence and delivery state machine", { timeout: 150_000 }, (t) => {
@@ -307,6 +375,7 @@ internal class TimelineBridge {
             else -> null
         }
     }
+    ${section("    private class InflightRecovery(", "    private suspend fun recoverScope(")}
     ${section("    private suspend fun recoverScope(", "    private suspend fun recoveryRpc(").replace(/^private /, "")}
     fun close() = viewModelScope.cancel()
     fun loadHistoryPub(method: String, idKey: String, id: String, anchorAt: Long?): Job = loadHistory(method, idKey, id, anchorAt)
@@ -342,7 +411,7 @@ internal class TimelineBridge {
     throw error;
   }
   assert.deepEqual(result.split(/\r?\n/).filter((line) => line.startsWith("PASS ")).map((line) => line.slice(5)), cases);
-  assert.match(result, /^RESULT cases=40$/m);
+  assert.match(result, /^RESULT cases=45$/m);
   t.diagnostic(result.trim());
 });
 
@@ -373,6 +442,8 @@ import com.agenthub.ui.Strings
 import com.agenthub.ui.ZhStrings
 import com.agenthub.ui.stringsFor
 import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.json.*
 import java.io.File
 
@@ -894,33 +965,205 @@ fun main() = runBlocking {
         }
     }
     scenario("recovery_watermarks") {
-        val requests = mutableListOf<JsonObject>()
+        // 水位在场即增量：room.sync 复合携带 sinceId+sinceAt（水位行 at 原值），
+        // entries 升序 merge-by-id 推进水位——不再 tail-50 全量重拉，零独立 history RTT
+        val syncParams = mutableListOf<JsonObject>()
         val applied = mutableMapOf<Long, JsonObject>()
-        var synchronized = false
-        var resets = 0
-        val tail = (101L..150L).map { hrow(it) }
+        var tailCalls = 0
+        val increment = (101L..150L).map { hrow(it) }
         val recovery = DeliveryRecovery(
             { method, p ->
                 if (method == "room.sync") {
-                    check(applied.keys.containsAll(tail.map { it["id"]!!.jsonPrimitive.long }))
-                    synchronized = true
-                    buildJsonObject { put("mode", "conductor"); put("flow", JsonNull); put("cards", JsonArray(emptyList())) }
+                    syncParams.add(p)
+                    buildJsonObject {
+                        put("mode", "conductor"); put("flow", JsonNull); put("cards", JsonArray(emptyList()))
+                        put("entries", JsonArray(increment)); put("entriesHasMore", false)
+                    }
                 } else {
-                    requests.add(p)
-                    check(p["afterId"] == null && p["limit"]!!.jsonPrimitive.long == 50L)
-                    buildJsonObject { put("entries", JsonArray(tail)); put("hasMore", true) }
+                    tailCalls++
+                    buildJsonObject { put("entries", JsonArray(emptyList())); put("hasMore", false) }
                 }
             },
             { _, rows, reset, _, _ -> if (reset) applied.clear(); rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
-            { _, _ -> }, { emptyList() }, { resets++ },
+            { _, _ -> }, { emptyList() }, { },
         )
         recovery.remember("room:r1", listOf(hrow(100)), baseline = true)
         recovery.changed("room:r1")
         recovery.remember("room:r1", listOf(hrow(150)))
         check(recovery.cursor("room:r1") == 100L)
         recovery.recover("room:r1", 1) { true }
-        check(requests.size == 1 && resets == 1)
-        check(applied.keys.size == 50 && recovery.cursor("room:r1") == 150L && synchronized)
+        check(tailCalls == 0) { "水位在场不得 tail 全量" }
+        check(syncParams.size == 1 && syncParams[0]["sinceId"]!!.jsonPrimitive.long == 100L) { "sinceId=水位: $syncParams" }
+        check(syncParams[0]["sinceAt"]!!.jsonPrimitive.long == 100L) { "sinceAt=水位行 at 原值" }
+        check(applied.keys.size == 50 && recovery.cursor("room:r1") == 150L)
+    }
+    scenario("watermark_snapshot_restore") {
+        // 槽位切换水位续用：snapshotAll/restoreAll 保全 cursor/revision/drafts，
+        // restore 取 max 合并（绝不回退水位），热槽回放后增量补漏而非清零重拉
+        val recovery = DeliveryRecovery(
+            { _, _ -> buildJsonObject { put("entries", JsonArray(emptyList())) } },
+            { _, _, _, _, _ -> }, { _, _ -> }, { emptyList() }, { },
+        )
+        recovery.remember("room:r1", listOf(hrow(100)), baseline = true)
+        recovery.remember("room:r1", listOf(hrow(150)), advance = true)
+        recovery.remember("room:r1", listOf(hrow(7, "partial", 1)))
+        recovery.changed("room:r1")
+        val snap = recovery.snapshotAll()
+        check(snap["room:r1"]!!.cursor == 150L && snap["room:r1"]!!.drafts.contains(7L) && snap["room:r1"]!!.revision == 1)
+        recovery.clear()
+        check(recovery.cursor("room:r1") == 0L && recovery.revision("room:r1") == 0)
+        recovery.restoreAll(snap)
+        check(recovery.cursor("room:r1") == 150L && recovery.revision("room:r1") == 1 && recovery.isDraftId("room:r1", 7L))
+        recovery.remember("room:r1", listOf(hrow(200)), advance = true)
+        recovery.restoreAll(snap)
+        check(recovery.cursor("room:r1") == 200L)
+        check(recovery.revision("missing") == 0)
+    }
+    scenario("recovery_sinceid_session") {
+        // 会话级增量：sinceId+sinceAt 升序分页续翻（满页 hasMore 续拉），merge-by-id 不 reset
+        val requests = mutableListOf<JsonObject>()
+        val applied = mutableMapOf<Long, JsonObject>()
+        var resetSeen = false
+        val page1 = (101L..300L).map { hrow(it) }
+        val page2 = (301L..340L).map { hrow(it) }
+        val recovery = DeliveryRecovery(
+            { method, p ->
+                check(method == "session.history")
+                requests.add(p)
+                val since = p["sinceId"]!!.jsonPrimitive.long
+                check(p["sinceAt"]!!.jsonPrimitive.long == since) { "sinceAt 跟随水位行 at（hrow at=id）" }
+                when (since) {
+                    100L -> buildJsonObject { put("entries", JsonArray(page1)); put("hasMore", true) }
+                    300L -> buildJsonObject { put("entries", JsonArray(page2)); put("hasMore", false) }
+                    else -> error("unexpected since $since")
+                }
+            },
+            { _, rows, reset, _, _ -> if (reset) resetSeen = true; rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
+            { _, _ -> }, { emptyList() }, { },
+        )
+        recovery.remember("session:s1", listOf(hrow(100)), baseline = true)
+        recovery.recover("session:s1", 1) { true }
+        check(!resetSeen) { "增量 merge 不 reset" }
+        check(requests.size == 2 && applied.keys.size == 240) { "双页升序全落地: \${requests.size}/\${applied.keys.size}" }
+        check(recovery.cursor("session:s1") == 340L)
+    }
+    scenario("recovery_sinceid_truncated") {
+        // 水位行被清理（truncated=true）→ 回退 legacy tail-50 reset 全量，与冷启一致
+        val requests = mutableListOf<JsonObject>()
+        val applied = mutableMapOf<Long, JsonObject>()
+        var resets = 0
+        var sinceSeen = false
+        val tail = (450L..499L).map { hrow(it) }
+        val recovery = DeliveryRecovery(
+            { method, p ->
+                requests.add(p)
+                if (p["sinceId"] != null) {
+                    sinceSeen = true
+                    buildJsonObject { put("entries", JsonArray(emptyList())); put("hasMore", false); put("truncated", true) }
+                } else {
+                    check(p["limit"]!!.jsonPrimitive.long == 50L) { "回退 tail-50: $p" }
+                    check(p["sinceId"] == null) { "回退请求不带 sinceId" }
+                    buildJsonObject { put("entries", JsonArray(tail)); put("hasMore", false) }
+                }
+            },
+            { _, rows, reset, _, _ -> if (reset) { applied.clear(); resets++ }; rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
+            { _, _ -> }, { emptyList() }, { },
+        )
+        recovery.remember("session:s1", listOf(hrow(100)), baseline = true)
+        recovery.recover("session:s1", 1) { true }
+        check(sinceSeen && requests.size == 2) { "先增量后回退: \${requests.size}" }
+        check(resets == 1 && applied.keys.size == 50 && recovery.cursor("session:s1") == 499L)
+    }
+    scenario("recovery_sinceid_roomsync") {
+        // 房级复合：room.sync 一次返回 flow+cards+增量 entries——时间线零独立 history RTT；
+        // 老 hub 响应无 entries 字段时按 truncated 同等回退 legacy（版本兼容）
+        var tailCalls = 0
+        val syncParams = mutableListOf<JsonObject>()
+        val applied = mutableMapOf<Long, JsonObject>()
+        var resets = 0
+        val increment = (101L..160L).map { hrow(it) }
+        val recovery = DeliveryRecovery(
+            { method, p ->
+                if (method == "room.sync") {
+                    syncParams.add(p)
+                    buildJsonObject {
+                        put("flow", JsonNull); put("mode", "conductor"); put("cards", JsonArray(emptyList()))
+                        put("entries", JsonArray(increment)); put("entriesHasMore", false)
+                    }
+                } else {
+                    tailCalls++
+                    buildJsonObject { put("entries", JsonArray(emptyList())); put("hasMore", false) }
+                }
+            },
+            { _, rows, reset, _, _ -> if (reset) resets++; rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
+            { _, _ -> }, { emptyList() }, { },
+        )
+        recovery.remember("room:r1", listOf(hrow(100)), baseline = true)
+        recovery.recover("room:r1", 1) { true }
+        check(tailCalls == 0 && resets == 0) { "复合零独立时间线 RTT、不 reset" }
+        check(syncParams.size == 1 && syncParams[0]["sinceId"]!!.jsonPrimitive.long == 100L)
+        check(applied.keys.size == 60 && recovery.cursor("room:r1") == 160L)
+        // 第二段：entriesHasMore 满页续翻——history sinceId 接力直到顶空
+        val page2 = (161L..360L).map { hrow(it) }
+        val page3 = (361L..380L).map { hrow(it) }
+        val pageParams = mutableListOf<JsonObject>()
+        val recovery2 = DeliveryRecovery(
+            { method, p ->
+                if (method == "room.sync") buildJsonObject {
+                    put("flow", JsonNull); put("mode", "conductor"); put("cards", JsonArray(emptyList()))
+                    put("entries", JsonArray(page2)); put("entriesHasMore", true)
+                } else {
+                    pageParams.add(p)
+                    val since = p["sinceId"]!!.jsonPrimitive.long
+                    check(since == 360L) { "续页 sinceId 推进到复合尾: $since" }
+                    buildJsonObject { put("entries", JsonArray(page3)); put("hasMore", false) }
+                }
+            },
+            { _, rows, _, _, _ -> rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
+            { _, _ -> }, { emptyList() }, { },
+        )
+        recovery2.remember("room:r1", listOf(hrow(100)), baseline = true)
+        recovery2.recover("room:r1", 1) { true }
+        check(pageParams.size == 1 && recovery2.cursor("room:r1") == 380L)
+    }
+    scenario("recovery_joiner_retry") {
+        // joiner 捕获首个调用者 CE 落自身恢复：leader 因 roomOpenSeq 推进失效，
+        // joiner 以新 seq 重试并完成自身 tail——不再静默跳过拉取
+        val b = TimelineBridge()
+        try {
+            b.liveScope = "room:r1"
+            b.chatItems.clear()
+            val leaderGate = kotlinx.coroutines.CompletableDeferred<Unit>()
+            var leaderEntered = false
+            var tailCalls = 0
+            b.hub.responder = { method, params ->
+                when {
+                    method == "room.sync" -> buildJsonObject { put("flow", JsonNull); put("mode", "conductor"); put("cards", JsonArray(emptyList())) }
+                    method.endsWith("history") -> {
+                        tailCalls++
+                        if (tailCalls == 1) { leaderEntered = true; leaderGate.await() }
+                        buildJsonObject { put("entries", JsonArray((100L..149L).map { hrow(it) })); put("hasMore", false) }
+                    }
+                    else -> buildJsonObject { put("entries", JsonArray(emptyList())); put("hasMore", false) }
+                }
+            }
+            b.roomOpenSeq = 5
+            kotlinx.coroutines.runBlocking {
+                kotlinx.coroutines.coroutineScope {
+                    val leader = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { b.recoverScope("room:r1") }
+                    until { leaderEntered }
+                    // leader 在 tail RPC 中卡住——此时推进 roomOpenSeq 使其捕获的 seq=5 失效
+                    b.roomOpenSeq = 6
+                    val joiner = async(start = kotlinx.coroutines.CoroutineStart.UNDISPATCHED) { b.recoverScope("room:r1") }
+                    kotlinx.coroutines.yield()
+                    leaderGate.complete(Unit)
+                    joiner.await()
+                    leader.cancel()
+                }
+            }
+            check(tailCalls >= 2) { "joiner 重试发起自身 tail: $tailCalls" }
+            check(b.chatItems.any { it is ChatItem.Assistant && it.id == -100L }) { "joiner 追平落地: \${b.chatItems.map { it.id }}" }
+        } finally { b.close() }
     }
     scenario("recovery_reset_and_draft") {
         val requests = mutableListOf<JsonObject>()
@@ -954,7 +1197,7 @@ fun main() = runBlocking {
             { _, rows, reset, _, _ -> if (reset) { applied.clear(); resets++ }; rows.forEach { applied[it["id"]!!.jsonPrimitive.long] = it } },
             { _, _ -> }, { emptyList() }, { },
         )
-        recovery.remember("room:r1", listOf(hrow(999)), baseline = true)
+        recovery.remember("room:r1", listOf(hrow(999)))
         recovery.recover("room:r1", 1) { true }
         check(requests.size == 1 && resets == 1 && recovery.cursor("room:r1") == 3L)
         check(draftReads == 1 && applied[2]!!["text"]!!.jsonPrimitive.content == "final")
@@ -1098,7 +1341,7 @@ fun main() = runBlocking {
             { _, rows, _, _, _ -> if (rows.any { it["text"]?.jsonPrimitive?.content == "answered" }) refreshed = true },
             { _, _ -> error("session must not request room state") }, { listOf(12) }, { },
         )
-        recovery.remember("session:s1", listOf(hrow(100)), baseline = true)
+        recovery.remember("session:s1", listOf(hrow(100)))
         recovery.recover("session:s1", 1) { true }
         check(refreshed && recovery.cursor("session:s1") == 0L)
     }
@@ -1847,7 +2090,7 @@ fun main() = runBlocking {
             check(b.chatCache["room:r1"]?.none { it is ChatItem.Flow && it.flowId == "f-51" } == true) { "anchor 页 f-51 不污染 normal cache" }
         } finally { b.close() }
     }
-    check(count == 40)
+    check(count == 45)
     println("RESULT cases=$count")
 }
 `;
