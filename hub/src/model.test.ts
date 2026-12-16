@@ -412,6 +412,24 @@ describe("parseConfigOptionsModels", () => {
     assert.equal(models[0]!.label, "X");
   });
 
+  it("[provider,model] JSON 对 uid 派生裸模型名 alias", () => {
+    const models = parseConfigOptionsModels(
+      [
+        {
+          id: "model",
+          options: [
+            { value: '["self","deepseek-v4.1-flash-1214"]', name: "DeepSeek V4.1 Flash" },
+            { value: '["deepseek-official","deepseek-flash"]', name: "DeepSeek Flash" },
+          ],
+        },
+      ],
+      "deepseek",
+    );
+    assert.equal(models.length, 2);
+    assert.deepEqual(models[0]!.aliases, ["deepseek-v4.1-flash-1214"]);
+    assert.deepEqual(models[1]!.aliases, ["deepseek-flash"]);
+  });
+
   it("非 model 选项被忽略", () => {
     const models = parseConfigOptionsModels(
       [

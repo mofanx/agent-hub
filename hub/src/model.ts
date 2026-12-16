@@ -72,7 +72,7 @@ function configOptionValues(opt: Record<string, unknown> | undefined): string[] 
   return list.map((o) => String((o as Record<string, unknown>)?.value ?? (o as Record<string, unknown>)?.id ?? o ?? "")).filter(Boolean);
 }
 
-function matchModelByName(models: ModelInfo[], q: string): ModelInfo | undefined {
+export function matchModelByName(models: ModelInfo[], q: string): ModelInfo | undefined {
   return models.find((m) => m.uid.toLowerCase() === q)
     ?? models.find((m) => m.slug.toLowerCase() === q || m.aliases.some((a) => a.toLowerCase() === q));
 }
@@ -404,6 +404,8 @@ export class ModelManager {
   injectConfigOptions(backend: ModelBackend, configOptions: unknown[]): void {
     const models = parseConfigOptionsModels(configOptions, backend);
     if (models.length > 0) {
+      const prev = this.injectedModels.get(backend);
+      if (prev && prev.length === models.length && prev.every((m, i) => m.uid === models[i]!.uid)) return;
       this.injectedModels.set(backend, models);
       this.all = null;
       this.loading = null;
@@ -499,6 +501,7 @@ export class ModelManager {
       { id: "codex", name: "Codex", type: "codex", enabled: true },
       { id: "opencode", name: "OpenCode", type: "opencode", enabled: true },
       { id: "openclaw", name: "OpenClaw", type: "openclaw", enabled: true },
+      { id: "deepseek", name: "DeepSeek", type: "deepseek", enabled: true },
     ];
     if (existsSync(HUB_BACKENDS_PATH)) {
       try {
@@ -819,13 +822,21 @@ export function parseConfigOptionsModels(configOptions: unknown[], backend: Mode
     if (!uid || seen.has(uid)) return;
     seen.add(uid);
     const meta = (op._meta ?? undefined) as Record<string, unknown> | undefined;
+    const aliases: string[] = [];
+    try {
+      const pair = JSON.parse(uid) as unknown;
+      if (Array.isArray(pair) && pair.length === 2 && typeof pair[0] === "string" && typeof pair[1] === "string") {
+        aliases.push(pair[1]);
+      }
+    } catch {
+    }
     const m: ModelInfo = {
       uid,
       label: String(op.name ?? uid),
       family,
       familyUid: family.toLowerCase(),
       slug: uid,
-      aliases: [],
+      aliases,
       costTier: String(meta?.costTier ?? op.costTier ?? "unknown"),
       backend,
     };

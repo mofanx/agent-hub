@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { parseSlash, handleSessionModelSlash, handleRoomModelSlash, type ModelSlashDeps } from "./slash.js";
-import type { ModelInfo } from "./model.js";
+import type { ModelBackend, ModelInfo } from "./model.js";
 import { RoomManager } from "./room.js";
 
 const models: ModelInfo[] = [
@@ -13,16 +13,17 @@ const slash = (text: string) => {
   assert.ok(s);
   return s;
 };
-function harness() {
+function harness(opts?: { members?: { sessionId: string; name: string }[]; backends?: Record<string, ModelBackend> }) {
   const writes: [string, string][] = [];
   const rooms = new RoomManager();
   rooms.setMemberChannelResolver(() => ({ agent: "devin", origin: "local" }));
-  const room = rooms.create("m", [
+  const room = rooms.create("m", opts?.members ?? [
     { sessionId: "s1", name: "devin" },
     { sessionId: "s2", name: "claude" },
   ], "mention");
+  const backends = opts?.backends ?? { s1: "devin", s2: "claude" };
   const deps: ModelSlashDeps = {
-    memberBackendType: () => "devin",
+    memberBackendType: (sid) => backends[sid] ?? "devin",
     memberDisplayName: (m) => rooms.displayNameFor(m),
     configOptions: () => [
       { id: "model", currentValue: "swe-2-1-medium" },
@@ -68,6 +69,20 @@ test("room /model mention 在模型名前同样定向生效", async () => {
   const r = await handleRoomModelSlash(h.room, slash("/model @devin swe-2-1-high"), h.deps) as any;
   assert.deepEqual(r.applied, ["s1"]);
   assert.deepEqual(h.writes, [["s1", "swe-2-1-high"]]);
+});
+
+test("room /model @后端类型 命中该后端全部成员（含改名成员）", async () => {
+  const h = harness({
+    members: [
+      { sessionId: "s1", name: "devin" },
+      { sessionId: "s2", name: "seek-a" },
+      { sessionId: "s3", name: "seek-b" },
+    ],
+    backends: { s1: "devin", s2: "deepseek", s3: "deepseek" },
+  });
+  const r = await handleRoomModelSlash(h.room, slash("/model swe-2-high @deepseek"), h.deps) as any;
+  assert.deepEqual(r.applied.sort(), ["s2", "s3"]);
+  assert.deepEqual(h.writes.sort(), [["s2", "swe-2-high"], ["s3", "swe-2-high"]]);
 });
 
 test("session /model 中 mention 不进入模型名", async () => {

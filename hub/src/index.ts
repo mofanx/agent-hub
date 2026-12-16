@@ -29,7 +29,7 @@ import { startTunnel } from "./tunnel.js";
 import { webSocketStream, multiplexWebSocketStream, isControlFrame, isAnnounceFrame, type ControlFrame } from "./stream.js";
 import { startPerfMonitor } from "./monitor.js";
 import { AGENT_DEFS, spawnAgentProcess, capsForType } from "./agent-defs.js";
-import { ModelManager, modelConfigOption, decomposeCompositeModel, type ModelInfo, type BackendConfig, type ModelBackend } from "./model.js";
+import { ModelManager, modelConfigOption, decomposeCompositeModel, matchModelByName, type ModelInfo, type BackendConfig, type ModelBackend } from "./model.js";
 import {
   getDevinQuota,
   validateQuotaReport,
@@ -2088,6 +2088,13 @@ const modelSlashDeps: ModelSlashDeps = {
   },
 };
 
+function injectLiveConfigOptions(): void {
+  for (const sessionId of owners.keys()) {
+    const options = agentForSession(sessionId)?.getConfigOptions(sessionId);
+    if (options) modelManager.injectConfigOptions(memberBackendType(sessionId), options);
+  }
+}
+
 function configOptionsSummary(options: unknown[]): string {
   const parts = options.flatMap((raw) => {
     const o = raw as Record<string, unknown>;
@@ -2421,8 +2428,8 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
 
       // 新建 session 时同步对应后端的当前模型
       if (connection.agent) {
-        const backend = connection.agent as ModelBackend;
-        const configOptions = agent.getConfigOptions();
+        const backend = modelManager.backendTypeOf(connection.agent);
+        const configOptions = agent.getConfigOptions(s.sessionId) ?? agent.getConfigOptions();
         if (configOptions) {
           modelManager.injectConfigOptions(backend, configOptions);
         }
@@ -3991,6 +3998,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
     }
     case "model.list":
     case "model.refresh": {
+      injectLiveConfigOptions();
       const sessionId = String(req.params?.sessionId ?? "").trim() || undefined;
       const backend = sessionId ? memberBackendType(sessionId) : String(req.params?.backend ?? "") as ModelBackend;
       if (req.method === "model.refresh") await modelManager.refresh();
@@ -4018,12 +4026,16 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
         return { set: true, model, syncErrors: [], sessionScoped: true };
       }
 
-      // 未指定 sessionId：保持原有批量行为（后端级全局切换）
+      // 未指定 sessionId：保持原有批量行为（后端级全局切换）；backend 参数可限定解析范围避免跨后端重名
+      injectLiveConfigOptions();
       await modelManager.list();
-      let model = modelManager.find(name);
+      const filterBackend = String(req.params?.backend ?? "").trim() as ModelBackend | "";
+      let model = filterBackend
+        ? matchModelByName(modelManager.findByBackend(filterBackend), name.trim().toLowerCase())
+        : modelManager.find(name);
       let compositeHit: { level?: string; speed?: string } | null = null;
       if (!model) {
-        const composite = decomposeCompositeModel(name, await modelManager.list(), null);
+        const composite = decomposeCompositeModel(name, filterBackend ? modelManager.findByBackend(filterBackend) : await modelManager.list(), null);
         if (composite) {
           model = composite.base;
           compositeHit = composite;
@@ -4033,8 +4045,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       const syncErrors: { sessionId: string; error: string }[] = [];
       const syncTasks: Promise<void>[] = [];
       for (const [sessionId, connectionId] of owners.entries()) {
-        const meta = sessionMetas.get(sessionId);
-        if (meta?.agent !== model.backend) continue;
+        if (memberBackendType(sessionId) !== model.backend) continue;
         const agent = agents.get(connectionId);
         if (!agent) continue;
         syncTasks.push(

@@ -117,7 +117,7 @@ export async function handleRoomModeSlash(
   return { mode, applied, failed, backendDefault: backends.length > 0 };
 }
 
-export const MODEL_USAGE = "usage: /model [模型名] [@成员]（如 /model swe-2-1-high @devin；speed 后缀：-lightning/-fast）";
+export const MODEL_USAGE = "usage: /model [模型名] [@成员|@后端类型]（如 /model swe-2-1-high @devin、/model sonnet @claude；speed 后缀：-lightning/-fast）";
 
 export type ModelSlashDeps = {
   memberBackendType(sessionId: string): ModelBackend;
@@ -159,7 +159,7 @@ export async function handleRoomModelSlash(
 ): Promise<unknown> {
   const name = modelSlashTargetName(slash);
   const matches = (m: { sessionId: string; name: string }, mention: string) =>
-    m.name === mention || deps.memberDisplayName(m) === mention;
+    m.name === mention || deps.memberDisplayName(m) === mention || deps.memberBackendType(m.sessionId) === mention;
   if (!name) {
     return {
       action: "show",
