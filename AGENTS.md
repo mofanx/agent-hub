@@ -148,6 +148,8 @@ adb logcat -d | grep -i FATAL          # 应无输出
 
 ## 本地 Agent 启动问题排查
 
+- 本机 dsh acp profile（`~/.dsh/profiles/acp/cordis.patch.yml`）已配 `self` provider（anthropic-messages 第三方网关，具体 baseURL/模型清单见本机文件，不入库），key 走 `~/.dsh/.credentials.yaml` 的 `SELF_API_KEY` ref，默认模型 `deepseek-v4.1-flash-1214`。claude 由 cc-switch 写入 `~/.claude/settings.json` 的 env（`ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`）接同一网关，`claude-agent-acp` 调 `claude` 时自动继承。
+- 本机 Node 由 **fnm**（scoop 安装）管理：用户级 `FNM_DIR=E:\fnm`，用户 `PATH` 首条为 `E:\fnm\aliases\default`（完整 Node dist 实目录，含 npm/npx/pnpm corepack shim）。注意 `E:\fnm\aliases\default` 是**真实目录而非 junction**，未来 `fnm default` 切版本时需手动替换该目录内容或重建 junction；`node-versions/<ver>/installation` 已补全，PowerShell profile / `~/.bashrc` 均已挂 `fnm env --use-on-cd`。
 - Windows 下 `npx`/`npm` 等入口是 `.cmd` 脚本，Hub 使用 `cross-spawn` 自动解析 `PATHEXT` 和 `.cmd` 后缀。
 - 若使用 pm2 启动 Hub，请确保 pm2 进程的 `PATH` 包含 Node 和 npm，否则 `npx` 仍会找不到。
 - 此时可通过环境变量指定完整可执行路径绕过 PATH 问题：
@@ -155,6 +157,13 @@ adb logcat -d | grep -i FATAL          # 应无输出
   - `CODEX_ACP_BIN`：`codex` 本地 Agent 的入口
   - `OPENCODE_BIN` / `DEVIN_BIN`：其他本地 Agent 的入口
 - 启动失败的具体原因会通过 `agent.status` 事件推送到桌面端，并在顶部错误条中显示。
+
+## 本机服务常驻（PM2 + 计划任务）
+
+- 本机 Hub 与 gateway agent 由 **PM2 托管**：`agent-hub`（`ecosystem.config.cjs`，gitignore 的本地文件，含 HUB_TOKEN/GATEWAY_TOKEN）、`agent-hub-gateway`（`hub-gateway up <hubId> --to wss://<gateway域名>`，真实参数见本机 `ecosystem.config.cjs` 与 `~/.config/hub-gateway/agent-<hubId>.token`）。`PM2_HOME=E:\pnpm\.pm2`。
+- 登录自恢复：计划任务 `PM2-Resurrect`（当前用户登录触发）执行 `E:\pnpm\pm2-resurrect.ps1` → `pm2 resurrect`，恢复 `E:\pnpm\.pm2\dump.pm2` 快照。
+- **规则：每次 `pm2 start/delete` 增删服务后必须 `pm2 save`**，否则登录恢复清单不含变更。
+- 常用：`pm2 status`、`pm2 logs agent-hub`、`pm2 restart <name>`。
 
 ## 跨平台兼容
 

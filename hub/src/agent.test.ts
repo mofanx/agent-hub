@@ -2675,7 +2675,7 @@ describe("AcpAgent integration (in-memory stream)", () => {
   it("capsForType：deepseek 返回证据静态表，未知类型返回 undefined", () => {
     assert.deepEqual(capsForType("deepseek"), {
       resume: false,
-      configOptions: false,
+      configOptions: true,
       toolCall: false,
       quota: false,
       auth: "apiKeyEnv",

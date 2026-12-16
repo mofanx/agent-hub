@@ -36,7 +36,7 @@ Hub 内置多 agent 注册表，群聊可混编不同类型的 agent 会话。
 
 六种 agent 的会话可混编进同一个群。新增类型只需在 `AGENT_DEFS` 加一行。
 
-> deepseek-harness 的 ACP 面是自动化契约：只回传最终文本（`agent_message_chunk`），不上报 configOptions（模型/模式选择）、tool_call、fs 事件，session 不可 resume/fork。因此 deepseek 会话在 App 中无工具过程与产物面板，模型需在 harness 侧（cordis profile / `DSH_ACP_ARGS`）固定。
+> deepseek-harness 的 ACP 面是自动化契约：只回传最终文本（`agent_message_chunk`），不上报 tool_call、fs 事件，session 不可 resume/fork。因此 deepseek 会话在 App 中无工具过程与产物面板。模型切换自 `dsh@0.2.0-rc.2` 起可用——acp profile 会上报 `model` configOption 并支持 `session.setConfigOption`，但可选模型范围由 harness 侧 cordis profile 的 provider 配置决定（模型清单需在 `cordis.patch.yml` 注册，非任意模型）。
 
 ### 权限审批的三层统一模型
 

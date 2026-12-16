@@ -34,12 +34,14 @@ export type AgentCaps = {
  * deepseek 的 false 组源自 README 能力契约与初始化实测；devin 的 quota/auth 源自
  * quota.ts 与 localDevinAuth 既有事实。其余类型留空（在线时 probe 值覆盖）。
  * 注意：此表是唯一会过期的部分——新后端到货或上游能力变化时只更新本表。
+ * dsh@0.2.0-rc.2 起 acp profile 实测上报 model configOption（可选范围由 profile
+ * 的 provider 配置决定），configOptions 由 false 更新为 true。
  */
 export const STATIC_CAPS: Record<string, AgentCaps> = {
   devin: { resume: true, quota: true, auth: "agentAuth" },
   deepseek: {
     resume: false,
-    configOptions: false,
+    configOptions: true,
     toolCall: false,
     quota: false,
     auth: "apiKeyEnv",

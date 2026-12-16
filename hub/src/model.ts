@@ -561,7 +561,7 @@ export class ModelManager {
       case "openclaw":
         return this.loadOpenClawModels(backend.config);
       case "deepseek":
-        // dsh-acp 不上报 configOptions，模型由 cordis profile 侧固定
+        // dsh-acp ≥0.2.0-rc.2 上报 model configOption；模型清单由 cordis profile 的 provider 配置决定，经 configOptions 注入
         return this.injectedModels.get("deepseek") ?? [];
       case "custom":
         return this.loadCustomModels(backend.config);
