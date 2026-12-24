@@ -26,7 +26,7 @@ export function startAgent(options: {
   publicToken?: string;
   localHubUrl: string;
   hubToken: string;
-}) {
+}): { stop: () => void } {
   const { hubId, gatewayUrl, gatewayToken, localHubUrl, hubToken } = options;
   // 本地先行校验：非法 hubId 必然被 server 1008，提前 fail 比连上再被拒更清晰，
   // 也避免 sanitize 后不同 hubId 共用 token 文件
@@ -34,7 +34,10 @@ export function startAgent(options: {
   const base = gatewayUrl.replace(/\/$/, '');
   const controlUrl = `${base}/control/${encodeURIComponent(hubId)}`;
   const publicToken = resolvePublicToken(hubId, options.publicToken);
-  SECRETS = [gatewayToken, publicToken, hubToken].filter((t) => t.length >= 8);
+  // 多 gateway 实例共存：脱敏集合累加而非覆盖，避免后启动的实例让前面 token 漏进日志
+  for (const t of [gatewayToken, publicToken, hubToken]) {
+    if (t.length >= 8 && !SECRETS.includes(t)) SECRETS.push(t);
+  }
   const localBase = localHubUrl.replace(/\/$/, '');
 
   let remote: WebSocket | null = null;
@@ -200,9 +203,13 @@ export function startAgent(options: {
   const stats = { reconnects: 0, lastCloseCode: -1, lastDisconnectAt: '' };
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  let stopped = false;
+  let heartbeat: ReturnType<typeof setInterval> | null = null;
+  let remoteAlive = false;
 
   const connect = () => {
-  remote = new WebSocket(controlUrl, {
+    if (stopped) return;
+    remote = new WebSocket(controlUrl, {
     headers: {
       Authorization: `Bearer ${gatewayToken}`,
       'X-Public-Token': publicToken,
@@ -213,8 +220,6 @@ export function startAgent(options: {
   // isAlive 死连接检测：上轮 pong 未回（TCP 半开/僵尸连接）→ terminate 走进程级重连，
   // 比等内核 tcp_retries2 (~15-30min) 恢复快；readyState 先判 OPEN——非 OPEN 态 ping 会同步 throw
   const HEARTBEAT_MS = 25_000;
-  let heartbeat: ReturnType<typeof setInterval> | null = null;
-  let remoteAlive = false;
 
   remote.on('open', () => {
     log(`[agent] connected to gateway as ${hubId}`);
@@ -314,6 +319,7 @@ export function startAgent(options: {
     } else {
       warn(`[agent] gateway reconnect backoff ${meta}`);
     }
+    if (stopped) return;
     reconnectTimer = setTimeout(connect, delay);
   });
 
@@ -324,6 +330,22 @@ export function startAgent(options: {
   };
 
   connect();
+
+  /** 协调器按 gateway.config 广播移除该实例时调用：停重连/心跳/所有子连接 */
+  const stop = () => {
+    stopped = true;
+    if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
+    if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
+    for (const conn of localConns.values()) conn.close();
+    localConns.clear();
+    pending.clear();
+    remote?.removeAllListeners('close');
+    remote?.close();
+    remote = null;
+    hubWs?.close();
+    hubWs = null;
+  };
+  return { stop };
 }
 
 function generateToken(): string {

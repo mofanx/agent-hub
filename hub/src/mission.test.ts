@@ -1144,7 +1144,7 @@ describe("mission v2", () => {
     assert.equal(h.manager.list().length, 1, "不得产生子 draft");
   });
 
-  it("updateContract：仅 draft 可改，同 create 校验", async () => {
+  it("updateContract：非终态可改，同 create 校验", async () => {
     const h = makeHarness();
     const m = makeMission(h);
     const updated = h.manager.updateContract(m.id, {
@@ -1164,7 +1164,12 @@ describe("mission v2", () => {
     const h2 = makeHarness();
     const m2 = makeMission(h2);
     await h2.manager.start(m2.id);
-    assert.throws(() => h2.manager.updateContract(m2.id, { goal: "x", acceptanceCriteria: ["a"], scope: "", constraints: [] }), /draft/);
+    const active = h2.manager.updateContract(m2.id, { goal: "x", acceptanceCriteria: ["a"], scope: "", constraints: [] });
+    assert.equal(active.goal, "x");
+    assert.equal(active.status, "active");
+    assert.ok(active.supplements.some((s) => s.text.includes("Contract updated")), "在途改契约应入合约轨迹供成员感知");
+    await h2.manager.stop(m2.id);
+    assert.throws(() => h2.manager.updateContract(m2.id, { goal: "y", acceptanceCriteria: ["a"], scope: "", constraints: [] }), /terminal state/);
   });
 
   it("supplement：activeFlow 透传 / awaiting-retry 只记录 / 无flow只记录", async () => {

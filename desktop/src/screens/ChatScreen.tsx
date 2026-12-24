@@ -193,6 +193,7 @@ function backendDisplayName(backend: string | undefined, S: Strings): string {
     opencode: "OpenCode",
     openclaw: "OpenClaw",
     deepseek: "DeepSeek",
+    codebuddy: "CodeBuddy Code",
   };
   return names[backend ?? ""] ?? (backend === "custom" ? S.customOpt : backend ?? "");
 }
@@ -2604,7 +2605,15 @@ const ChatMessage = memo(function ChatMessage({
             ? S.slashNoticeNeedsMention
             : item.text.startsWith("[room.slash:member-busy|")
               ? S.slashNoticeMemberBusy.replace("%s", item.text.slice("[room.slash:member-busy|".length, -1))
-              : budgetText;
+              : item.text === "[session.goal:none]"
+                ? S.goalNoticeNone
+                : item.text === "[session.goal:stopped]"
+                  ? S.goalNoticeStopped
+                  : item.text.startsWith("[session.goal:status|")
+                    ? S.goalNoticeStatus + item.text.slice("[session.goal:status|".length)
+                    : item.text.startsWith("[session.goal:updated|")
+                      ? S.goalNoticeUpdated + item.text.slice("[session.goal:updated|".length)
+                      : budgetText;
       return (
         <div className={`message system ${currentMatchClass}`} onContextMenu={onContextMenu}>
           <div className="text">{highlight ? highlightText(slashText, highlight) : slashText}</div>
@@ -5190,7 +5199,7 @@ function ModelPicker() {
   }, [filtered]);
 
   const backendNames: Record<string, string> = Object.fromEntries(
-    ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "custom"].map((b) => [b, backendDisplayName(b, S)]),
+    ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy", "custom"].map((b) => [b, backendDisplayName(b, S)]),
   );
 
   const recentRows = useMemo(() => {

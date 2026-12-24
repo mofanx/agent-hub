@@ -7,6 +7,14 @@ export const PLAN_FORMAT_FIX_PROMPT =
 export const SELF_MODE_NOTE =
   "本轮由你直接作答，请直接回复用户消息，不要输出任何 JSON 或模式选择；不要在回复中 @ 其他成员——文本 @ 不会派发任务，如需协作请直接说明诉求。";
 
+/** 工单意图：建/改/停/查目标工单的双语关键词。仅用于决定是否注入起草引导，不参与业务判定。 */
+const MISSION_INTENT =
+  /目标工单|工作目标单|工单|建个目标|记个目标|定个目标|改目标|修改目标|停目标|停止目标|目标进度|目标状态|验收标准|验收|任务契约|mission|acceptance\s*criteria|做出来并验收/i;
+
+export function missionDraftIntent(text: string): boolean {
+  return MISSION_INTENT.test(text);
+}
+
 /** 成员列表渲染：排除 conductor，"name (id: sessionId)" 顿号连接 */
 export function conductorMemberList(
   members: { sessionId: string; name: string }[],

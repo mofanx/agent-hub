@@ -1,7 +1,7 @@
 import { randomBytes } from 'node:crypto';
 import { startServer } from './server.js';
-import { startAgent } from './agent.js';
-import { installService, uninstallService, showStatus, listHubs } from './daemon.js';
+import { startAgentGroup } from './agent-group.js';
+import { installService, uninstallService, showStatus, listHubs, installAllUps, readGateways, gatewaysPath } from './daemon.js';
 import { generatePm2 } from './pm2.js';
 
 const args = process.argv.slice(2);
@@ -43,12 +43,15 @@ function printHelp() {
 命令:
   server [--port <port>] [--host <host>] [--gateway-token <token>] [--admin-token <token>] [--max-clients <n>]
   up <hubId> [--to <gatewayUrl>] [--gateway-token <token>] [--public-token <token>] [--local <hubUrl>]
+                       （不带 --daemon 时按 Hub 下发的 gateway.config 自持多个 gateway）
   list [--to <gatewayUrl>] [--admin-token <token>]
   down <server|hubId>
   status
   pm2
   install server [--port <port>] [--host <host>] [--gateway-token <token>] [--admin-token <token>]
   install up <hubId> [--to <gatewayUrl>] [--gateway-token <token>] [--hub-token <token>] [--public-token <token>] [--local <hubUrl>]
+  install up-all <hubId> [--gateway-token <token>] [--public-token <token>] [--local <hubUrl>]
+  gateways                 打印集中网关列表路径与内容
 
 环境变量:
   GATEWAY_TOKEN      Agent/Gateway 认证（server/up 用）
@@ -103,7 +106,7 @@ async function main() {
       await installService({ mode: 'up', hubId, to, gatewayToken, hubToken, publicToken, local });
       return;
     }
-    startAgent({ hubId, gatewayUrl: to, gatewayToken, publicToken, localHubUrl: local, hubToken });
+    startAgentGroup({ hubId, to, gatewayToken, publicToken, localHubUrl: local, hubToken });
     return;
   }
 
@@ -125,6 +128,12 @@ async function main() {
       process.exit(1);
     }
     await uninstallService(target);
+    return;
+  }
+
+  if (command === 'gateways') {
+    console.log(`配置文件: ${gatewaysPath()}`);
+    console.log(JSON.stringify({ gateways: readGateways() }, null, 2));
     return;
   }
 
@@ -150,6 +159,20 @@ async function main() {
         console.log(`GATEWAY_TOKEN 未指定，已自动生成: ${gatewayToken}`);
       }
       await installService({ mode: 'server', gatewayToken, adminToken, port, host, maxClients });
+      return;
+    }
+    if (sub === 'up-all') {
+      const hubId = args[2] || process.env.HUB_ID;
+      if (!hubId) { console.error('缺少 hubId'); process.exit(1); }
+      const gatewayToken = getArg('--gateway-token') || process.env.GATEWAY_TOKEN || '';
+      const hubToken = process.env.HUB_TOKEN ?? '';
+      if (!hubToken) { console.error('缺少 HUB_TOKEN'); process.exit(1); }
+      const publicToken = getArg('--public-token') || process.env.PUBLIC_TOKEN;
+      const local = getArg('--local') || process.env.LOCAL_HUB_URL;
+      const list = readGateways();
+      if (list.length === 0) { console.error(`网关列表为空：${gatewaysPath()}`); process.exit(1); }
+      const units = await installAllUps({ hubId, hubToken, gatewayToken, publicToken, local });
+      console.log(`up-all 已就绪 ${units.length} 个实例: ${units.join(', ')}`);
       return;
     }
     if (sub === 'up') {

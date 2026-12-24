@@ -682,7 +682,11 @@ export class MissionManager {
   }): MissionSnapshot {
     const m = this.missions.get(id);
     if (!m) throw new Error(`unknown mission: ${id}`);
-    if (m.status !== "draft") throw new Error(`contract editable only in draft: ${m.status}`);
+    if (TERMINAL.has(m.status)) throw new Error(`contract not editable in terminal state: ${m.status}`);
+    // 在途工单仅可改目标文本/验收/范围/约束；重试预算与归属变更留到非执行态，避免运行中预算漂移
+    if (m.status !== "draft" && (input.maxAutoRetries !== undefined || input.ownerSessionId !== undefined)) {
+      throw new Error("contract editable only in draft: retry budget and owner are locked while running");
+    }
     const room = this.deps.getRoom(m.roomId);
     if (!room) throw new Error(`unknown room: ${m.roomId}`);
     const c = this.validateContract({ ...input, roomId: m.roomId }, room);
@@ -699,6 +703,16 @@ export class MissionManager {
     m.constraints = c.constraints;
     m.ownerSessionId = c.ownerSessionId;
     m.maxAutoRetries = retries;
+    if (m.status === "active") {
+      // 在途工单改契约：文本入合约轨迹（后续 missionPrompt 携带）+ steering 送达，让成员感知变更
+      const note = `Contract updated for mission ${m.id}:\n${JSON.stringify({ goal: c.goal, acceptanceCriteria: c.acceptanceCriteria, scope: c.scope, constraints: c.constraints })}`;
+      m.supplements.push({ id: `sp_${randomUUID().slice(0, 8)}`, at: Date.now(), text: note });
+      const flow = this.flowOf(m.roomId);
+      const bound = !!m.flowId && flow?.flowId === m.flowId && this.deps.hasActiveFlow(m.roomId);
+      if (bound && this.deps.supplementActive(room, note, m.id)) {
+        (m.supplements[m.supplements.length - 1] as { replayed?: boolean }).replayed = true;
+      }
+    }
     return this.commit(m);
   }
 

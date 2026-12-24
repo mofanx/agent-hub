@@ -21,6 +21,9 @@ export const SESSION_MODES = new Set(["accept-edits", "ask", "plan", "bypass", "
 /** dispatch 白名单：这些 /命令 由 hub 侧 handler 处理；其余 /x 透传给 agent（兼容 agent skill） */
 export const HUB_SLASH_COMMANDS = new Set(["stop", "mode", "bypass", "model"]);
 
+/** 会话内目标控制斜杠：仅 session prompt.send 路径消费；房间侧 /goal 仍须透传给 agent（原生 goal 命令），不入上表 */
+export const SESSION_GOAL_SLASH = "goal";
+
 /** /mode、/bypass 处理所需的外部依赖，由 index.ts 注入（测试可替身） */
 export type ModeSlashDeps = {
   applySessionMode(sessionId: string, mode: string): Promise<void>;

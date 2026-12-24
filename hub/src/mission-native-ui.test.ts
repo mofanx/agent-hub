@@ -39,6 +39,30 @@ test("goal 徽标：执行模式、状态与轮次文案中英齐全，完成与
   }
 });
 
+test("goal 徽标：无原生快照时用工单契约合成，跨后端一致且终态不渲染", () => {
+  const goalFor = sandbox.exports.missionGoalFor as (
+    m: Record<string, unknown>, g: Record<string, unknown>,
+  ) => Record<string, unknown> | undefined;
+  const base = { goal: "把 X 做出来并验收", ownerSessionId: "s1", status: "active" };
+  const S = sandbox.exports.stringsFor("zh");
+  // 无快照：合成 active 快照，objective 为契约文本前 40 字
+  const synth = goalFor(base, {});
+  assert.equal(synth?.status, "active");
+  assert.equal(synth?.objective, "把 X 做出来并验收");
+  assert.ok(label(synth, S)!.includes("把 X 做出来并验收"));
+  // 有匹配原生快照：优先用快照（保留 turns 等原生信息）
+  const native = { status: "active", objective: "把 X 做出来", turns: 2 };
+  assert.equal(goalFor(base, { s1: native }), native);
+  // 快照与契约不匹配（防串单）：不回退合成
+  assert.equal(goalFor(base, { s1: { status: "active", objective: "无关目标" } }), undefined);
+  // 终态工单不渲染徽标
+  for (const st of ["closed", "review"]) {
+    assert.equal(goalFor({ ...base, status: st }, {}), undefined);
+  }
+  // 空契约不合成
+  assert.equal(goalFor({ ...base, goal: "  " }, {}), undefined);
+});
+
 test("draft UI: 无效草稿的提前返回不能跳过 React Hook", () => {
   const source = fs.readFileSync(new URL("../../desktop/src/screens/MissionPanel.tsx", import.meta.url), "utf8");
   const start = source.indexOf("function MissionDraftCard(");

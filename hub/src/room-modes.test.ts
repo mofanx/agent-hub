@@ -1835,7 +1835,7 @@ describe("A/E 回归", () => {
       cancel: async (sid) => { busy.delete(sid); },
     };
     const manager = new RoomModeManager(agent, rooms, () => {});
-    await manager.handle(directRoom, "@w 请评估", {});
+    await manager.handle(directRoom, "@w 帮我建个目标工单：评估 X", {});
     const direct = prompts.at(-1)!;
     assert.ok(direct.text.includes("目标工单起草"));
     assert.ok(!direct.text.includes('"auto": true'));

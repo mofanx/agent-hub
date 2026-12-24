@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { createTauriSocket, resolveGateway, clearResolveCache } from "./tauri-ws-transport";
 import type {
   AppConfig,
   ArtifactInfo,
@@ -192,7 +193,7 @@ interface Actions {
   updateLang(lang: string): void;
   updateSendKey(key: "enter" | "ctrl-enter"): void;
 
-  connect(address: string, token: string, name?: string): void;
+  connect(address: string, token: string, name?: string, publicToken?: string): Promise<void>;
   disconnect(): void;
   toggleDrawer(): void;
   closeDrawer(): void;
@@ -214,6 +215,8 @@ interface Actions {
     cwd: string,
     connectionId?: string,
   ): Promise<void>;
+  /** 客户端添加 gateway：把 wss 根地址应用到 Hub 侧，由其广播给所有 agent */
+  applyGatewayConfig(url: string): Promise<boolean>;
   createConnection(
     name: string,
     agent: string,
@@ -317,7 +320,7 @@ interface Actions {
   syncBusyIdsFromList(list: SessionInfo[], request: number): void;
   syncBusyIds(): Promise<void>;
   handleSlashCommand(text: string): boolean;
-  saveProfileAndConnect(address: string, token: string, name?: string): void;
+  saveProfileAndConnect(address: string, token: string, name?: string, publicToken?: string): void;
   restoreCurrentScreen(): Promise<void>;
   refreshFlow(roomId: string): Promise<void>;
   setFlow(flow: FlowInfo | null): void;
@@ -452,9 +455,23 @@ function profileKey(p: ConnProfile): string {
   return p.address;
 }
 
+/** 自动故障转移：当前 gateway 连续失败后切到档案列表中的下一个 gateway（循环，仅切有 publicToken 的档案） */
+function failoverGateway(currentAddress: string, currentPublicToken: string): void {
+  const st = useHubStore.getState();
+  const gw = st.profiles.filter((p) => p.publicToken);
+  if (gw.length < 2) return;
+  const idx = gw.findIndex((p) => p.address === currentAddress);
+  const next = gw[(idx + 1) % gw.length];
+  if (!next || next.address === currentAddress) return;
+  clearResolveCache(currentAddress, currentPublicToken);
+  void st.connect(next.address, next.token, next.name, next.publicToken);
+}
+
 function buildWsUrl(address: string, token: string): string {
   const hasScheme = address.startsWith("ws://") || address.startsWith("wss://");
   if (hasScheme) {
+    // gateway 完整路径（含 /hub/<hubId>）原样透传，不拼 HUB_TOKEN
+    if (address.includes("/hub/")) return address;
     return `${address}${address.includes("?") ? "&" : "?"}token=${encodeURIComponent(token)}`;
   }
   const host = address.includes(":") ? address : `${address}:8787`;
@@ -3255,14 +3272,27 @@ export const useHubStore = create<State & Actions>((set, get) => {
       persist();
     },
 
-    connect: (address: string, token: string, name?: string) => {
+    connect: async (address: string, token: string, name?: string, publicToken?: string) => {
       get().disconnect();
       restoreProfileRuntime(address, token);
       deliveryProfile = { address, token };
       set({ connecting: true, connectError: null, connectionState: "connecting" });
-      const url = buildWsUrl(address, token);
+      const gateway = !!publicToken;
+      // gateway 模式：URL 不拼 HUB_TOKEN（token 走 X-Public-Token Header）；
+      // 且用户只填 wss 根地址时先 /resolve 反查 hubId 自动补 /hub/<hubId>
+      const effectiveAddress = gateway ? await resolveGateway(address, publicToken!) : address;
+      const url = buildWsUrl(effectiveAddress, gateway ? "" : token);
 
-      const client = new HubClient({ heartbeatIntervalMs: 20000, maxReconnectDelayMs: 5000 });
+      const client = new HubClient({
+        heartbeatIntervalMs: 20000,
+        maxReconnectDelayMs: 5000,
+        ...(gateway ? {
+          createSocket: createTauriSocket,
+          headers: { "X-Public-Token": publicToken! },
+          // 连续重连失败（家里 gateway 关机等）→ 自动切到下一个 gateway 档案，避免失联
+          onExhausted: () => failoverGateway(address, publicToken!),
+        } : {}),
+      });
       set({ client });
 
       client.addEventListener("state", (state) => {
@@ -3308,7 +3338,14 @@ export const useHubStore = create<State & Actions>((set, get) => {
           set({ connecting: false, connectError: null, deliveryReady: false, agentStatus: stringsFor(get().lang).connected });
           try {
             await get().reconnectRecovery();
-            if (get().client === client && epoch === connectionEpoch) get().saveProfileAndConnect(address, token, name);
+            if (get().client === client && epoch === connectionEpoch) {
+              get().saveProfileAndConnect(address, token, name, publicToken);
+              // gateway 模式：连上后把该 gateway 根地址应用到 Hub 侧，由其广播给所有 agent 自动注册
+              if (gateway) {
+                const root = address.replace(/\/hub\/.*$/, "");
+                void get().applyGatewayConfig(root);
+              }
+            }
           } catch {
             if (get().client === client && epoch === connectionEpoch) {
               set({ connectError: stringsFor(get().lang).recoveryFailed, deliveryReady: false, linkDown: false });
@@ -3422,7 +3459,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
     switchProfile: (p: ConnProfile) => {
       const current = get().currentProfile;
       if (current && profileKey(current) === profileKey(p)) return;
-      get().connect(p.address, p.token, p.name);
+      get().connect(p.address, p.token, p.name, p.publicToken);
     },
 
     reconnectRecovery: async () => {
@@ -3719,6 +3756,14 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
+    applyGatewayConfig: async (url: string) => {
+      const client = get().client;
+      if (!client || !client.isConnected) return false;
+      try {
+        await client.call("gateway.config.add", { url });
+        return true;
+      } catch { return false; }
+    },
     createConnection: async (name, agent, address, cwd, token = "", local = false) => {
       try {
         await getOrCall("connection.create", {
@@ -5305,13 +5350,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
       set({ newCounts: next, seenCache: seenMap });
     },
 
-    saveProfileAndConnect: (address: string, token: string, name?: string) => {
+    saveProfileAndConnect: (address: string, token: string, name?: string, publicToken?: string) => {
       const derived = address
         .replace(/^wss?:\/\//, "")
       .split(/[\/\?:]/)[0];
       const profileName = name?.trim() || derived;
       let profiles = get().profiles.filter((p) => p.address !== address);
-      const profile: ConnProfile = { name: profileName, address, token };
+      const profile: ConnProfile = { name: profileName, address, token, ...(publicToken ? { publicToken } : {}) };
       profiles = [...profiles, profile];
       set({ profiles, currentProfile: profile, drawerOpen: false });
       persist();

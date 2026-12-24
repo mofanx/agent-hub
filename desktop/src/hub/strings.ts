@@ -344,6 +344,10 @@ export interface Strings {
   budgetNoticeDeadline: string;
   slashNoticeNeedsMention: string;
   slashNoticeMemberBusy: string;
+  goalNoticeNone: string;
+  goalNoticeStatus: string;
+  goalNoticeUpdated: string;
+  goalNoticeStopped: string;
   conductorLabel: string;
   moderatorLabel: string;
   firstSpeakerLabel: string;
@@ -443,6 +447,8 @@ export interface Strings {
   localLaunch: string;
   startFailedFmt: string;
   tokenLabel: string;
+  gatewayTokenLabel: string;
+  gatewayTokenPlaceholder: string;
   tokenValueFmt: string;
   copyToken: string;
   qrCodeAlt: string;
@@ -1156,6 +1162,10 @@ const zh: Strings = {
   budgetNoticeDeadline: "本轮已达时长上限，已停止追加工作。请检查现有结果后继续或重新发起任务。",
   slashNoticeNeedsMention: "房间内的斜杠命令需要 @ 指定成员",
   slashNoticeMemberBusy: "@%s 忙碌中，斜杠命令未送达，请到其会话或稍后重发",
+  goalNoticeNone: "当前会话没有进行中的目标工单",
+  goalNoticeStatus: "目标工单状态：",
+  goalNoticeUpdated: "目标工单契约已更新：",
+  goalNoticeStopped: "目标工单已停止",
   conductorLabel: "指挥家",
   moderatorLabel: "主持人",
   firstSpeakerLabel: "起始发言人",
@@ -1255,6 +1265,8 @@ const zh: Strings = {
   localLaunch: "本地直接启动",
   startFailedFmt: "启动失败: %s",
   tokenLabel: "令牌",
+  gatewayTokenLabel: "Gateway Token（公网）",
+  gatewayTokenPlaceholder: "PUBLIC_TOKEN（gateway 模式填写，留空为 LAN 直连）",
   tokenValueFmt: "令牌：%s",
   copyToken: "复制 Token",
   qrCodeAlt: "接入二维码",
@@ -1968,6 +1980,10 @@ const en: Strings = {
   budgetNoticeDeadline: "The time limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task.",
   slashNoticeNeedsMention: "Slash commands in a room need an @member to direct them",
   slashNoticeMemberBusy: "@%s is busy — the slash command was not delivered. Send it in their session or retry later",
+  goalNoticeNone: "No active goal mission in this session",
+  goalNoticeStatus: "Goal mission status: ",
+  goalNoticeUpdated: "Goal mission contract updated: ",
+  goalNoticeStopped: "Goal mission stopped",
   conductorLabel: "Conductor",
   moderatorLabel: "Moderator",
   firstSpeakerLabel: "First speaker",
@@ -2067,6 +2083,8 @@ const en: Strings = {
   localLaunch: "Launched locally",
   startFailedFmt: "Launch failed: %s",
   tokenLabel: "Token",
+  gatewayTokenLabel: "Gateway Token (public)",
+  gatewayTokenPlaceholder: "PUBLIC_TOKEN (gateway mode; leave empty for LAN)",
   tokenValueFmt: "Token: %s",
   copyToken: "Copy token",
   qrCodeAlt: "Connection QR code",
@@ -2470,14 +2488,18 @@ export function missionReasonLabel(S: Strings, code: string): string {
 
 /** 工单卡 goal 联合：渲染期取 owner 会话实时快照，objective 前 40 字双向前缀匹配防串单，仅 active/running 投映 */
 export function missionGoalFor(
-  mission: { goal: string; ownerSessionId: string; execution?: { sessionId?: string } },
+  mission: { goal: string; ownerSessionId: string; status?: string; execution?: { sessionId?: string } },
   goals: Record<string, { status?: string; objective?: string; turns?: number } | undefined>,
 ): { status?: string; objective?: string; turns?: number } | undefined {
   const g = goals[mission.execution?.sessionId || mission.ownerSessionId];
-  if (!g || (g.status !== "active" && g.status !== "running")) return undefined;
   const a = mission.goal.trim().slice(0, 40);
-  const b = (g.objective ?? "").trim().slice(0, 40);
-  return a && b && (a.startsWith(b) || b.startsWith(a)) ? g : undefined;
+  if (g && (g.status === "active" || g.status === "running")) {
+    const b = (g.objective ?? "").trim().slice(0, 40);
+    return a && b && (a.startsWith(b) || b.startsWith(a)) ? g : undefined;
+  }
+  // 后端未上报原生 goal 快照时，用工单契约文本合成等价徽标，保证跨后端一致的可观测性
+  if (!a || (mission.status && ["closed", "review"].includes(mission.status))) return undefined;
+  return { status: "active", objective: a };
 }
 
 /** 观测式 goal 徽标文案：undefined→不渲染，null→已清除，active→目标·第 N 轮，其余→词表/未知；objective 作旁注 */

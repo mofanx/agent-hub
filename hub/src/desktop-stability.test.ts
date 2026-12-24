@@ -466,7 +466,7 @@ test("unauthenticated candidate profiles are neither persisted nor auto-reconnec
   const source = readFileSync(path.join(desktopSrc, "hub/store.ts"), "utf8");
   const openCallback = source.slice(source.indexOf("client.connect("), source.indexOf("disconnect: () =>", source.indexOf("client.connect(")));
   const recoveryAt = openCallback.indexOf("await get().reconnectRecovery()");
-  const saveAt = openCallback.indexOf("get().saveProfileAndConnect(address, token, name)");
+  const saveAt = openCallback.indexOf("get().saveProfileAndConnect(address, token, name, publicToken)");
   assert.ok(recoveryAt >= 0 && saveAt > recoveryAt, "profile must be committed only after reconnectRecovery/authentication succeeds");
   assert.match(source, /authenticated|persistedProfile|profiles\.some/, "auto-reconnect gate must know the last authenticated profile snapshot");
   assert.match(source, /client\.disconnect\(\)/, "unauthenticated candidate reconnect must stop instead of retrying candidate credentials");

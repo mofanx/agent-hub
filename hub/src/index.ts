@@ -45,6 +45,7 @@ import {
   parseSlash,
   SESSION_MODES,
   HUB_SLASH_COMMANDS,
+  SESSION_GOAL_SLASH,
   handleSessionModeSlash,
   handleRoomModeSlash,
   handleSessionModelSlash,
@@ -85,6 +86,10 @@ import {
   type IfcRule,
 } from "./ifc.js";
 import { buildConnectUri, buildConnectInfo, lanIps, setGatewayInfo, getGatewayInfo, validateGatewayAnnounce, workerJoinCommand } from "./connect.js";
+import {
+  parseGatewayConfigs, addGatewayConfig, removeGatewayConfig, serializeGatewayConfigs,
+  GATEWAY_CONFIG_META_KEY, GATEWAY_CONFIG_EVENT, type GatewayConfig,
+} from "./gateway-config.js";
 
 const PORT = Number(process.env.HUB_PORT ?? 8787);
 const TOKEN = process.env.HUB_TOKEN ?? "dev-token";
@@ -134,6 +139,14 @@ const localStarts = new Map<string, Promise<void>>();
 const sessionResumes = new Map<string, Promise<unknown>>();
 const localAgentErrors = new Map<string, string>();
 const store = new Store();
+
+/** 集中式 gateway 列表：客户端 RPC 增删 → meta 持久化 → 广播给所有 gateway agent */
+let gatewayConfigs: GatewayConfig[] = parseGatewayConfigs(store.getMeta(GATEWAY_CONFIG_META_KEY));
+function publishGatewayConfigs(): void {
+  store.setMeta(GATEWAY_CONFIG_META_KEY, serializeGatewayConfigs(gatewayConfigs));
+  broadcast({ method: GATEWAY_CONFIG_EVENT, params: { gateways: gatewayConfigs } } as HubEvent);
+}
+
 const attachments = new Attachments(store.dir, Number(process.env.HUB_ATTACHMENT_TTL_MS) || undefined);
 const remoteTransfers = new WeakMap<AcpAgent, ReturnType<typeof workerSender> | null>();
 let hubId = store.getMeta("hubIdentity");
@@ -560,7 +573,9 @@ async function startLocalAgent(connection: Connection): Promise<void> {
   if (!def) throw new Error(`unknown agent type: ${connection.agent}`);
   localAgentErrors.delete(connection.id);
 
-  const proc = spawnAgentProcess(def);
+  // ACP 会话级 cwd 对部分后端（如 codebuddy --acp）不生效：工具目录由进程 cwd 决定，
+  // 故按 connection 级 cwd 派生进程目录，避免文件落进 Hub 仓库目录
+  const proc = spawnAgentProcess(connection.cwd ? { ...def, cwd: connection.cwd } : def);
   // 只留尾部 ~8KB 供退出诊断：agent stderr（如 devin INFO 日志）长期累积会撑爆堆
   const STDERR_TAIL_BYTES = 8 * 1024;
   const stderrTail: Buffer[] = [];
@@ -2105,6 +2120,43 @@ function configOptionsSummary(options: unknown[]): string {
   return parts.length ? parts.join(", ") : "无 configOptions";
 }
 
+/** 会话内目标控制面：/goal 查看、/goal <新目标> 改契约、/goal stop 停止、/goal start 启动（draft）。
+ *  全部复用 missionManager 既有 RPC 语义，用户可见提示走稳定标记由客户端 stringsFor 双语渲染。 */
+async function handleSessionGoalSlash(sessionId: string, slash: SlashCmd): Promise<unknown> {
+  const notice = (text: string) => broadcastEntry("session", sessionId, store.append("session", sessionId, {
+    at: Date.now(), kind: "system", author: "", text,
+  }));
+  const bound = missionManager.findBoundActive(sessionId);
+  const sub = slash.args[0]?.toLowerCase();
+  if (sub === "start") {
+    if (!bound) { notice("[session.goal:none]"); return { action: "none" }; }
+    const m = await missionManager.start(bound.id);
+    notice(`[session.goal:status|${m.status}]`);
+    return { action: "start", mission: m };
+  }
+  if (sub === "stop") {
+    if (!bound) { notice("[session.goal:none]"); return { action: "none" }; }
+    const m = await missionManager.stop(bound.id, "user-stopped");
+    notice("[session.goal:stopped]");
+    return { action: "stop", mission: m };
+  }
+  if (sub === undefined || sub === "status") {
+    if (!bound) { notice("[session.goal:none]"); return { action: "none" }; }
+    notice(`[session.goal:status|${bound.status} · ${bound.goal}]`);
+    return { action: "status", mission: bound };
+  }
+  if (!bound) { notice("[session.goal:none]"); return { action: "none" }; }
+  // 只改目标文本，验收/范围/约束沿用既有契约（updateContract 要求验收项非空）
+  const m = missionManager.updateContract(bound.id, {
+    goal: slash.args.join(" "),
+    acceptanceCriteria: [...bound.acceptanceCriteria],
+    scope: bound.scope,
+    constraints: [...bound.constraints],
+  });
+  notice(`[session.goal:updated|${m.goal}]`);
+  return { action: "update", mission: m };
+}
+
 async function handleSessionSlash(sessionId: string, slash: SlashCmd): Promise<unknown> {
   if (slash.command === "model") {
     const result = await handleSessionModelSlash(sessionId, slash, modelSlashDeps) as {
@@ -2120,6 +2172,9 @@ async function handleSessionSlash(sessionId: string, slash: SlashCmd): Promise<u
   }
   if (slash.command === "bypass" || slash.command === "mode") {
     return handleSessionModeSlash(sessionId, slash, modeSlashDeps);
+  }
+  if (slash.command === "goal") {
+    return handleSessionGoalSlash(sessionId, slash);
   }
   if (slash.command !== "stop") {
     throw new Error(`unknown command: /${slash.command}`);
@@ -2794,6 +2849,18 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       }
       persistState();
       return { room: enrichRoom(room) };
+    }
+    case "gateway.config.list":
+      return { gateways: gatewayConfigs };
+    case "gateway.config.add": {
+      gatewayConfigs = addGatewayConfig(gatewayConfigs, req.params ?? {});
+      publishGatewayConfigs();
+      return { gateways: gatewayConfigs };
+    }
+    case "gateway.config.remove": {
+      gatewayConfigs = removeGatewayConfig(gatewayConfigs, req.params?.url);
+      publishGatewayConfigs();
+      return { gateways: gatewayConfigs };
     }
     case "connection.list":
       return {
@@ -3804,7 +3871,7 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       const clientMsgId = String(req.params?.clientMessageId ?? "");
       if (clientMsgId.length > 200) throw new Error("client_message_invalid");
       const slash = parseSlash(slashText);
-      if (slash && HUB_SLASH_COMMANDS.has(slash.command)) {
+      if (slash && (HUB_SLASH_COMMANDS.has(slash.command) || slash.command === SESSION_GOAL_SLASH)) {
         if (clientMsgId) throw new Error("client_message_control");
         return handleSessionSlash(sessionId, slash);
       }
@@ -3820,7 +3887,14 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
 
       const dispatchBody = async () => {
         // agent 侧斜杠命令（/goal、/login 等）必须原文送达：hub 前缀会把它埋进文本中间导致 agent 无法识别
-        const prefix = slash ? "" : [note, rooms.missionDraftGuidanceFor(sessionId)].filter(Boolean).join("\n\n");
+        // 部分 ACP 后端（如 codebuddy --acp）忽略 session/new.cwd，工具目录由进程 cwd 决定；
+        // 会话 cwd 与进程 cwd 不同时注入一句事实，让 agent 自行 cd，保持会话级工作目录语义
+        const metaCwd = sessionMetas.get(sessionId)?.cwd;
+        const agentCwd = AGENT_DEFS[getConnectionById(owners.get(sessionId) ?? "")?.agent ?? ""]?.cwd ?? process.cwd();
+        const cwdFact = metaCwd && agentCwd && metaCwd !== agentCwd
+          ? `[Session working directory: ${metaCwd}] Run all shell commands with \`cd ${metaCwd} &&\` and use absolute paths under it for file operations.`
+          : "";
+        const prefix = slash ? "" : [note, cwdFact, rooms.missionDraftGuidanceFor(sessionId, historyText)].filter(Boolean).join("\n\n");
         if (prefix) {
           const first = promptContent[0];
           if (first?.type === "text") {
@@ -4512,6 +4586,10 @@ wss.on("connection", (ws, req) => {
   }
   if (url.searchParams.get("via") === "gateway") relayedClients.add(ws);
   clients.add(ws);
+  // 新客户端（含 gateway agent 的常驻上报连接）连上即单点下发当前 gateway 列表，避免漏配置
+  if (gatewayConfigs.length > 0) {
+    send(ws, { method: GATEWAY_CONFIG_EVENT, params: { gateways: gatewayConfigs } });
+  }
   const connectedAt = Date.now();
   const clientIp = req.socket.remoteAddress ?? "";
   console.log(`[hub] client connected (${clients.size} total)`);

@@ -96,6 +96,121 @@ test("hub mission draft guidance uses zero-click semantics without stale confirm
   assert.doesNotMatch(roomSrc, /由用户点击创建/);
   assert.doesNotMatch(roomSrc, /MISSION_DRAFT_GUIDE_AUTO/);
   assert.doesNotMatch(roomSrc, /一步创建并启动/);
-  // 已绑活跃工单会话整体摘除引导（占用下起草必空转）
-  assert.match(roomSrc, /hasBoundMission\?\.\(sessionId\) \? "" : MISSION_DRAFT_GUIDE/);
+  // 已绑活跃工单会话整体摘除引导（占用下起草必空转），且引导按本轮工单意图门控
+  assert.match(roomSrc, /hasBoundMission\?\.\(sessionId\)\) return ""/);
+  assert.match(roomSrc, /missionDraftIntent\(text\)/);
+});
+
+test("goal 会话内控制面：/goal 仅会话侧消费，提示走双端可渲染的稳定标记", () => {
+  const indexSrc = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const slashSrc = readFileSync(new URL("./slash.ts", import.meta.url), "utf8");
+  // 房间侧 /goal 必须继续透传给 agent（原生 goal 命令），不能进 HUB_SLASH_COMMANDS
+  assert.doesNotMatch(slashSrc, /HUB_SLASH_COMMANDS = new Set\(\[[^\]]*"goal"/);
+  assert.match(slashSrc, /SESSION_GOAL_SLASH/);
+  assert.match(indexSrc, /slash\.command === SESSION_GOAL_SLASH/);
+  assert.match(indexSrc, /async function handleSessionGoalSlash/);
+  // 稳定标记：客户端按 key 双语渲染，不在 hub 侧硬编码单语文案
+  for (const tag of ["[session.goal:none]", "[session.goal:stopped]", "[session.goal:status|", "[session.goal:updated|"]) {
+    assert.ok(indexSrc.includes(tag), `缺少标记 ${tag}`);
+  }
+  for (const file of ["../../desktop/src/screens/ChatScreen.tsx", "../../android/app/src/main/java/com/agenthub/ui/ChatScreen.kt"]) {
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    assert.ok(src.includes("[session.goal:none]"), `${file} 缺少标记映射`);
+  }
+  // 双端中英字典 key 齐全
+  for (const file of ["../../desktop/src/hub/strings.ts", "../../android/app/src/main/java/com/agenthub/ui/Strings.kt"]) {
+    const src = readFileSync(new URL(file, import.meta.url), "utf8");
+    for (const key of ["goalNoticeNone", "goalNoticeStatus", "goalNoticeUpdated", "goalNoticeStopped"]) {
+      assert.ok((src.match(new RegExp(key, "g")) ?? []).length >= 3, `${file} 的 ${key} 需覆盖类型+中英`);
+    }
+  }
+});
+
+test("cwd 一致性：本地 agent 进程按 connection.cwd 派生目录，会话 cwd 差异由事实注入补齐", () => {
+  const indexSrc = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  // spawn 层：本地连接显式 cwd 时派生 def 副本，不改静态 AGENT_DEFS
+  assert.match(indexSrc, /connection\.cwd \? \{ \.\.\.def, cwd: connection\.cwd \} : def/);
+  // session.create 保持会话级 cwd 优先（跨后端一致），不再降级到连接 cwd
+  assert.match(indexSrc, /const cwd = String\(req\.params\?\.cwd \?\? connection\.cwd \?\? role\?\.cwd \?\? ""\)/);
+  // 忽略 session/new.cwd 的后端：会话 cwd 与进程 cwd 不同时注入一句工作目录事实
+  assert.match(indexSrc, /Session working directory/);
+  assert.match(indexSrc, /cwdFact/);
+});
+
+test("gateway 多实例：单元名按 (hubId, gatewayKey) 派生，down 按前缀批量停，gateways 列表集中", () => {
+  const daemon = readFileSync(new URL("../../deploy/gateway/src/daemon.ts", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../../deploy/gateway/src/cli.ts", import.meta.url), "utf8");
+  assert.ok(daemon.includes('gatewayKey(options.to'), "单元名按 gatewayKey 派生");
+  assert.match(daemon, /export function gatewayKey\(to: string\): string/);
+  assert.ok(daemon.includes('readdirSync(serviceDir)') && daemon.includes('.startsWith('), "down 需按前缀批量停");
+  assert.match(daemon, /export function readGateways/, "集中网关列表");
+  assert.match(daemon, /export async function installAllUps/);
+  assert.match(cli, /install up-all/);
+  assert.match(cli, /command === 'gateways'/);
+});
+
+test("gateway /resolve：按 publicToken 反查 hubId，走 Header 且失败限流", () => {
+  const server = readFileSync(new URL("../../deploy/gateway/src/server.ts", import.meta.url), "utf8");
+  assert.ok(server.includes("parts[0] === 'resolve'"), "需有 /resolve 分支");
+  assert.ok(server.includes("req.headers['x-public-token']"), "token 走 Header 不进 URL");
+  assert.ok(server.includes("st.publicToken === pub"), "按 publicToken 反查");
+  assert.ok(server.includes("checkRateLimit(ip, limits, true)"), "失败计入限流防枚举");
+});
+
+test("客户端 2 字段接入：/resolve 补 hubId + 连续失败自动故障转移（双端同构）", () => {
+  const gwResolver = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/GatewayResolver.kt", import.meta.url), "utf8");
+  const vm = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ChatViewModel.kt", import.meta.url), "utf8");
+  const gwHubClient = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/HubClient.kt", import.meta.url), "utf8");
+  const dtTransport = readFileSync(new URL("../../desktop/src/hub/tauri-ws-transport.ts", import.meta.url), "utf8");
+  const dtStore = readFileSync(new URL("../../desktop/src/hub/store.ts", import.meta.url), "utf8");
+  const dtClient = readFileSync(new URL("../../desktop/src/hub/client.ts", import.meta.url), "utf8");
+  // resolve 走 Header、有缓存
+  assert.ok(gwResolver.includes('header("X-Public-Token", publicToken)'), "Android resolve 走 Header");
+  assert.ok(gwResolver.includes("ConcurrentHashMap"), "Android resolve 缓存");
+  assert.ok(dtTransport.includes('"X-Public-Token": publicToken'), "Desktop resolve 走 Header");
+  assert.ok(dtTransport.includes("resolveCache"), "Desktop resolve 缓存");
+  // buildWsUrl / connect 接入
+  assert.ok(vm.includes("GatewayResolver.resolve(address, publicToken)"), "Android buildWsUrl 接入 resolve");
+  assert.ok(dtStore.includes("await resolveGateway(address, publicToken!)"), "Desktop connect 接入 resolve");
+  // 故障转移
+  assert.ok(gwHubClient.includes("onExhausted"), "Android exhaust 回调");
+  assert.ok(vm.includes("client.onExhausted"), "Android 注入故障转移");
+  assert.ok(dtClient.includes("onExhausted"), "Desktop exhaust 回调");
+  assert.ok(dtStore.includes("failoverGateway(address, publicToken!)"), "Desktop 注入故障转移");
+});
+
+test("Hub 侧 gateway 配置：RPC 增删 + meta 持久化 + 广播/单点下发", () => {
+  const index = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const cfg = readFileSync(new URL("./gateway-config.ts", import.meta.url), "utf8");
+  const sub = readFileSync(new URL("./subscribe.ts", import.meta.url), "utf8");
+  assert.match(index, /case "gateway.config.add"/);
+  assert.match(index, /case "gateway.config.remove"/);
+  assert.match(index, /case "gateway.config.list"/);
+  assert.match(index, /publishGatewayConfigs\(\)/);
+  assert.match(index, /send\(ws, \{ method: GATEWAY_CONFIG_EVENT/, "新连接单点下发");
+  assert.match(cfg, /GATEWAY_CONFIG_META_KEY/);
+  assert.match(sub, /"gateway.config"/, "global 白名单放行");
+});
+
+test("agent 组：按 gateway.config 自持多实例，客户端加完自动应用", () => {
+  const group = readFileSync(new URL("../../deploy/gateway/src/agent-group.ts", import.meta.url), "utf8");
+  const agent = readFileSync(new URL("../../deploy/gateway/src/agent.ts", import.meta.url), "utf8");
+  const cli = readFileSync(new URL("../../deploy/gateway/src/cli.ts", import.meta.url), "utf8");
+  assert.ok(group.includes("gateway.config"), "需处理 Hub 下发广播");
+  assert.ok(group.includes("gateway.config.list"), "需主动查列表防竞态");
+  assert.ok(group.includes("startAgent("), "按列表派生实例");
+  assert.ok(group.includes("inst.stop()"), "移除 gateway 时停实例");
+  assert.ok(agent.includes("stop: () => void"), "startAgent 需可停止");
+  assert.ok(agent.includes("SECRETS.push(t)"), "多实例脱敏累加不覆盖");
+  assert.ok(cli.includes("startAgentGroup("), "CLI up 走组协调器");
+});
+
+test("客户端添加 gateway 自动应用：连接成功后调 gateway.config.add（双端同构）", () => {
+  const dtStore = readFileSync(new URL("../../desktop/src/hub/store.ts", import.meta.url), "utf8");
+  const vm = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ChatViewModel.kt", import.meta.url), "utf8");
+  assert.ok(dtStore.includes('"gateway.config.add"'), "Desktop 调 gateway.config.add");
+  assert.ok(dtStore.includes("applyGatewayConfig"), "Desktop store 动作");
+  assert.ok(dtStore.includes("address.replace(/\\/hub\\/.*$/, \"\")"), "Desktop 取 wss 根地址");
+  assert.ok(vm.includes('hubCall("gateway.config.add"'), "Android 调 gateway.config.add");
+  assert.ok(vm.includes("publicToken.isNotBlank()"), "仅 gateway 模式应用");
 });

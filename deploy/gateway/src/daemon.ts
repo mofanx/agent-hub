@@ -1,4 +1,5 @@
-import { writeFileSync, mkdirSync, rmSync, existsSync, chmodSync } from 'node:fs';
+import { writeFileSync, mkdirSync, rmSync, existsSync, chmodSync, readFileSync, readdirSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -21,6 +22,12 @@ function getServiceDir(): string {
 function getConfigDir(): string {
   const isRoot = process.getuid?.() === 0;
   return isRoot ? '/etc/hub-gateway' : `${process.env.HOME}/.config/hub-gateway`;
+}
+
+/** 稳定短 hash：把 --to 的网关地址映射到单元名后缀，同一 gateway 多次 install 幂等 */
+export function gatewayKey(to: string): string {
+  const raw = to.replace(/^wss?:\/\//, '').replace(/\/$/, '');
+  return createHash('sha256').update(raw).digest('hex').slice(0, 10);
 }
 
 function getUserArgs(): string[] {
@@ -65,7 +72,9 @@ export async function installService(options: {
   mkdirSync(serviceDir, { recursive: true });
   mkdirSync(configDir, { recursive: true });
 
-  const unitName = options.mode === 'server' ? 'hub-gateway-server' : `hub-gateway-up-${options.hubId}`;
+  const unitName = options.mode === 'server'
+    ? 'hub-gateway-server'
+    : `hub-gateway-up-${options.hubId}-${gatewayKey(options.to ?? '')}`;
   const envPath = `${configDir}/${unitName}.env`;
 
   let execStart: string;
@@ -95,7 +104,7 @@ export async function installService(options: {
   }
 
   const unit = `[Unit]
-Description=Agent Hub Gateway ${options.mode === 'server' ? 'Server' : `Agent ${options.hubId}`}
+Description=Agent Hub Gateway ${options.mode === 'server' ? 'Server' : `Agent ${options.hubId} via ${gatewayKey(options.to ?? '')}`}
 After=network-online.target
 
 [Service]
@@ -120,22 +129,29 @@ WantedBy=default.target
 }
 
 export async function uninstallService(target: string) {
-  const unitName = target === 'server' ? 'hub-gateway-server' : `hub-gateway-up-${target}`;
   const serviceDir = getServiceDir();
   const configDir = getConfigDir();
-  const unitPath = `${serviceDir}/${unitName}.service`;
-  const envPath = `${configDir}/${unitName}.env`;
-  if (!existsSync(unitPath)) {
-    console.log(`service not found: ${unitName}`);
+  const userArgs = getUserArgs();
+  // down <hubId>：停掉该 hub 在所有 gateway 上的派生实例（单元名前缀匹配）
+  const units = target === "server"
+    ? ["hub-gateway-server"]
+    : readdirSync(serviceDir)
+        .filter((f) => f.startsWith(`hub-gateway-up-${target}-`) && f.endsWith(".service"))
+        .map((f) => f.replace(/\.service$/, ""));
+  if (units.length === 0) {
+    console.log(`service not found: ${target}`);
     return;
   }
-  const userArgs = getUserArgs();
-  await run('systemctl', [...userArgs, 'stop', unitName]);
-  await run('systemctl', [...userArgs, 'disable', unitName]);
-  rmSync(unitPath);
-  if (existsSync(envPath)) rmSync(envPath);
-  await run('systemctl', [...userArgs, 'daemon-reload']);
-  console.log(`已移除 service: ${unitName}`);
+  for (const unitName of units) {
+    const unitPath = `${serviceDir}/${unitName}.service`;
+    const envPath = `${configDir}/${unitName}.env`;
+    await run("systemctl", [...userArgs, "stop", unitName]);
+    await run("systemctl", [...userArgs, "disable", unitName]);
+    rmSync(unitPath);
+    if (existsSync(envPath)) rmSync(envPath);
+    console.log(`已移除 service: ${unitName}`);
+  }
+  await run("systemctl", [...userArgs, "daemon-reload"]);
 }
 
 export async function showStatus() {
@@ -154,4 +170,46 @@ export async function listHubs(gatewayUrl: string, adminToken: string) {
   }
   const data = await res.json();
   console.log(JSON.stringify(data, null, 2));
+}
+
+/** 集中式网关列表：每个 Hub 只维护一份，加新 gateway 只需往列表加一行，无需逐实例改配置 */
+export type GatewayEntry = { to: string; gatewayToken?: string };
+
+export function gatewaysPath(): string {
+  return join(getConfigDir(), 'gateways.json');
+}
+
+export function readGateways(path = gatewaysPath()): GatewayEntry[] {
+  try {
+    const data = JSON.parse(readFileSync(path, 'utf8')) as { gateways?: GatewayEntry[] };
+    return (data.gateways ?? []).filter((g) => typeof g?.to === 'string' && g.to.trim());
+  } catch {
+    return [];
+  }
+}
+
+/** up-all：按列表为每个 gateway 幂等派生一个 up 实例；返回派生单元名 */
+export async function installAllUps(options: {
+  hubId: string;
+  hubToken: string;
+  gatewayToken: string;
+  publicToken?: string;
+  local?: string;
+}): Promise<string[]> {
+  const gateways = readGateways();
+  if (gateways.length === 0) throw new Error('gateways.json 为空或不存在');
+  const units: string[] = [];
+  for (const g of gateways) {
+    await installService({
+      mode: 'up',
+      hubId: options.hubId,
+      to: g.to,
+      gatewayToken: g.gatewayToken || options.gatewayToken,
+      hubToken: options.hubToken,
+      publicToken: options.publicToken,
+      local: options.local,
+    });
+    units.push(`hub-gateway-up-${options.hubId}-${gatewayKey(g.to)}`);
+  }
+  return units;
 }

@@ -3019,6 +3019,12 @@ private fun RawChatBubble(
                 item.text == "[room.slash:needs-mention]" -> S.slashNoticeNeedsMention
                 item.text.startsWith("[room.slash:member-busy|") ->
                     S.slashNoticeMemberBusy.replace("%s", item.text.removePrefix("[room.slash:member-busy|").removeSuffix("]"))
+                item.text == "[session.goal:none]" -> S.goalNoticeNone
+                item.text == "[session.goal:stopped]" -> S.goalNoticeStopped
+                item.text.startsWith("[session.goal:status|") ->
+                    S.goalNoticeStatus + item.text.removePrefix("[session.goal:status|")
+                item.text.startsWith("[session.goal:updated|") ->
+                    S.goalNoticeUpdated + item.text.removePrefix("[session.goal:updated|")
                 else -> item.text
             }
             Box(

@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   PLAN_FORMAT_FIX_PROMPT,
   SELF_MODE_NOTE,
+  missionDraftIntent,
   autoDecisionPrompt,
   autoHistorySection,
   conductorMemberList,
@@ -327,5 +328,14 @@ describe("prompts 模板集中化", () => {
   it("常量模板固定文案不变", () => {
     assert.ok(PLAN_FORMAT_FIX_PROMPT.includes("上一次规划无法解析为任务计划"));
     assert.ok(SELF_MODE_NOTE.includes("本轮由你直接作答"));
+  });
+
+  it("missionDraftIntent: 工单语义命中，普通闲聊与通用任务不命中", () => {
+    for (const t of ["帮我建个目标工单", "记个工单", "改目标", "停目标", "目标进度怎么样", "验收标准是什么", "create a mission", "acceptance criteria"]) {
+      assert.equal(missionDraftIntent(t), true, t);
+    }
+    for (const t of ["你是谁？", "你好", "继续", "请评估", "帮我把 X 做出来", "解释一下这段代码"]) {
+      assert.equal(missionDraftIntent(t), false, t);
+    }
   });
 });

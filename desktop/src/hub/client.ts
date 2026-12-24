@@ -22,14 +22,33 @@ export class HubRpcError extends Error {
   }
 }
 
+/** 可注入的 WS 传输：浏览器 WebSocket 无法自定义 HTTP 头，gateway 模式由 Tauri 原生 transport 实现 */
+/** 浏览器 WS 与 Tauri 原生 transport 共用形状；handler 用宽签名兼容两者 */
+export interface SocketLike {
+  onopen: ((this: any, ev: any) => any) | null;
+  onmessage: ((this: any, ev: any) => any) | null;
+  onclose: ((this: any, ev: any) => any) | null;
+  onerror: ((this: any, ev: any) => any) | null;
+  send(data: string): void;
+  close(): void;
+}
+
 export interface HubClientOptions {
   heartbeatIntervalMs?: number;
   maxReconnectDelayMs?: number;
+  /** 自定义 WS 构造器：gateway 模式注入带 X-Public-Token 头的 Tauri transport */
+  createSocket?: (url: string, headers: Record<string, string>) => SocketLike;
+  /** 当前连接需携带的自定义头（由 connect 时按档案推导） */
+  headers?: Record<string, string>;
+  /** 连续重连失败达到阈值时触发：供上层切换到下一个 gateway 档案 */
+  onExhausted?: () => void;
+  /** 触发 onExhausted 的连续失败次数（默认 4） */
+  exhaustAfter?: number;
 }
 
 export class HubClient {
   attachmentVersion = 0;
-  private ws?: WebSocket;
+  private ws?: SocketLike;
   private url?: string;
   private callbacks?: {
     onOpen: () => void;
@@ -59,6 +78,7 @@ export class HubClient {
   private shouldReconnect = true;
   private closed = false;
   private hadError = false;
+  private exhaustedFired = false;
 
   isConnected = false;
   connectionState: ConnectionState = "offline";
@@ -102,22 +122,26 @@ export class HubClient {
     }
 
     this.setConnectionState(this.reconnectAttempt > 0 ? "reconnecting" : "connecting");
+    let ws: SocketLike;
     try {
-      this.ws = new WebSocket(this.url);
+      ws = this.options.createSocket
+        ? this.options.createSocket(this.url, this.options.headers ?? {})
+        : new WebSocket(this.url);
     } catch (e) {
       this._onFailure(String(e));
       return;
     }
-
-    this.ws.onopen = () => this._onOpen();
-    this.ws.onmessage = (ev) => this._onMessage(ev.data);
-    this.ws.onclose = (ev) => this._onClose(ev?.code, ev?.reason);
-    this.ws.onerror = () => this._onFailure("websocket error");
+    this.ws = ws;
+    ws.onopen = () => this._onOpen();
+    ws.onmessage = (ev) => this._onMessage(ev.data);
+    ws.onclose = (ev) => this._onClose(ev?.code, ev?.reason);
+    ws.onerror = () => this._onFailure("websocket error");
   }
 
   private _onOpen() {
     this.isConnected = true;
     this.reconnectAttempt = 0;
+    this.exhaustedFired = false;
     this.reconnecting = false;
     this.hadError = false;
     this.setConnectionState("open");
@@ -208,6 +232,10 @@ export class HubClient {
       this.options.maxReconnectDelayMs ?? 5000,
     );
     this.reconnectAttempt++;
+    if (!this.exhaustedFired && this.reconnectAttempt >= (this.options.exhaustAfter ?? 4)) {
+      this.exhaustedFired = true;
+      this.options.onExhausted?.();
+    }
     this.reconnectTimer = window.setTimeout(() => {
       this.reconnectTimer = undefined;
       this.reconnecting = false;

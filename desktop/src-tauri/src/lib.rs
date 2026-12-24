@@ -2,6 +2,9 @@ use std::{fs, path::PathBuf};
 use tauri::{Manager, WindowEvent};
 use tauri_plugin_notification::NotificationExt;
 
+mod ws_transport;
+use ws_transport::{ws_close, ws_connect, ws_send, WsState};
+
 type PendingFiles = std::sync::Mutex<Option<(std::time::Instant, Vec<PathBuf>)>>;
 
 #[derive(serde::Deserialize)]
@@ -329,10 +332,14 @@ pub fn run() {
             toggle_window,
             set_tray_tooltip,
             set_tray_title,
-            set_tray_menu
+            set_tray_menu,
+            ws_connect,
+            ws_send,
+            ws_close
         ])
         .setup(|app| {
             app.manage(PendingFiles::default());
+            app.manage(WsState::default());
             #[cfg(desktop)]
             {
                 let menu = tauri::menu::MenuBuilder::new(app)

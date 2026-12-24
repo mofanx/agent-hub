@@ -543,6 +543,10 @@ interface Strings {
     val budgetNoticeDeadline: String
     val slashNoticeNeedsMention: String
     val slashNoticeMemberBusy: String
+    val goalNoticeNone: String
+    val goalNoticeStatus: String
+    val goalNoticeUpdated: String
+    val goalNoticeStopped: String
     val projectFiles: String
     val refresh: String
     val menu: String
@@ -1306,6 +1310,10 @@ object ZhStrings : Strings {
     override val budgetNoticeDeadline = "本轮已达时长上限，已停止追加工作。请检查现有结果后继续或重新发起任务。"
     override val slashNoticeNeedsMention = "房间内的斜杠命令需要 @ 指定成员"
     override val slashNoticeMemberBusy = "@%s 忙碌中，斜杠命令未送达，请到其会话或稍后重发"
+    override val goalNoticeNone = "当前会话没有进行中的目标工单"
+    override val goalNoticeStatus = "目标工单状态："
+    override val goalNoticeUpdated = "目标工单契约已更新："
+    override val goalNoticeStopped = "目标工单已停止"
     override val projectFiles = "项目文件"
     override val refresh = "刷新"
     override val menu = "菜单"
@@ -2069,6 +2077,10 @@ object EnStrings : Strings {
     override val budgetNoticeDeadline = "The time limit was reached; no more work will be dispatched. Review existing results before continuing or starting a new task."
     override val slashNoticeNeedsMention = "Slash commands in a room need an @member to direct them"
     override val slashNoticeMemberBusy = "@%s is busy — the slash command was not delivered. Send it in their session or retry later"
+    override val goalNoticeNone = "No active goal mission in this session"
+    override val goalNoticeStatus = "Goal mission status: "
+    override val goalNoticeUpdated = "Goal mission contract updated: "
+    override val goalNoticeStopped = "Goal mission stopped"
     override val projectFiles = "Project files"
     override val refresh = "Refresh"
     override val menu = "Menu"

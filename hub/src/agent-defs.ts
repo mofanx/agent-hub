@@ -38,7 +38,8 @@ export type AgentCaps = {
  * 的 provider 配置决定），configOptions 由 false 更新为 true。
  */
 export const STATIC_CAPS: Record<string, AgentCaps> = {
-  devin: { resume: true, quota: true, auth: "agentAuth" },
+  // nativeGoal 源自 devin session_info_update._meta["cognition.ai/goal"] 观测式快照（native-goal.ts 实证）
+  devin: { resume: true, quota: true, auth: "agentAuth", nativeGoal: true },
   deepseek: {
     resume: false,
     configOptions: true,
@@ -135,6 +136,10 @@ export function buildAgentDefs(env: NodeJS.ProcessEnv): Record<string, AgentDef>
     opencode: {
       bin: env.OPENCODE_BIN ?? "opencode",
       args: parseArgs(env.OPENCODE_ARGS, ["acp"]),
+    },
+    codebuddy: {
+      bin: env.CODEBUDDY_BIN ?? "codebuddy",
+      args: parseArgs(env.CODEBUDDY_ARGS, ["--acp"]),
     },
     openclaw: {
       bin: env.OPENCLAW_BIN ?? "openclaw",

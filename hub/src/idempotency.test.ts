@@ -157,7 +157,7 @@ function compileIndexCase(body: string, sandbox: Record<string, unknown>): Index
     `${extractIndexFunction("parseSinceParams")}\nmodule.exports = async (req) => ${body};`,
     { compilerOptions: { target: tsAst.ScriptTarget.ES2020, module: tsAst.ModuleKind.CommonJS } },
   ).outputText;
-  const box: Record<string, unknown> = { module: { exports: null }, console, Date, Promise, Error, String, Array, Number, Object, JSON, Set, Map, RegExp, clientMessageFlowState,
+  const box: Record<string, unknown> = { module: { exports: null }, console, Date, Promise, Error, String, Array, Number, Object, JSON, Set, Map, RegExp, clientMessageFlowState, process,
     // 真实截断实现：prompt.send/room.message 提取体依赖
     contentHistoryText,
     truncateTextBlocks,
@@ -558,7 +558,8 @@ test("index prompt.send/room.message 提取：同 key 改 payload 冲突/控制�
   const { parseSlash: realParseSlash } = await import("./slash.js");
   const sb = {
     store, runClientMessage, stableFingerprint,
-    parseSlash: realParseSlash, HUB_SLASH_COMMANDS: new Set(), handleSessionSlash: () => ({}), handleRoomSlash: () => ({}),
+    parseSlash: realParseSlash, HUB_SLASH_COMMANDS: new Set(), SESSION_GOAL_SLASH: "__disabled__", handleSessionSlash: () => ({}), handleRoomSlash: () => ({}),
+    AGENT_DEFS: {}, getConnectionById: () => undefined, sessionMetas: new Map(), owners: new Map(),
     sessionLostReplyNote: () => null, roomLostReplyNote: () => null,
     agentOps: { prompt: async (_sid: string, content: Array<Record<string, unknown>>) => { promptCalls.push(1); promptContents.push(content); } },
     roomModeManager: {

@@ -16,6 +16,7 @@
  *   不设置 AGENTS 时，worker 会检测本地 PATH 中哪些 agent CLI 可用：
  *     devin     → devin acp
  *     opencode  → opencode acp
+ *     codebuddy → codebuddy --acp
  *     claude    → npx @agentclientprotocol/claude-agent-acp
  *     codex     → npx @agentclientprotocol/codex-acp
  *   只启动检测到的 agent，无需手动声明。
@@ -71,6 +72,7 @@ if (process.argv.includes("--help") || process.argv.includes("-h")) {
   devin      devin acp              （需 devin auth login）
   opencode   opencode acp           （需 npm i -g opencode-ai）
   openclaw   openclaw acp           （需 npm i -g openclaw）
+  codebuddy  codebuddy --acp        （需已安装并登录 CodeBuddy Code）
   claude     npx ...claude-agent-acp（需 claude auth login）
   codex      npx ...codex-acp       （需 codex login）
   deepseek   npx -y @deepseek-ai/dsh --profile acp（需 DEEPSEEK_API_KEY；
@@ -116,7 +118,7 @@ function isBinAvailable(bin: string): boolean {
 
 /** 检测本地可用的 agent：显式指定 或 自动检测 PATH */
 function detectAgents(): string[] {
-  const allKnown = ["devin", "opencode", "openclaw", "claude", "codex"];
+  const allKnown = ["devin", "opencode", "openclaw", "claude", "codex", "codebuddy"];
   const candidates = AGENTS_ENV
     ? AGENTS_ENV.split(",").map((s) => s.trim()).filter(Boolean)
     : allKnown;

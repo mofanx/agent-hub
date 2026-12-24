@@ -70,16 +70,22 @@ fun goalBadgeLabel(goal: JsonElement?, S: Strings): String? = when (goal) {
     else -> null
 }
 
-/** 工单卡 goal 联合：渲染期取 owner 会话实时快照，objective 前 40 字双向前缀匹配防串单，仅 active/running 投映 */
+/** 工单卡 goal 联合：优先取 owner 会话实时快照（objective 前 40 字双向前缀匹配防串单，仅 active/running 投映）；
+ *  后端未上报原生 goal 时用工单契约文本合成等价徽标，保证跨后端一致的可观测性 */
 fun missionGoalSnap(m: Mission, sessionGoals: Map<String, JsonObject>): JsonObject? {
-    val sid = (m.execution?.get("sessionId") as? JsonPrimitive)?.contentOrNull ?: m.ownerSessionId
-    val g = sessionGoals[sid] ?: return null
-    val st = (g["status"] as? JsonPrimitive)?.contentOrNull
-    if (st != "active" && st != "running") return null
-    val obj = (g["objective"] as? JsonPrimitive)?.contentOrNull?.trim() ?: return null
     val a = m.goal.trim().take(40)
-    val b = obj.take(40)
-    return if (a.isNotEmpty() && b.isNotEmpty() && (a.startsWith(b) || b.startsWith(a))) g else null
+    if (a.isEmpty() || m.status in listOf("closed", "review")) return null
+    val sid = (m.execution?.get("sessionId") as? JsonPrimitive)?.contentOrNull ?: m.ownerSessionId
+    val g = sessionGoals[sid]
+    if (g != null) {
+        val st = (g["status"] as? JsonPrimitive)?.contentOrNull
+        if (st == "active" || st == "running") {
+            val obj = (g["objective"] as? JsonPrimitive)?.contentOrNull?.trim() ?: return null
+            val b = obj.take(40)
+            return if (b.isNotEmpty() && (a.startsWith(b) || b.startsWith(a))) g else null
+        }
+    }
+    return JsonObject(mapOf("status" to JsonPrimitive("active"), "objective" to JsonPrimitive(a)))
 }
 
 @Composable

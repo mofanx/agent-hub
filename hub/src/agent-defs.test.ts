@@ -71,10 +71,20 @@ test("buildAgentDefs: 既有 agent 默认 def 不回归", () => {
   assert.deepEqual(defs.codex, { bin: "npx", args: ["-y", "@agentclientprotocol/codex-acp"] });
   assert.deepEqual(defs.opencode, { bin: "opencode", args: ["acp"] });
   assert.deepEqual(defs.openclaw, { bin: "openclaw", args: ["acp"] });
+  assert.deepEqual(defs.codebuddy, { bin: "codebuddy", args: ["--acp"] });
 });
 
-test("AGENT_DEFS/getAgentDef: 注册表含全部六个类型", () => {
-  for (const key of ["devin", "claude", "codex", "opencode", "openclaw", "deepseek"]) {
+test("buildAgentDefs: CODEBUDDY_BIN/CODEBUDDY_ARGS 覆盖默认 ACP 入口", () => {
+  const defs = buildAgentDefs({
+    CODEBUDDY_BIN: "/opt/cbc",
+    CODEBUDDY_ARGS: '["--acp", "--acp-transport", "stdio"]',
+  });
+  assert.equal(defs.codebuddy!.bin, "/opt/cbc");
+  assert.deepEqual(defs.codebuddy!.args, ["--acp", "--acp-transport", "stdio"]);
+});
+
+test("AGENT_DEFS/getAgentDef: 注册表含全部七个类型", () => {
+  for (const key of ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy"]) {
     assert.ok(AGENT_DEFS[key], key);
     assert.equal(getAgentDef(key), AGENT_DEFS[key]);
   }
@@ -124,5 +134,23 @@ test("spawnAgentProcess: 未声明时剥离 ACP_BACKEND，声明时透传", asyn
     assert.equal(await readEnv({ ACP_BACKEND: "kept" }), "kept");
   } finally {
     delete process.env.ACP_BACKEND;
+  }
+});
+
+test("spawnAgentProcess: 派生 def 的 cwd 生效（本地 connection.cwd 转发）", async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "agent-defs-cwd-"));
+  try {
+    const proc = spawnAgentProcess({
+      bin: process.execPath,
+      args: ["-e", "process.stdout.write(process.cwd())"],
+      cwd: dir,
+    });
+    let out = "";
+    proc.stdout!.on("data", (c) => (out += String(c)));
+    const [code] = await once(proc, "close");
+    assert.equal(code, 0);
+    assert.equal(fs.realpathSync(out), fs.realpathSync(dir));
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });

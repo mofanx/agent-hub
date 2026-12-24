@@ -14,7 +14,7 @@ function isRemote(p: ConnProfile) {
 }
 
 /** 解析 agenthub://connect?u=<url>&t=<token>&mode=<lan|gateway> 接入链接（与 android 同构校验） */
-function parseConnectUri(raw: string): { address: string; token: string } | null {
+function parseConnectUri(raw: string): { address: string; token: string; publicToken: string } | null {
   try {
     const t = raw.trim();
     if (!t.startsWith("agenthub://connect")) return null;
@@ -23,7 +23,10 @@ function parseConnectUri(raw: string): { address: string; token: string } | null
     const tok = (q.get("t") ?? "").trim();
     if (!u || !tok) return null;
     if (!u.startsWith("ws://") && !u.startsWith("wss://")) u = `ws://${u}`;
-    return { address: u, token: tok };
+    // mode=gateway（或 URL 含 /hub/）时 t 是 PUBLIC_TOKEN，走 X-Public-Token Header
+    const mode = q.get("mode");
+    const gateway = mode === "gateway" || u.includes("/hub/");
+    return { address: u, token: gateway ? "" : tok, publicToken: gateway ? tok : "" };
   } catch {
     return null;
   }
@@ -105,6 +108,7 @@ export function HubConfigScreen() {
   const [name, setName] = useState("");
   const [host, setHost] = useState("");
   const [token, setToken] = useState("dev-token");
+  const [publicToken, setPublicToken] = useState("");
   const [uriErr, setUriErr] = useState("");
   const [editing, setEditing] = useState<ConnProfile | null>(null);
 
@@ -119,6 +123,7 @@ export function HubConfigScreen() {
       setName(last.name);
       setHost(last.address);
       setToken(last.token);
+      setPublicToken(last.publicToken ?? "");
       setEditing(null);
     }
   }, [last]);
@@ -127,6 +132,7 @@ export function HubConfigScreen() {
     setName("");
     setHost("");
     setToken("dev-token");
+    setPublicToken("");
     setEditing(null);
   };
 
@@ -134,6 +140,7 @@ export function HubConfigScreen() {
     setName(p.name);
     setHost(p.address);
     setToken(p.token);
+    setPublicToken(p.publicToken ?? "");
     setEditing(edit ? p : null);
   };
 
@@ -142,10 +149,11 @@ export function HubConfigScreen() {
     const trimmedName = name.trim();
     const trimmedHost = host.trim();
     const trimmedToken = token.trim();
-    const bindProfileTransaction = editing && (profileKey(editing) !== trimmedHost || editing.token !== trimmedToken || editing.name !== trimmedName)
-      ? preserveEditedProfileUntilAuthenticated(editing, { name: trimmedName, address: trimmedHost, token: trimmedToken })
+    const trimmedPublicToken = publicToken.trim();
+    const bindProfileTransaction = editing && (profileKey(editing) !== trimmedHost || editing.token !== trimmedToken || editing.name !== trimmedName || (editing.publicToken ?? "") !== trimmedPublicToken)
+      ? preserveEditedProfileUntilAuthenticated(editing, { name: trimmedName, address: trimmedHost, token: trimmedToken, ...(trimmedPublicToken ? { publicToken: trimmedPublicToken } : {}) })
       : null;
-    store.connect(trimmedHost, trimmedToken, trimmedName);
+    store.connect(trimmedHost, trimmedToken, trimmedName, trimmedPublicToken || undefined);
     bindProfileTransaction?.(useHubStore.getState().client);
   };
 
@@ -187,7 +195,14 @@ export function HubConfigScreen() {
               value={token}
               onChange={(e) => setToken(e.currentTarget.value)}
               placeholder="HUB_TOKEN"
-              required
+              required={!publicToken.trim()}
+            />
+          </FormRow>
+          <FormRow label={S.gatewayTokenLabel}>
+            <input
+              value={publicToken}
+              onChange={(e) => setPublicToken(e.currentTarget.value)}
+              placeholder={S.gatewayTokenPlaceholder}
             />
           </FormRow>
           <FormRow label={S.pasteUriLabel}>
@@ -200,6 +215,7 @@ export function HubConfigScreen() {
                 if (p) {
                   setHost(p.address);
                   setToken(p.token);
+                  setPublicToken(p.publicToken);
                   setUriErr("");
                   e.currentTarget.value = "";
                 } else {

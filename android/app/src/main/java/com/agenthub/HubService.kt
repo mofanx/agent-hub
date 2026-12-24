@@ -291,7 +291,7 @@ class HubService : Service() {
     private fun reconcileLinks() {
         if (!::linkManager.isInitialized) return
         val targets = savedProfiles(this).mapNotNull { p ->
-            val url = try { buildWsUrl(p.address, p.token) } catch (_: Exception) { return@mapNotNull null }
+            val url = try { buildWsUrl(p.address, p.token, p.publicToken) } catch (_: Exception) { return@mapNotNull null }
             LinkTarget(p.address, url, p.publicToken, deliveryOriginFor(p.address, p.token, p.publicToken))
         }
         linkManager.reconcile(targets, activeProfile?.first, loadLinkMru())
@@ -316,7 +316,7 @@ class HubService : Service() {
 
     private fun connect(profile: Triple<String, String, String>) {
         val (address, token, publicToken) = profile
-        val url = try { buildWsUrl(address, token) } catch (_: Exception) {
+        val url = try { buildWsUrl(address, token, publicToken) } catch (_: Exception) {
             stopConnection("invalid_config", forgetProfile = true)
             return
         }

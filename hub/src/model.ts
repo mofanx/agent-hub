@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { logError } from "./logger.js";
 
-export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "custom";
+export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "custom";
 
 export type ModelInfo = {
   uid: string;
@@ -502,6 +502,7 @@ export class ModelManager {
       { id: "opencode", name: "OpenCode", type: "opencode", enabled: true },
       { id: "openclaw", name: "OpenClaw", type: "openclaw", enabled: true },
       { id: "deepseek", name: "DeepSeek", type: "deepseek", enabled: true },
+      { id: "codebuddy", name: "CodeBuddy Code", type: "codebuddy", enabled: true },
     ];
     if (existsSync(HUB_BACKENDS_PATH)) {
       try {
@@ -566,6 +567,9 @@ export class ModelManager {
       case "deepseek":
         // dsh-acp ≥0.2.0-rc.2 上报 model configOption；模型清单由 cordis profile 的 provider 配置决定，经 configOptions 注入
         return this.injectedModels.get("deepseek") ?? [];
+      case "codebuddy":
+        // codebuddy --acp 在 session/new 的 config_option_update 上报 model 选项，经 configOptions 注入
+        return this.injectedModels.get("codebuddy") ?? [];
       case "custom":
         return this.loadCustomModels(backend.config);
       default:

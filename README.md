@@ -33,8 +33,9 @@ Hub 内置多 agent 注册表，群聊可混编不同类型的 agent 会话。
 | `opencode` | `opencode acp` | `npm i -g opencode-ai`（如已有模型配置可直接用） |
 | `openclaw` | `openclaw acp` | `npm i -g openclaw` |
 | `deepseek` | `npx -y @deepseek-ai/dsh --profile acp` | `DEEPSEEK_API_KEY`；`DSH_ROOT` 可切源码模式 |
+| `codebuddy` | `codebuddy --acp` | 已安装并登录 CodeBuddy Code |
 
-六种 agent 的会话可混编进同一个群。新增类型只需在 `AGENT_DEFS` 加一行。
+七种 agent 的会话可混编进同一个群。新增类型只需在 `AGENT_DEFS` 加一行。
 
 > deepseek-harness 的 ACP 面是自动化契约：只回传最终文本（`agent_message_chunk`），不上报 tool_call、fs 事件，session 不可 resume/fork。因此 deepseek 会话在 App 中无工具过程与产物面板。模型切换自 `dsh@0.2.0-rc.2` 起可用——acp profile 会上报 `model` configOption 并支持 `session.setConfigOption`，但可选模型范围由 harness 侧 cordis profile 的 provider 配置决定（模型清单需在 `cordis.patch.yml` 注册，非任意模型）。
 
@@ -147,11 +148,11 @@ HUB_URL=ws://<hub-ip>:8787/worker \
 
 - `HUB_URL`：填 Hub 的 IP 和端口（局域网 IP 或远程地址），路径必须是 `/worker`。
 - `CONNECTION_TOKEN`：App 中为该来源生成的 token（**不是** App 连接 Hub 用的 `dev-token`）。
-- `AGENT`：支持 `devin`（默认）、`claude`、`codex`、`opencode`、`openclaw`、`deepseek`，对应的 agent 需要在该机器上安装并登录；`deepseek` 默认走 `npx @deepseek-ai/dsh --profile acp`，需要 `DEEPSEEK_API_KEY`。
+- `AGENT`：支持 `devin`（默认）、`claude`、`codex`、`opencode`、`openclaw`、`deepseek`、`codebuddy`，对应的 agent 需要在该机器上安装并登录；`deepseek` 默认走 `npx @deepseek-ai/dsh --profile acp`，需要 `DEEPSEEK_API_KEY`。
 - worker 和 agent 运行在同一台机器上；可以在多台机器分别启动多个 worker，每台对应 App 里的一个连接。
 - **不要**在项目根目录执行 `npx tsx worker.js` 或 `npx tsx hub/src/worker.ts`；根目录没有 `tsx` 等依赖，`npx` 会重新下载一个孤立的 tsx，找不到 `worker.ts` 也会找不到 `ws` 等包。
 
-worker 环境变量：`HUB_URL`、`CONNECTION_TOKEN`、`AGENT`、`DEVIN_BIN`、`CLAUDE_ACP_BIN/CLAUDE_ACP_ARGS`、`CODEX_ACP_BIN/CODEX_ACP_ARGS`、`OPENCODE_BIN/OPENCODE_ARGS`、`OPENCLAW_BIN/OPENCLAW_ARGS`、`DSH_ACP_BIN/DSH_ACP_ARGS`（deepseek 自定义 ACP 入口，`*_ARGS` 支持 JSON 数组或带引号的 shell 风格拆分）、`DSH_ROOT`（设为 deepseek-harness 仓库根目录时走源码开发模式，`node --import tsx/esm apps/cli/src/bin.ts --profile acp`）、`DSH_PERMISSION_MODE`（dsh 官方权限预设，`danger-full-access`=完全权限不发审批，仅可信环境）。
+worker 环境变量：`HUB_URL`、`CONNECTION_TOKEN`、`AGENT`、`DEVIN_BIN`、`CLAUDE_ACP_BIN/CLAUDE_ACP_ARGS`、`CODEX_ACP_BIN/CODEX_ACP_ARGS`、`OPENCODE_BIN/OPENCODE_ARGS`、`OPENCLAW_BIN/OPENCLAW_ARGS`、`CODEBUDDY_BIN/CODEBUDDY_ARGS`、`DSH_ACP_BIN/DSH_ACP_ARGS`（deepseek 自定义 ACP 入口，`*_ARGS` 支持 JSON 数组或带引号的 shell 风格拆分）、`DSH_ROOT`（设为 deepseek-harness 仓库根目录时走源码开发模式，`node --import tsx/esm apps/cli/src/bin.ts --profile acp`）、`DSH_PERMISSION_MODE`（dsh 官方权限预设，`danger-full-access`=完全权限不发审批，仅可信环境）。
 
 ### 5b. 启动 Multiplex Worker（单连接复用多 agent，可选）
 
@@ -199,6 +200,7 @@ EXCLUDE_AGENTS=codex npx tsx src/multiplex-worker.ts
 |-------|---------|------|
 | `devin` | `command -v devin` | `devin auth login` |
 | `opencode` | `command -v opencode` | `npm i -g opencode-ai` |
+| `codebuddy` | `command -v codebuddy` | 已安装并登录 CodeBuddy Code |
 | `claude` | `npx -y`（视为可用） | `claude auth login` |
 | `codex` | `npx -y`（视为可用） | `codex login` |
 

@@ -837,18 +837,19 @@ fun migrateAddress(address: String, port: String): String {
     return "$address:$port"
 }
 
-fun buildWsUrl(address: String, token: String): String {
-    return if (address.startsWith("ws://") || address.startsWith("wss://")) {
-        if (address.contains("/hub/")) {
-            address
-        } else {
-            val sep = if (address.contains("?")) "&" else "?"
-            "$address${sep}token=${Uri.encode(token)}"
+fun buildWsUrl(address: String, token: String, publicToken: String = ""): String {
+    if (address.startsWith("ws://") || address.startsWith("wss://")) {
+        if (address.contains("/hub/")) return address
+        // gateway 模式：只填了 wss 根地址 + token，由 /resolve 反查 hubId 自动补 /hub/<hubId>
+        if (publicToken.isNotBlank()) {
+            GatewayResolver.resolve(address, publicToken)?.let { return it }
+            return address
         }
-    } else {
-        val host = if (address.contains(":")) address else "$address:8787"
-        "ws://$host/?token=${Uri.encode(token)}"
+        val sep = if (address.contains("?")) "&" else "?"
+        return "$address${sep}token=${Uri.encode(token)}"
     }
+    val host = if (address.contains(":")) address else "$address:8787"
+    return "ws://$host/?token=${Uri.encode(token)}"
 }
 
 /**
@@ -2378,6 +2379,20 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         }
         if (restored != null && restored.client.state.terminal) restored.client.disconnect()
         hub = client
+        // 连续重连失败（家里 gateway 关机等）→ 自动切到下一个 gateway 档案，避免失联
+        if (publicToken.isNotBlank()) {
+            client.onExhausted = {
+                val gw = profiles.filter { it.publicToken.isNotBlank() }
+                if (gw.size >= 2) {
+                    val idx = gw.indexOfFirst { it.address == address }
+                    val next = gw[(idx + 1) % gw.size]
+                    if (next.address != address) {
+                        GatewayResolver.clear(address, publicToken)
+                        connect(next.address, next.token, next.publicToken, next.name)
+                    }
+                }
+            }
+        }
         resetConnection(clearSaved = savedHubConnection(getApplication()) != profile, disconnectHub = restored == null && adopted == null)
         deliveryOrigin = deliveryOriginFor(address, token, publicToken)
         delivery.select(deliveryOrigin)
@@ -2420,7 +2435,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         hubBadges.remove(address)
-        val url = buildWsUrl(address, token)
+        val url = buildWsUrl(address, token, publicToken)
         client.connect(url, publicToken,
             onOpen = {
                 PerfTrace.mark("ws.open", "addr=$address")
@@ -2437,6 +2452,13 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         hubLocalOnly = runCatching {
                             hubCall("hub.connectInfo")["localOnly"]?.jsonPrimitive?.booleanOrNull == true
                         }.getOrDefault(false)
+                        // gateway 模式：连上后把该 gateway 根地址应用到 Hub 侧，由其广播给所有 agent 自动注册
+                        if (publicToken.isNotBlank()) {
+                            val root = address.replace(Regex("/hub/.*$"), "")
+                            runCatching {
+                                hubCall("gateway.config.add", buildJsonObject { put("url", root) })
+                            }
+                        }
                     }
                     if (!openedOnce) screen = Screen.Sessions
                     openedOnce = true

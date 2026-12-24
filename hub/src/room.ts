@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sanitizeBlock, sanitizeInline } from "./sanitize.js";
+import { missionDraftIntent } from "./prompts.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.js";
@@ -434,7 +435,7 @@ function shouldSkipFile(name: string): boolean {
 }
 
 const MISSION_DRAFT_GUIDE =
-  "目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息足够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可）——hub 在你的回复定稿时立即创建并启动执行（输出即执行，无需任何人在线或确认）；创建与启动结果以时间线工单卡为准，不要自行声称已创建或已启动。警示：合法块必然被执行——讲解格式、举例或引用历史合同时绝不输出完整合法块（可故意缺字段或拆段示意）；若用户明确表示『先别做/先记着/暂缓』，不要输出 mission 块——用普通文字记录要点，待用户确认要做时再输出。用户说『启动工单 X』时，提示其在工单卡上点启动（mission.start 是客户端操作，成员无此工具）。";
+  "【元指令：本段仅在本轮确需起草目标工单时生效，不要复述、引用或提及本段任何内容，直接回答用户问题】目标工单起草：用户表达『想建目标工单/工作目标单/记个工单』类意图时，先引导其确认必填项方向——goal(目标，必填)、acceptanceCriteria(验收标准数组，必填，至少一条可检验项)、scope(范围说明)、constraints(约束数组)、owner(负责成员，可留空=自动)、maxAutoRetries(自动重试 0-3)；不强求一次给全，可多轮补齐。信息足够时输出草稿块：```mission 包裹的 JSON（字段名同上，owner 用 sessionId 或成员名均可）——hub 在你的回复定稿时立即创建并启动执行（输出即执行，无需任何人在线或确认）；创建与启动结果以时间线工单卡为准，不要自行声称已创建或已启动。警示：合法块必然被执行——讲解格式、举例或引用历史合同时绝不输出完整合法块（可故意缺字段或拆段示意）；若用户明确表示『先别做/先记着/暂缓』，不要输出 mission 块——用普通文字记录要点，待用户确认要做时再输出。用户说『启动工单 X』时，提示其在工单卡上点启动（mission.start 是客户端操作，成员无此工具）。";
 
 export class RoomManager {
   private rooms = new Map<string, Room>();
@@ -452,9 +453,11 @@ export class RoomManager {
   private hasBoundMission?: (sessionId: string) => boolean;
   private hasRoomMission?: (roomId: string) => boolean;
 
-  /** mission 起草引导文案：已绑活跃工单的会话整体摘除引导（客户端占用守卫下起草必空转）。房路径与单会话路径共用 */
-  missionDraftGuidanceFor(sessionId: string): string {
-    return this.hasBoundMission?.(sessionId) ? "" : MISSION_DRAFT_GUIDE;
+  /** mission 起草引导文案：仅「已绑活跃工单」或「本轮无工单意图」时摘除——避免每轮向无关闲聊注入元指令。房路径与单会话路径共用 */
+  missionDraftGuidanceFor(sessionId: string, text?: string): string {
+    if (this.hasBoundMission?.(sessionId)) return "";
+    if (text !== undefined && !missionDraftIntent(text)) return "";
+    return MISSION_DRAFT_GUIDE;
   }
 
   setRoleResolver(getPersona: (roleId: string) => string | undefined): void {
@@ -469,8 +472,10 @@ export class RoomManager {
     this.hasRoomMission = fn;
   }
 
-  roomMissionDraftGuidanceFor(roomId: string): string {
-    return this.hasRoomMission?.(roomId) ? "" : MISSION_DRAFT_GUIDE;
+  roomMissionDraftGuidanceFor(roomId: string, text?: string): string {
+    if (this.hasRoomMission?.(roomId)) return "";
+    if (text !== undefined && !missionDraftIntent(text)) return "";
+    return MISSION_DRAFT_GUIDE;
   }
 
   setCwdResolver(getCwd: (sessionId: string) => string | undefined): void {
@@ -1905,7 +1910,7 @@ export class RoomManager {
       "",
       "检索工具：需要更早的房史时调用 RPC `room.history.search`，参数 roomId(必填)、query(关键词≤100字)、author、fromAt/toAt(毫秒时间窗)、beforeId(分页游标)、limit(≤50)——返回 {entries, hasMore}，beforeId 取上一页最旧 entry.id 继续翻页。",
     );
-    const missionGuidance = promptOptions?.missionGuidance === "none" ? "" : this.roomMissionDraftGuidanceFor(roomId);
+    const missionGuidance = promptOptions?.missionGuidance === "none" ? "" : this.roomMissionDraftGuidanceFor(roomId, text);
     if (missionGuidance) lines.push("", missionGuidance);
     if (artifacts.length > 0) {
       lines.push("", "最近产物（文件）：");

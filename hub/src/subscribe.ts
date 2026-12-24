@@ -73,6 +73,7 @@ const GLOBAL_METHODS = new Set<string>([
   "room.artifact",
   "member.status",
   "room.notice",
+  "gateway.config",
 ]);
 
 /** 事件携带的工单 id 集合：task.update 在 params.taskId；过程卡/派发卡的 taskId 在

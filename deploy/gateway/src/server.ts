@@ -72,6 +72,30 @@ export function startServer(options: {
       return;
     }
 
+    // /resolve：客户端只填 wss 根地址 + PUBLIC_TOKEN，后端按 token 反查 hubId 自动补 /hub/<hubId>
+    if (parts[0] === 'resolve' && parts.length === 1) {
+      const pub = String(req.headers['x-public-token'] || '');
+      const match = pub && Array.from(hubs.entries()).find(([, st]) =>
+        st.publicToken === pub && st.agent.readyState === WebSocket.OPEN && st.hello);
+      if (!match) {
+        // 不区分 token 错/无此 hub，避免枚举；失败计入限流
+        const ip = getIp(req);
+        checkRateLimit(ip, limits, true);
+        res.statusCode = 401;
+        res.end('Unauthorized');
+        return;
+      }
+      const proto = String(req.headers['x-forwarded-proto'] || 'https');
+      const hostHdr = req.headers.host || 'gateway.example.com';
+      const scheme = proto === 'https' ? 'wss' : 'ws';
+      res.setHeader('Content-Type', 'application/json');
+      res.end(JSON.stringify({
+        hubId: match[0],
+        publicUrl: `${scheme}://${hostHdr}/hub/${match[0]}`,
+      }));
+      return;
+    }
+
     if (parts[0] === 'admin' && parts[1] === 'hubs') {
       if (!token || token !== adminToken) {
         res.statusCode = 401;
@@ -315,6 +339,7 @@ export function startServer(options: {
   httpServer.listen(port, host, () => {
     console.log(`[gateway] listening on ${host}:${port}`);
   });
+  return httpServer;
 }
 
 function getBearer(auth?: string): string | undefined {

@@ -279,7 +279,7 @@ describe("room", () => {
   it("buildPrompt 房间 direct prompt 保留起草引导且为零点击语义，无过时确认/auto 措辞", () => {
     const rooms = new RoomManager();
     const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }]);
-    const prompt = rooms.buildPrompt(room.roomId, "帮我把 X 做出来并验收", "s1");
+    const prompt = rooms.buildPrompt(room.roomId, "帮我建个目标工单：把 X 做出来并验收", "s1");
     assert.ok(prompt.includes("目标工单起草"));
     assert.ok(prompt.includes("回复定稿时立即创建并启动执行"));
     assert.ok(prompt.includes("mission.start 是客户端操作"));
@@ -302,12 +302,14 @@ describe("room", () => {
     rooms.setRoomMissionChecker(() => false);
     const orchestrated = rooms.buildPrompt(room.roomId, "继续", "s1", undefined, undefined, undefined, { missionGuidance: "none" });
     assert.ok(!orchestrated.includes("目标工单起草"));
-    const direct = rooms.buildPrompt(room.roomId, "继续", "s1");
+    const direct = rooms.buildPrompt(room.roomId, "帮我建个目标工单：把 X 做出来并验收", "s1");
     assert.ok(direct.includes("目标工单起草"));
     assert.ok(!direct.includes('"auto": true'));
+    assert.ok(!rooms.buildPrompt(room.roomId, "继续", "s1").includes("目标工单起草"), "无关闲聊不注入起草引导");
     rooms.setMissionBoundChecker((sid) => sid === "s1");
-    assert.ok(!rooms.missionDraftGuidanceFor("s1").includes("目标工单起草"), "已绑活跃工单会话应整体摘除引导");
-    assert.ok(rooms.missionDraftGuidanceFor("s2").includes("目标工单起草"), "未绑定会话保留引导");
+    assert.ok(!rooms.missionDraftGuidanceFor("s1", "帮我建个目标工单").includes("目标工单起草"), "已绑活跃工单会话应整体摘除引导");
+    assert.ok(rooms.missionDraftGuidanceFor("s2", "帮我建个目标工单").includes("目标工单起草"), "未绑定会话保留引导");
+    assert.equal(rooms.missionDraftGuidanceFor("s2", "你是谁？"), "", "无工单意图不注入引导");
   });
 
   it("buildPrompt 按 dependsOn 只注入上游 task 的 artifact", () => {

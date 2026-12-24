@@ -26,6 +26,8 @@ export interface ConnProfile {
   name: string;
   address: string;
   token: string;
+  /** gateway 模式的 X-Public-Token；非空时走 Tauri 原生 WS（Header 通道） */
+  publicToken?: string;
 }
 
 export interface ConnectionInfo {
@@ -388,9 +390,9 @@ export interface ModelInfo {
   backend: ModelBackend;
 }
 
-export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "custom";
+export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "custom";
 
-export const KNOWN_AGENT_TYPES = ["devin", "claude", "codex", "opencode", "openclaw", "deepseek"];
+export const KNOWN_AGENT_TYPES = ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy"];
 
 export interface QuotaWindow {
   remainingPercent: number;
