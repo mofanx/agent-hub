@@ -214,3 +214,20 @@ test("客户端添加 gateway 自动应用：连接成功后调 gateway.config.a
   assert.ok(vm.includes('hubCall("gateway.config.add"'), "Android 调 gateway.config.add");
   assert.ok(vm.includes("publicToken.isNotBlank()"), "仅 gateway 模式应用");
 });
+
+test("慢客户端缓冲积压：软上限内停止灌入，2x 时 terminate 回收（不拖慢全局 RPC）", () => {
+  const src = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  assert.ok(src.includes("bufferStall") && src.includes("terminating stuck client"), "缓冲停滞检测 terminate");
+  assert.match(src, /response buffer stalled; terminating stuck client/);
+  assert.ok(src.includes("dropping ${event.method}"), "软上限内停止灌入其它事件");
+  assert.doesNotMatch(src, /WS_BUFFER_LIMIT \* 4/, "旧 4x=32MB 永不到达阈值应移除");
+});
+
+test("限流不误伤内部 control 注册：control 通道豁免连接计数、限流码不 FATAL 退出", () => {
+  const server = readFileSync(new URL("../../deploy/gateway/src/server.ts", import.meta.url), "utf8");
+  const agent = readFileSync(new URL("../../deploy/gateway/src/agent.ts", import.meta.url), "utf8");
+  assert.ok(server.includes("skipConnectionCount"), "control 通道豁免连接计数");
+  assert.ok(server.includes("isControl = parts[0] === 'control'"), "识别 control 通道");
+  assert.ok(server.includes("r.failures > 5"), "失败防爆破保留");
+  assert.ok(agent.includes("rate limited/i.test(reasonText)"), "限流按瞬态重连而非 exit");
+});

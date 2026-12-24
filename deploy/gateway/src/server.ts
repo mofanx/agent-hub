@@ -188,7 +188,11 @@ export function startServer(options: {
     const publicTokenQuery = String(parsed.query.public_token || '');
     const providedPublicToken = publicTokenHeader || publicTokenQuery;
 
-    if (checkRateLimit(ip, limits, false)) {
+    // /control/ 是 agent 注册通道（需 GATEWAY_TOKEN），同机部署下与公网客户端共用 127.0.0.1：
+    // 不把它计入公网 connections 限流，避免密集重启/多实例时内部注册被误伤后 FATAL 退出循环；
+    // 其失败仍计入 failures 防爆破。
+    const isControl = parts[0] === 'control' && !!parts[1];
+    if (checkRateLimit(ip, limits, false, isControl)) {
       ws.close(1008, 'Rate limited');
       return;
     }
@@ -353,7 +357,9 @@ function getIp(req: any): string {
   return (typeof forwarded === 'string' ? forwarded.split(',')[0].trim() : forwarded?.[0]) || req.socket?.remoteAddress || 'unknown';
 }
 
-function checkRateLimit(ip: string, limits: Map<string, RateLimit>, failure: boolean): boolean {
+function checkRateLimit(
+  ip: string, limits: Map<string, RateLimit>, failure: boolean, skipConnectionCount = false,
+): boolean {
   const now = Date.now();
   let r = limits.get(ip);
   if (!r) {
@@ -368,7 +374,7 @@ function checkRateLimit(ip: string, limits: Map<string, RateLimit>, failure: boo
   if (failure) {
     r.failures++;
     r.lastFailure = now;
-  } else {
+  } else if (!skipConnectionCount) {
     r.connections++;
   }
   return r.failures > 5 || r.connections > 20;

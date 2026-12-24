@@ -65,7 +65,7 @@ function rpc(conn: Conn, id: number): Promise<number> {
       reject(new Error('rpc timeout'));
     }, 10000);
     conn.pending.set(id, (v) => { clearTimeout(timer); resolve(v); });
-    conn.ws.send(JSON.stringify({ id, method: 'agent.info', params: {} }));
+    conn.ws.send(JSON.stringify({ id, method: 'gateway.config.list', params: {} }));
   });
 }
 

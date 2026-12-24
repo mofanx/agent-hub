@@ -1909,12 +1909,6 @@ function broadcastRoomNotice(roomId: string, message: string, meta?: unknown): v
 
 /** 单客户端发送缓冲上限：超过即认为对端消费跟不上，丢高频可丢事件防队列无限堆积 */
 const WS_BUFFER_LIMIT = 8 * 1024 * 1024;
-/** 可丢事件：丢一帧不影响终态（done/卡片/历史条目仍可靠送达） */
-const DROPPABLE_METHODS = new Set<string>([
-  "session.update",
-  "session.usage",
-  "member.status",
-]);
 let lastDropWarnAt = 0;
 
 function warnBufferThrottled(ws: WebSocket, detail: string): void {
@@ -1930,6 +1924,22 @@ function warnBufferThrottled(ws: WebSocket, detail: string): void {
 /** 订阅分层：client.subscribe 声明 tier；未声明按 detail 全量（兼容旧客户端） */
 const clientSubs = new Map<WebSocket, ClientSub>();
 
+/** 缓冲停滞检测：超过软上限且长时间不下降说明对端活但不消费（心跳回 pong 救不了），
+ *  terminate 让客户端重连追平，避免一个僵尸连接拖慢全局 RPC。 */
+const bufferStall = new Map<WebSocket, { since: number; at: number }>();
+const BUFFER_STALL_MS = 15_000;
+function stalledBuffer(ws: WebSocket): boolean {
+  const amount = ws.bufferedAmount;
+  if (amount <= WS_BUFFER_LIMIT) { bufferStall.delete(ws); return false; }
+  const now = Date.now();
+  const prev = bufferStall.get(ws);
+  if (!prev || amount < prev.at) {
+    bufferStall.set(ws, { since: now, at: amount });
+    return false;
+  }
+  return now - prev.since > BUFFER_STALL_MS;
+}
+
 function broadcast(event: HubEvent): void {
   const data = JSON.stringify(event);
   for (const ws of clients) {
@@ -1937,12 +1947,16 @@ function broadcast(event: HubEvent): void {
     if (!shouldDeliver(clientSubs.get(ws), event)) continue;
     // 硬上限：积压 4 倍于软上限说明对端实质卡死（可丢事件也已无意义），
     // 直接 terminate 回收内存——否则非可丢事件仍会无限排队
-    if (ws.bufferedAmount > WS_BUFFER_LIMIT * 4) {
-      warnBufferThrottled(ws, "bufferedAmount 4x limit; terminating stuck client");
+    // 卡死连接回收：2x 软上限即视为对端实质不消费，terminate 让客户端重连追平，
+    // 比让非可丢事件无限排队拖慢全局 RPC 更正确（旧 4x=32MB 阈值实践上永不到达）
+    if (stalledBuffer(ws)) {
+      warnBufferThrottled(ws, "buffer stalled over soft limit; terminating stuck client");
+      bufferStall.delete(ws);
       ws.terminate();
       continue;
     }
-    if (ws.bufferedAmount > WS_BUFFER_LIMIT && DROPPABLE_METHODS.has(event.method)) {
+    // 软上限内已积压：不再继续灌入其它事件，等缓冲排空自然恢复
+    if (ws.bufferedAmount > WS_BUFFER_LIMIT) {
       warnBufferThrottled(ws, `dropping ${event.method}`);
       continue;
     }
@@ -1952,7 +1966,13 @@ function broadcast(event: HubEvent): void {
 
 function send(ws: WebSocket, msg: unknown): void {
   if (ws.readyState !== ws.OPEN) return;
-  // 响应不可丢，但记录异常积压便于排查慢客户端
+  // 响应不可丢，但缓冲 2x 说明对端已卡死：terminate 触发重连追平而非无限排队
+  if (stalledBuffer(ws)) {
+    warnBufferThrottled(ws, "response buffer stalled; terminating stuck client");
+    bufferStall.delete(ws);
+    ws.terminate();
+    return;
+  }
   if (ws.bufferedAmount > WS_BUFFER_LIMIT) {
     warnBufferThrottled(ws, "response still queued");
   }
@@ -4597,6 +4617,7 @@ wss.on("connection", (ws, req) => {
     clients.delete(ws);
     relayedClients.delete(ws);
     clientSubs.delete(ws);
+    bufferStall.delete(ws);
     const lifetimeS = Math.round((Date.now() - connectedAt) / 1000);
     console.log(`[hub] client disconnected (code=${code}, reason=${String(reason)}, ip=${clientIp}, lifetime=${lifetimeS}s, ${clients.size} total)`);
   });

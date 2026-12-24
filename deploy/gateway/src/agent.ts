@@ -303,7 +303,9 @@ export function startAgent(options: {
     pending.clear();
     stats.lastCloseCode = code;
     stats.lastDisconnectAt = new Date().toISOString();
-    if (FATAL_CODES.has(code)) {
+    // 1008 限流是瞬时态（同机重启/内部注册密集），重连即可；其余 FATAL 码为配置/策略错误，
+    // 重连无意义，exit 让 systemd/PM2 兜底
+    if (FATAL_CODES.has(code) && !(code === 1008 && /rate limited/i.test(reasonText))) {
       process.exit(code === 1000 ? 0 : 1);
       return;
     }
