@@ -49,6 +49,8 @@ import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.material3.TopAppBar
 import androidx.activity.compose.BackHandler
 import androidx.compose.runtime.Composable
@@ -120,6 +122,8 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                     }
                 }
             }
+            // Gateway 服务配置：填 (服务地址, Gateway Token) → 获取独立 (接入地址, Public Token) → 落档案后可切换
+            GatewayConfigCard(vm, S)
             Card(
                 Modifier.fillMaxWidth().padding(vertical = 6.dp),
                 shape = RoundedCornerShape(20.dp),
@@ -584,6 +588,63 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                     }
                 }
             }
+        }
+    }
+}
+
+
+@Composable
+private fun GatewayConfigCard(vm: ChatViewModel, S: Strings) {
+    var url by remember { mutableStateOf("") }
+    var token by remember { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf<String?>(null) }
+    val scope = rememberCoroutineScope()
+    Card(
+        Modifier.fillMaxWidth().padding(vertical = 6.dp),
+        shape = RoundedCornerShape(20.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.4f),
+        ),
+    ) {
+        Column(Modifier.padding(16.dp)) {
+            Text(S.gwConfigSection, style = MaterialTheme.typography.titleSmall)
+            Text(S.gwConfigDesc, style = MaterialTheme.typography.bodySmall)
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = url,
+                onValueChange = { url = it },
+                label = { Text(S.gwServiceUrl) },
+                placeholder = { Text("wss://gw.example.com:8788") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedTextField(
+                value = token,
+                onValueChange = { token = it },
+                label = { Text(S.gwServiceToken) },
+                placeholder = { Text(S.gwServiceTokenPlaceholder) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = {
+                    if (url.isBlank() || token.isBlank() || busy) return@OutlinedButton
+                    busy = true
+                    status = null
+                    scope.launch {
+                        val r = vm.registerGateway(url.trim(), token.trim())
+                        busy = false
+                        status = if (r != null) S.gwConfigOk else S.gwConfigFail
+                        if (r != null) token = ""
+                    }
+                },
+                enabled = !busy && url.isNotBlank() && token.isNotBlank(),
+                modifier = Modifier.fillMaxWidth(),
+            ) { Text(S.gwConfigApply) }
+            status?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
         }
     }
 }

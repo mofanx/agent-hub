@@ -1343,6 +1343,22 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchProfile(p: ConnProfile) = swapTo(p)
 
+    /** Gateway 服务配置：用 (服务地址, Gateway Token) 向 Hub 注册，返回 gateway 侧独立分配的 (接入地址, Public Token) 并落档案 */
+    suspend fun registerGateway(url: String, gatewayToken: String): Pair<String, String>? {
+        return try {
+            val r = hubCall("gateway.register", buildJsonObject {
+                put("url", url)
+                put("gatewayToken", gatewayToken)
+            })
+            val publicUrl = r["publicUrl"]?.jsonPrimitive?.contentOrNull ?: return null
+            val publicToken = r["publicToken"]?.jsonPrimitive?.contentOrNull ?: return null
+            upsertProfile(null, "", publicUrl, "", publicToken, connectNow = false)
+            Pair(publicUrl, publicToken)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     fun upsertProfile(
         old: ConnProfile?,
         name: String,
@@ -2452,13 +2468,6 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                         hubLocalOnly = runCatching {
                             hubCall("hub.connectInfo")["localOnly"]?.jsonPrimitive?.booleanOrNull == true
                         }.getOrDefault(false)
-                        // gateway 模式：连上后把该 gateway 根地址应用到 Hub 侧，由其广播给所有 agent 自动注册
-                        if (publicToken.isNotBlank()) {
-                            val root = address.replace(Regex("/hub/.*$"), "")
-                            runCatching {
-                                hubCall("gateway.config.add", buildJsonObject { put("url", root) })
-                            }
-                        }
                     }
                     if (!openedOnce) screen = Screen.Sessions
                     openedOnce = true

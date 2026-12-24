@@ -77,7 +77,7 @@ export type ElicitationField = {
 };
 
 export type HubEvent =
-  | { method: "gateway.config"; params: { gateways: Array<{ url: string; gatewayToken?: string }> } }
+  | { method: "gateway.config"; params: { gateways: Array<{ url: string; gatewayToken: string; hubId: string; publicToken: string; publicUrl: string }> } }
   | { method: "session.goal"; params: { sessionId: string; goal: GoalSnapshot | null; roomId?: string } }
   | { method: "session.update"; params: { sessionId: string; update: unknown } }
   | { method: "session.generating"; params: { sessionId: string; stoppable: boolean } }

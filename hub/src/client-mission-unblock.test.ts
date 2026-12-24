@@ -205,14 +205,13 @@ test("agent 组：按 gateway.config 自持多实例，客户端加完自动应�
   assert.ok(cli.includes("startAgentGroup("), "CLI up 走组协调器");
 });
 
-test("客户端添加 gateway 自动应用：连接成功后调 gateway.config.add（双端同构）", () => {
+test("客户端 Gateway 服务配置：配置界面调 gateway.register，返回一对独立凭证落档案", () => {
   const dtStore = readFileSync(new URL("../../desktop/src/hub/store.ts", import.meta.url), "utf8");
-  const vm = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ChatViewModel.kt", import.meta.url), "utf8");
-  assert.ok(dtStore.includes('"gateway.config.add"'), "Desktop 调 gateway.config.add");
-  assert.ok(dtStore.includes("applyGatewayConfig"), "Desktop store 动作");
-  assert.ok(dtStore.includes("address.replace(/\\/hub\\/.*$/, \"\")"), "Desktop 取 wss 根地址");
-  assert.ok(vm.includes('hubCall("gateway.config.add"'), "Android 调 gateway.config.add");
-  assert.ok(vm.includes("publicToken.isNotBlank()"), "仅 gateway 模式应用");
+  const dtScreen = readFileSync(new URL("../../desktop/src/screens/SettingsScreen.tsx", import.meta.url), "utf8");
+  assert.ok(dtStore.includes('"gateway.register"'), "Desktop 调 gateway.register");
+  assert.ok(dtStore.includes("registerGateway"), "Desktop store 动作");
+  assert.ok(dtScreen.includes("GatewayConfigCard"), "Desktop 配置界面");
+  assert.ok(dtScreen.includes("saveProfileAndConnect(r.publicUrl"), "返回的一对落成档案");
 });
 
 test("慢客户端缓冲积压：软上限内停止灌入，2x 时 terminate 回收（不拖慢全局 RPC）", () => {
@@ -230,4 +229,58 @@ test("限流不误伤内部 control 注册：control 通道豁免连接计数、
   assert.ok(server.includes("isControl = parts[0] === 'control'"), "识别 control 通道");
   assert.ok(server.includes("r.failures > 5"), "失败防爆破保留");
   assert.ok(agent.includes("rate limited/i.test(reasonText)"), "限流按瞬态重连而非 exit");
+});
+
+test("gateway 注册分配：/control/ 用各自 GATEWAY_TOKEN，publicToken 由 gateway 侧独立分配", () => {
+  const server = readFileSync(new URL("../../deploy/gateway/src/server.ts", import.meta.url), "utf8");
+  assert.ok(server.includes("gatewayAuth !== gatewayToken"), "每个 gateway 用自己的凭证校验");
+  assert.ok(server.includes("providedPublicToken || generateToken()"), "publicToken 由 gateway 侧分配");
+  assert.ok(server.includes("type: 'registered'") && server.includes("publicToken"), "注册回带独立 token");
+  assert.ok(server.includes("publicUrl = `${scheme}://${host}/hub/${hubId}`"), "回带独立地址");
+});
+
+test("gateway.register：Hub 侧用部署凭证注册、返回独立地址/token、connectInfo 下发多个接入码", () => {
+  const index = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const connect = readFileSync(new URL("./connect.ts", import.meta.url), "utf8");
+  assert.match(index, /case "gateway.register"/);
+  assert.match(index, /function registerGateway/);
+  assert.ok(index.includes("Authorization: `Bearer ${gatewayToken}`"), "注册走 Bearer Header");
+  assert.match(index, /return \{ publicUrl: reg.publicUrl, publicToken: reg.publicToken \}/, "只回显独立一对");
+  assert.ok(connect.includes("listGatewayInfos()"), "接入点多值");
+  assert.ok(connect.includes("gateways: gwUris"), "下发多个接入码");
+  assert.ok(connect.includes("gateway: gwUris[0]"), "旧单值兼容");
+});
+
+test("agent 组按配置项各自凭证派生，去掉共用 fallback", () => {
+  const group = readFileSync(new URL("../../deploy/gateway/src/agent-group.ts", import.meta.url), "utf8");
+  assert.ok(group.includes("hubId: entry.hubId"), "用配置项自己的 hubId");
+  assert.ok(group.includes("gatewayToken: entry.gatewayToken"), "用配置项自己的 gatewayToken");
+  assert.ok(group.includes("publicToken: entry.publicToken"), "用配置项自己的 publicToken");
+  assert.ok(group.includes("if (!gatewayToken || !hubId || !publicToken) continue"), "旧形态无凭证则跳过");
+  assert.doesNotMatch(group, /fallbackToken/, "不再有共用凭证 fallback");
+});
+
+test("双端 Gateway 服务配置界面：两字段 + 返回一对独立凭证落档案（i18n 中英齐备）", () => {
+  const dtScreen = readFileSync(new URL("../../desktop/src/screens/SettingsScreen.tsx", import.meta.url), "utf8");
+  const dtStrings = readFileSync(new URL("../../desktop/src/hub/strings.ts", import.meta.url), "utf8");
+  const vm = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ChatViewModel.kt", import.meta.url), "utf8");
+  const andScreen = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/SettingsScreen.kt", import.meta.url), "utf8");
+  const andStrings = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/Strings.kt", import.meta.url), "utf8");
+  assert.ok(dtScreen.includes("GatewayConfigCard") && dtScreen.includes("S.gwServiceUrl") && dtScreen.includes("S.gwServiceToken"));
+  assert.ok(dtScreen.includes("saveProfileAndConnect(r.publicUrl"), "Desktop 返回一对落档案");
+  assert.ok(vm.includes('hubCall("gateway.register"'), "Android 调 gateway.register");
+  assert.ok(vm.includes("upsertProfile(null"), "Android 落档案");
+  assert.ok(andScreen.includes("GatewayConfigCard") && andScreen.includes("S.gwServiceUrl") && andScreen.includes("S.gwServiceToken"));
+  for (const key of ["gwConfigSection", "gwServiceToken", "gwConfigApply", "gwConfigOk", "gwConfigFail"]) {
+    assert.ok((dtStrings.match(new RegExp(key, "g")) ?? []).length >= 3, `desktop ${key} 类型+中英`);
+    assert.ok((andStrings.match(new RegExp(key, "g")) ?? []).length >= 3, `android ${key} 类型+中英`);
+  }
+});
+
+test("agent 组离线兜底：up --to 老单元补齐注册结果、空配置不覆盖兜底实例", () => {
+  const group = readFileSync(new URL("../../deploy/gateway/src/agent-group.ts", import.meta.url), "utf8");
+  assert.ok(group.includes("opts.to\n    ? (opts.publicToken"), "`up --to` 单 gateway 兼容补齐");
+  assert.ok(group.includes("hubId: opts.hubId, publicToken: opts.publicToken"), "兜底用自身凭证");
+  assert.ok(group.includes("if (target.size > 0) apply(target)"), "空配置不覆盖离线兜底");
+  assert.ok((group.match(/if \(target.size > 0\) apply\(target\)/g) ?? []).length >= 2, "广播与查询响应都要守住");
 });

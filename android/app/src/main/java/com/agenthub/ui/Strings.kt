@@ -11,6 +11,14 @@ interface Strings {
     val hubAddress: String
     val tokenLabel: String
     val gatewayTokenLabel: String
+    val gwConfigSection: String
+    val gwConfigDesc: String
+    val gwServiceUrl: String
+    val gwServiceToken: String
+    val gwServiceTokenPlaceholder: String
+    val gwConfigApply: String
+    val gwConfigOk: String
+    val gwConfigFail: String
     val connect: String
     val searchHistory: String
     val searchConversations: String
@@ -748,6 +756,14 @@ object ZhStrings : Strings {
     override val hubAddress = "例如 localhost:8787 或 wss://hub.example.com"
     override val tokenLabel = "Hub Token"
     override val gatewayTokenLabel = "Gateway Token（公网）"
+    override val gwConfigSection = "Gateway 服务配置"
+    override val gwConfigDesc = "填写 Gateway 服务端地址与其 Gateway Token，获取独立的接入地址与 Public Token，存为当前 Hub 的新连接档案后即可切换。"
+    override val gwServiceUrl = "Gateway 服务地址"
+    override val gwServiceToken = "Gateway Token"
+    override val gwServiceTokenPlaceholder = "GATEWAY_TOKEN"
+    override val gwConfigApply = "获取并保存连接"
+    override val gwConfigOk = "已获取独立地址与 Public Token，并保存为新连接档案"
+    override val gwConfigFail = "配置失败，请检查服务地址与 Gateway Token"
     override val connect = "连接"
     override val searchHistory = "搜索历史…"
     override val searchConversations = "搜索结果"
@@ -1515,6 +1531,14 @@ object EnStrings : Strings {
     override val hubAddress = "e.g. localhost:8787 or wss://hub.example.com"
     override val tokenLabel = "Hub Token"
     override val gatewayTokenLabel = "Gateway Token (public)"
+    override val gwConfigSection = "Gateway service config"
+    override val gwConfigDesc = "Fill in the gateway service address and its Gateway Token to get an independent access URL and Public Token; saved as a new profile for this Hub, then switch anytime."
+    override val gwServiceUrl = "Gateway service address"
+    override val gwServiceToken = "Gateway Token"
+    override val gwServiceTokenPlaceholder = "GATEWAY_TOKEN"
+    override val gwConfigApply = "Get & save connection"
+    override val gwConfigOk = "Got an independent URL and Public Token, saved as a new profile"
+    override val gwConfigFail = "Config failed — check the service address and Gateway Token"
     override val connect = "Connect"
     override val searchHistory = "Search history…"
     override val searchConversations = "Search results"

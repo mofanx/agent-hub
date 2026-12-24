@@ -216,7 +216,7 @@ interface Actions {
     connectionId?: string,
   ): Promise<void>;
   /** 客户端添加 gateway：把 wss 根地址应用到 Hub 侧，由其广播给所有 agent */
-  applyGatewayConfig(url: string): Promise<boolean>;
+  registerGateway(url: string, gatewayToken: string): Promise<{ publicUrl: string; publicToken: string } | null>;
   createConnection(
     name: string,
     agent: string,
@@ -3340,11 +3340,6 @@ export const useHubStore = create<State & Actions>((set, get) => {
             await get().reconnectRecovery();
             if (get().client === client && epoch === connectionEpoch) {
               get().saveProfileAndConnect(address, token, name, publicToken);
-              // gateway 模式：连上后把该 gateway 根地址应用到 Hub 侧，由其广播给所有 agent 自动注册
-              if (gateway) {
-                const root = address.replace(/\/hub\/.*$/, "");
-                void get().applyGatewayConfig(root);
-              }
             }
           } catch {
             if (get().client === client && epoch === connectionEpoch) {
@@ -3756,13 +3751,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    applyGatewayConfig: async (url: string) => {
+    registerGateway: async (url: string, gatewayToken: string) => {
       const client = get().client;
-      if (!client || !client.isConnected) return false;
+      if (!client || !client.isConnected) return null;
       try {
-        await client.call("gateway.config.add", { url });
-        return true;
-      } catch { return false; }
+        const r = await client.call("gateway.register", { url, gatewayToken }) as
+          { publicUrl?: string; publicToken?: string };
+        return r?.publicUrl && r?.publicToken
+          ? { publicUrl: r.publicUrl, publicToken: r.publicToken } : null;
+      } catch { return null; }
     },
     createConnection: async (name, agent, address, cwd, token = "", local = false) => {
       try {

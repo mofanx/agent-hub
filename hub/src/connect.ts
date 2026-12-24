@@ -47,15 +47,19 @@ export function workerJoinCommand(opts: {
 
 type GatewayAnnounce = { publicUrl: string; publicToken: string };
 
-/** gateway agent 上报的公网接入点（内存态，重启由 agent 重连后重新上报） */
-let gatewayInfo: GatewayAnnounce | undefined;
+/** gateway agent 上报的公网接入点（内存态，按 publicUrl 去重；重启由 agent 重连后重新上报） */
+const gatewayInfos = new Map<string, GatewayAnnounce>();
 
 export function setGatewayInfo(a: GatewayAnnounce): void {
-  gatewayInfo = a;
+  gatewayInfos.set(a.publicUrl, a);
 }
 
 export function getGatewayInfo(): GatewayAnnounce | undefined {
-  return gatewayInfo;
+  return [...gatewayInfos.values()][0];
+}
+
+export function listGatewayInfos(): GatewayAnnounce[] {
+  return [...gatewayInfos.values()];
 }
 
 /**
@@ -68,8 +72,12 @@ export function buildConnectInfo(opts: {
   relayed: boolean;
   localOnly?: boolean;
 }): Record<string, unknown> {
-  const gateway = getGatewayInfo();
+  const infos = listGatewayInfos();
+  const gateway = infos[0];
   const ips = opts.relayed ? [] : opts.localOnly ? ["127.0.0.1"] : lanIps();
+  const gwUris = infos.map((g) =>
+    buildConnectUri({ url: g.publicUrl, token: g.publicToken, mode: "gateway" }),
+  );
   return {
     lanIps: ips,
     port: opts.port,
@@ -80,13 +88,8 @@ export function buildConnectInfo(opts: {
       lan: ips.map((ip) =>
         buildConnectUri({ url: `ws://${ip}:${opts.port}`, token: opts.token, mode: "lan" }),
       ),
-      gateway: gateway
-        ? buildConnectUri({
-            url: gateway.publicUrl,
-            token: gateway.publicToken,
-            mode: "gateway",
-          })
-        : undefined,
+      gateway: gwUris[0],
+      gateways: gwUris,
     },
   };
 }

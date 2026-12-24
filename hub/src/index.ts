@@ -142,6 +142,44 @@ const store = new Store();
 
 /** 集中式 gateway 列表：客户端 RPC 增删 → meta 持久化 → 广播给所有 gateway agent */
 let gatewayConfigs: GatewayConfig[] = parseGatewayConfigs(store.getMeta(GATEWAY_CONFIG_META_KEY));
+/** 用部署层凭证向一个 gateway 注册一次，拿回 gateway 侧独立分配的 (publicUrl, publicToken, hubId)。
+ * 这里只做握手取凭证；长期隧道由 agent 组按 gateway.config 广播自持。 */
+function registerGateway(url: string, gatewayToken: string): Promise<{
+  hubId: string; publicToken: string; publicUrl: string;
+}> {
+  return new Promise((resolve, reject) => {
+    const hubId = randomBytes(16).toString("hex");
+    const base = url.replace(/\/+$/, "");
+    const wsUrl = `${base.replace(/^wss:/, "wss:").replace(/^ws:/, "ws:")}/control/${hubId}`;
+    const ws = new WebSocket(wsUrl, {
+      headers: { Authorization: `Bearer ${gatewayToken}` },
+    });
+    const timer = setTimeout(() => { ws.terminate(); reject(new Error("gateway register timeout")); }, 12000);
+    const done = (err?: Error, result?: { hubId: string; publicToken: string; publicUrl: string }) => {
+      clearTimeout(timer);
+      ws.removeAllListeners("message");
+      ws.removeAllListeners("close");
+      ws.removeAllListeners("error");
+      ws.terminate();
+      err ? reject(err) : resolve(result!);
+    };
+    ws.on("message", (data) => {
+      try {
+        const m = JSON.parse(String(data)) as Record<string, unknown>;
+        if (m.type === "registered") {
+          done(undefined, {
+            hubId: String(m.hubId ?? hubId),
+            publicToken: String(m.publicToken ?? ""),
+            publicUrl: String(m.publicUrl ?? ""),
+          });
+        }
+      } catch { /* 忽略非 JSON 控制帧 */ }
+    });
+    ws.on("error", (e) => done(new Error(`gateway register failed: ${String(e)}`)));
+    ws.on("close", (code) => done(new Error(`gateway register closed: ${code}`)));
+  });
+}
+
 function publishGatewayConfigs(): void {
   store.setMeta(GATEWAY_CONFIG_META_KEY, serializeGatewayConfigs(gatewayConfigs));
   broadcast({ method: GATEWAY_CONFIG_EVENT, params: { gateways: gatewayConfigs } } as HubEvent);
@@ -2869,6 +2907,18 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       }
       persistState();
       return { room: enrichRoom(room) };
+    }
+    case "gateway.register": {
+      const url = String(req.params?.url ?? "").trim();
+      const gatewayToken = String(req.params?.gatewayToken ?? "").trim();
+      const reg = await registerGateway(url, gatewayToken);
+      gatewayConfigs = addGatewayConfig(gatewayConfigs, {
+        url, gatewayToken, hubId: reg.hubId,
+        publicToken: reg.publicToken, publicUrl: reg.publicUrl,
+      });
+      publishGatewayConfigs();
+      // 返回给客户端的只有「独立地址 + 独立 public token」，部署层凭证不回显
+      return { publicUrl: reg.publicUrl, publicToken: reg.publicToken };
     }
     case "gateway.config.list":
       return { gateways: gatewayConfigs };

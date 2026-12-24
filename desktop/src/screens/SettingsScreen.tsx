@@ -308,6 +308,44 @@ function RemoteBackendJoin() {
   );
 }
 
+function GatewayConfigCard() {
+  const store = useHubStore();
+  const S = stringsFor(store.lang);
+  const [url, setUrl] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<"ok" | "fail" | null>(null);
+  const apply = async () => {
+    if (!url.trim() || !token.trim() || busy) return;
+    setBusy(true);
+    setStatus(null);
+    const r = await store.registerGateway(url.trim(), token.trim());
+    setBusy(false);
+    if (!r) { setStatus("fail"); return; }
+    // 配置返回的一对独立地址/token 落成当前 Hub 的新接入档案；之后档案列表点一下即切换
+    store.saveProfileAndConnect(r.publicUrl, "", undefined, r.publicToken);
+    setStatus("ok");
+    setToken("");
+  };
+  return (
+    <div className="card">
+      <div className="card-title">{S.gwConfigSection}</div>
+      <div className="muted">{S.gwConfigDesc}</div>
+      <FormRow label={S.gwServiceUrl}>
+        <input value={url} onChange={(e) => setUrl(e.currentTarget.value)} placeholder="wss://gw.example.com:8788" />
+      </FormRow>
+      <FormRow label={S.gwServiceToken}>
+        <input value={token} onChange={(e) => setToken(e.currentTarget.value)} placeholder={S.gwServiceTokenPlaceholder} />
+      </FormRow>
+      <button disabled={busy || !url.trim() || !token.trim()} onClick={() => void apply()}>
+        {S.gwConfigApply}
+      </button>
+      {status === "ok" && <div className="muted">{S.gwConfigOk}</div>}
+      {status === "fail" && <div className="muted">{S.gwConfigFail}</div>}
+    </div>
+  );
+}
+
 function ConnectionsSettings() {
   const store = useHubStore();
   const S = stringsFor(store.lang);
@@ -328,6 +366,7 @@ function ConnectionsSettings() {
   return (
     <>
       <ShareConnectCard />
+      <GatewayConfigCard />
       <RemoteBackendJoin />
       {store.connections.length === 0 && <div className="empty">{S.noAgentSources}</div>}
       {store.connections.map((c) => (

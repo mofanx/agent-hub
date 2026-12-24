@@ -449,6 +449,14 @@ export interface Strings {
   tokenLabel: string;
   gatewayTokenLabel: string;
   gatewayTokenPlaceholder: string;
+  gwConfigSection: string;
+  gwConfigDesc: string;
+  gwServiceUrl: string;
+  gwServiceToken: string;
+  gwServiceTokenPlaceholder: string;
+  gwConfigApply: string;
+  gwConfigOk: string;
+  gwConfigFail: string;
   tokenValueFmt: string;
   copyToken: string;
   qrCodeAlt: string;
@@ -1267,6 +1275,14 @@ const zh: Strings = {
   tokenLabel: "令牌",
   gatewayTokenLabel: "Gateway Token（公网）",
   gatewayTokenPlaceholder: "PUBLIC_TOKEN（gateway 模式填写，留空为 LAN 直连）",
+  gwConfigSection: "Gateway 服务配置",
+  gwConfigDesc: "填写 Gateway 服务端地址与其 Gateway Token，获取独立的接入地址与 Public Token，存为当前 Hub 的新连接档案后即可切换。",
+  gwServiceUrl: "Gateway 服务地址",
+  gwServiceToken: "Gateway Token",
+  gwServiceTokenPlaceholder: "GATEWAY_TOKEN",
+  gwConfigApply: "获取并保存连接",
+  gwConfigOk: "已获取独立地址与 Public Token，并保存为新连接档案",
+  gwConfigFail: "配置失败，请检查服务地址与 Gateway Token",
   tokenValueFmt: "令牌：%s",
   copyToken: "复制 Token",
   qrCodeAlt: "接入二维码",
@@ -2085,6 +2101,14 @@ const en: Strings = {
   tokenLabel: "Token",
   gatewayTokenLabel: "Gateway Token (public)",
   gatewayTokenPlaceholder: "PUBLIC_TOKEN (gateway mode; leave empty for LAN)",
+  gwServiceTokenPlaceholder: "GATEWAY_TOKEN",
+  gwConfigSection: "Gateway service config",
+  gwConfigDesc: "Fill in the gateway service address and its Gateway Token to get an independent access URL and Public Token; saved as a new profile for this Hub, then switch anytime.",
+  gwServiceUrl: "Gateway service address",
+  gwServiceToken: "Gateway Token",
+  gwConfigApply: "Get & save connection",
+  gwConfigOk: "Got an independent URL and Public Token, saved as a new profile",
+  gwConfigFail: "Config failed — check the service address and Gateway Token",
   tokenValueFmt: "Token: %s",
   copyToken: "Copy token",
   qrCodeAlt: "Connection QR code",
