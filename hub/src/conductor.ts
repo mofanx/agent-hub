@@ -4019,7 +4019,13 @@ export async function runIsolatedCheck(
     const virtualCwd = `/workspace/${layout.repoName}${
       layout.relCwd ? `/${layout.relCwd}` : ""
     }`;
+    // 沙箱内 PATH 固定 /usr/local/bin:/usr/bin:/bin；CI setup-node/nvm 等把 node 装在
+    // /opt/hostedtoolcache 或用户目录时，需把当前 node 的 bin 目录只读挂进沙箱，
+    // 否则经审批的 node 检查命令在隔离环境里找不到可执行文件（CI 实测 exit 127）
+    const nodeBinDir = path.dirname(process.execPath);
+    const nodeBinOnSandboxPath = ["/usr/bin", "/bin", "/usr/local/bin"].includes(nodeBinDir);
     const binds: string[] = ["--dir", `/workspace/${layout.repoName}`];
+    if (!nodeBinOnSandboxPath) binds.push("--ro-bind", nodeBinDir, "/usr/local/bin");
     {
       let prefix = `/workspace/${layout.repoName}`;
       const segs = layout.relCwd ? layout.relCwd.split("/") : [];
@@ -4066,7 +4072,7 @@ export async function runIsolatedCheck(
           "--clearenv",
           "--setenv",
           "PATH",
-          "/usr/bin:/bin",
+          "/usr/local/bin:/usr/bin:/bin",
           "--setenv",
           "HOME",
           "/tmp",
@@ -4102,7 +4108,7 @@ export async function runIsolatedCheck(
           detached: true,
           stdio: ["ignore", "pipe", "pipe"],
           env: {
-            PATH: "/usr/bin:/bin",
+            PATH: "/usr/local/bin:/usr/bin:/bin",
             HOME: "/tmp",
             XDG_RUNTIME_DIR: process.env.XDG_RUNTIME_DIR ?? "",
           },
