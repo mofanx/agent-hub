@@ -4,6 +4,7 @@ deploy/gateway/node_modules/
 deploy/gateway/dist/
 deploy/gateway/package-lock.json
 deploy/gateway/.env
+deploy/gateway/.env.txt
 deploy/gateway/ecosystem.config.cjs
 hub/data/
 hub/data-sandbox/

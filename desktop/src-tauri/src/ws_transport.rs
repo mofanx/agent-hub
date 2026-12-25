@@ -6,7 +6,6 @@
  * token 全程走 Header，不进 URL/日志。
  */
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,6 +18,8 @@ use tokio_tungstenite::{
 };
 
 type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+const WS_SEND_QUEUE_CAP: usize = 1024;
 
 #[derive(Clone, Serialize)]
 struct WsEvent {
@@ -34,16 +35,15 @@ struct WsEvent {
 
 pub struct WsState {
     conns: Mutex<HashMap<u64, WsHandle>>,
-    next_id: AtomicU64,
 }
 
 struct WsHandle {
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    tx: tokio::sync::mpsc::Sender<String>,
 }
 
 impl Default for WsState {
     fn default() -> Self {
-        Self { conns: Mutex::new(HashMap::new()), next_id: AtomicU64::new(1) }
+        Self { conns: Mutex::new(HashMap::new()) }
     }
 }
 
@@ -67,33 +67,36 @@ fn build_request(url: &str, headers: &HashMap<String, String>) -> Result<Request
 pub async fn ws_connect(
     app: AppHandle,
     state: tauri::State<'_, WsState>,
+    conn_id: u64,
     url: String,
     headers: HashMap<String, String>,
-) -> Result<u64, String> {
+) -> Result<(), String> {
     let req = build_request(&url, &headers)?;
     let (stream, _resp) = connect_async_tls_with_config(req, None, false, None)
         .await
         .map_err(|e| e.to_string())?;
-    let conn_id = state.next_id.fetch_add(1, Ordering::Relaxed);
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    state
-        .conns
-        .lock()
-        .map_err(|e| e.to_string())?
-        .insert(conn_id, WsHandle { tx });
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(WS_SEND_QUEUE_CAP);
+    {
+        let mut conns = state.conns.lock().map_err(|e| e.to_string())?;
+        if conns.contains_key(&conn_id) {
+            return Err("duplicate connId".into());
+        }
+        conns.insert(conn_id, WsHandle { tx });
+    }
 
-    // 不在此 emit open：connId 需先返回前端注册 socket，由前端拿到 connId 后触发 onopen，消除竞态
+    // connId 由前端预分配并先行注册事件路由，握手成功后事件不会早于前端注册丢失
     tauri::async_runtime::spawn(async move {
+        emit(&app, "ws://open", WsEvent { conn_id, data: None, code: None, reason: None });
         run_loop(app, conn_id, stream, &mut rx).await;
     });
-    Ok(conn_id)
+    Ok(())
 }
 
 async fn run_loop(
     app: AppHandle,
     conn_id: u64,
     stream: WsStream,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>,
+    rx: &mut tokio::sync::mpsc::Receiver<String>,
 ) {
     let (mut sink, mut source) = stream.split();
     // 活性检测：25s 发协议级 Ping；上轮 Pong 未回（TCP 半开/NAT 静默掐断）→ 主动断开触发前端重连，
@@ -101,7 +104,7 @@ async fn run_loop(
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(25));
     tick.tick().await;
     let mut alive = true;
-    let mut dead = false;
+    let mut close_sent = false;
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -109,15 +112,24 @@ async fn run_loop(
                     emit(&app, "ws://error", WsEvent {
                         conn_id, data: Some("heartbeat pong timeout".into()), code: None, reason: None,
                     });
-                    dead = true;
                     break;
                 }
                 alive = false;
-                if sink.send(Message::Ping(Vec::new().into())).await.is_err() { break; }
+                if let Err(e) = sink.send(Message::Ping(Vec::new().into())).await {
+                    emit(&app, "ws://error", WsEvent {
+                        conn_id, data: Some(e.to_string()), code: None, reason: None,
+                    });
+                    break;
+                }
             },
             out = rx.recv() => match out {
                 Some(text) => {
-                    if sink.send(Message::Text(text.into())).await.is_err() { break; }
+                    if let Err(e) = sink.send(Message::Text(text.into())).await {
+                        emit(&app, "ws://error", WsEvent {
+                            conn_id, data: Some(e.to_string()), code: None, reason: None,
+                        });
+                        break;
+                    }
                 }
                 None => break,
             },
@@ -130,6 +142,7 @@ async fn run_loop(
                     let (code, reason) = frame.map(|f| (Some(u16::from(f.code)), Some(f.reason.to_string())))
                         .unwrap_or((None, None));
                     emit(&app, "ws://close", WsEvent { conn_id, data: None, code, reason });
+                    close_sent = true;
                     break;
                 }
                 Some(Ok(_)) => {}
@@ -143,8 +156,9 @@ async fn run_loop(
             },
         }
     }
-    if dead {
-        emit(&app, "ws://close", WsEvent { conn_id, data: None, code: None, reason: None });
+    // 任何非 Close 帧退出路径都补发 close（1006），确保前端能重连/触发 failover
+    if !close_sent {
+        emit(&app, "ws://close", WsEvent { conn_id, data: None, code: Some(1006), reason: None });
     }
     if let Some(st) = app.try_state::<WsState>() {
         if let Ok(mut conns) = st.inner().conns.lock() { conns.remove(&conn_id); }
@@ -155,7 +169,10 @@ async fn run_loop(
 pub fn ws_send(state: tauri::State<'_, WsState>, conn_id: u64, data: String) -> Result<(), String> {
     let conns = state.conns.lock().map_err(|e| e.to_string())?;
     let h = conns.get(&conn_id).ok_or("unknown connId")?;
-    h.tx.send(data).map_err(|e| e.to_string())
+    h.tx.try_send(data).map_err(|e| match e {
+        tokio::sync::mpsc::error::TrySendError::Full(_) => "ws send queue full".to_string(),
+        tokio::sync::mpsc::error::TrySendError::Closed(_) => "ws closed".to_string(),
+    })
 }
 
 #[tauri::command]

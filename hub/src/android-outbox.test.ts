@@ -230,7 +230,7 @@ test("Android Outbox: actual Kotlin persistence and delivery state machine", { t
   const assistantArm = vm.slice(vm.indexOf('"assistant" ->', phiStart), vm.indexOf('"system" ->', phiStart)).trim();
   assert.ok(assistantArm.includes("LOST_REPLY_PLACEHOLDER") && assistantArm.includes("ChatItem.Assistant(itemId, text, author, at = at)"), "assistant arm 真实源码提取");
   const timelineOrder = section("        val merged =", "        if (anchor) {");
-  const attachConsts = vm.match(/private val attachMaxBytes = .+\n\s+private val attachMaxTotal = .+/)?.[0];
+  const attachConsts = vm.match(/private val attachMaxBytes = .+\r?\n\s+private val attachMaxTotal = .+/)?.[0];
   assert.ok(attachConsts, "attach 常量真实源码提取");
   const cacheProperty = vm.match(/private val chatListCache = .+/)?.[0];
   const cacheKey = vm.match(/chatListCache\.getOrPut\(([^)]+)\)/)?.[1];

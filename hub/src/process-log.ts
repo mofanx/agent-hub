@@ -10,6 +10,8 @@ export type ProcessCardMeta = {
   connectionId?: string;
   turnStartAt: number;
   turnEndAt: number;
+  /** 过程明细在 session history 的实际落库上界（append 时刻可能晚于最后事件时刻，供客户端钻取窗口使用） */
+  historyEndAt?: number;
   steps: ProcessStep[];
   taskId?: string;
   /** 所属编排实例 id：客户端据此把过程卡归入对应 flow 卡 */
@@ -36,6 +38,7 @@ export function buildProcessMeta(
   flowId?: string,
   missionId?: string,
   connectionId?: string,
+  historyEndAt?: number,
 ): ProcessCardMeta {
   const steps = buf.map((i) => {
     const step: ProcessStep = { kind: i.kind };
@@ -63,6 +66,7 @@ export function buildProcessMeta(
   if (flowId) meta.flowId = flowId;
   if (missionId) meta.missionId = missionId;
   if (connectionId) meta.connectionId = connectionId;
+  if (historyEndAt !== undefined) meta.historyEndAt = historyEndAt;
   return meta;
 }
 

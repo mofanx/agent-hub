@@ -26,14 +26,19 @@ export function startAgent(options: {
   publicToken?: string;
   localHubUrl: string;
   hubToken: string;
+  /** 组模式：单个实例 FATAL 不 process.exit，仅本实例退避重连；独立进程保持原 exit 语义 */
+  isolateFatal?: boolean;
 }): { stop: () => void } {
-  const { hubId, gatewayUrl, gatewayToken, localHubUrl, hubToken } = options;
+  const { hubId, gatewayUrl, gatewayToken, localHubUrl, hubToken, isolateFatal = false } = options;
   // 本地先行校验：非法 hubId 必然被 server 1008，提前 fail 比连上再被拒更清晰，
   // 也避免 sanitize 后不同 hubId 共用 token 文件
   if (!HUB_ID_RE.test(hubId)) throw new Error(`invalid hubId: ${hubId}`);
-  const base = gatewayUrl.replace(/\/$/, '');
+  const base = gatewayUrl.replace(/\/+$/, '');
+  if (!/^wss?:\/\/[^\s/]+/.test(base)) throw new Error(`invalid gatewayUrl: ${gatewayUrl}`);
   const controlUrl = `${base}/control/${encodeURIComponent(hubId)}`;
   const publicToken = resolvePublicToken(hubId, options.publicToken);
+  let stopped = false;
+  let quotaTimer: ReturnType<typeof setInterval> | null = null;
   // 多 gateway 实例共存：脱敏集合累加而非覆盖，避免后启动的实例让前面 token 漏进日志
   for (const t of [gatewayToken, publicToken, hubToken]) {
     if (t.length >= 8 && !SECRETS.includes(t)) SECRETS.push(t);
@@ -63,7 +68,11 @@ export function startAgent(options: {
     }
   };
 
-  const pendingHubRpc = new Map<string, (v: unknown) => void>();
+  const pendingHubRpc = new Map<string, {
+    resolve: (v: unknown) => void;
+    reject: (e: Error) => void;
+    timer: ReturnType<typeof setTimeout>;
+  }>();
 
   /** 简单 RPC：只认 {id, result} 响应，5s 超时 */
   const hubCall = (method: string): Promise<unknown> =>
@@ -73,9 +82,10 @@ export function startAgent(options: {
         pendingHubRpc.delete(id);
         reject(new Error(`${method} timeout`));
       }, 5000);
-      pendingHubRpc.set(id, (v) => {
-        clearTimeout(timer);
-        resolve(v);
+      pendingHubRpc.set(id, {
+        resolve: (v) => { clearTimeout(timer); resolve(v); },
+        reject,
+        timer,
       });
       hubSend({ id, method });
     });
@@ -92,15 +102,17 @@ export function startAgent(options: {
         conns.find((c) => c.local && c.agent === 'devin')?.id ??
         null;
     } catch (err) {
-      warn(`[agent] connection.list failed: ${String(err)}`);
+      if (!stopped) warn(`[agent] connection.list failed: ${String(err)}`);
     }
     // 解析不到时兜底标准种子 id：挂在不存在的连接上仅是不匹配，无副作用
     return quotaConnectionId ?? 'local-devin';
   };
 
   const reportQuota = async () => {
+    if (stopped) return;
     const quota = await fetchLocalDevinQuota();
     const connectionId = await resolveQuotaConnectionId();
+    if (stopped) return;
     hubSend({
       id: `gw-quota-${Date.now()}`,
       method: 'hub.quotaReport',
@@ -109,6 +121,7 @@ export function startAgent(options: {
   };
 
   const ensureHubConn = () => {
+    if (stopped) return;
     if (hubWs && hubWs.readyState !== WebSocket.CLOSED) return;
     const ws = new WebSocket(`${localBase}/?token=${encodeURIComponent(hubToken)}`);
     hubWs = ws;
@@ -125,16 +138,16 @@ export function startAgent(options: {
       } catch {
         return;
       }
-      const resolve = typeof msg.id === 'string' ? pendingHubRpc.get(msg.id) : undefined;
-      if (resolve) {
+      const pending = typeof msg.id === 'string' ? pendingHubRpc.get(msg.id) : undefined;
+      if (pending) {
         pendingHubRpc.delete(msg.id as string);
-        resolve(msg.result);
+        pending.resolve(msg.result);
       }
       // 其余为 hub 事件广播，忽略
     });
     ws.on('close', () => {
       if (hubWs === ws) hubWs = null;
-      setTimeout(ensureHubConn, 5000);
+      if (!stopped) setTimeout(ensureHubConn, 5000);
     });
     ws.on('error', (err) => {
       warn(`[agent] local hub conn error: ${err.message}`);
@@ -149,7 +162,7 @@ export function startAgent(options: {
 
   // 启动即建本地 hub 连接并周期上报本机 devin 配额（默认 60s，HUB_QUOTA_INTERVAL_MS 可调）
   ensureHubConn();
-  setInterval(
+  quotaTimer = setInterval(
     () => reportQuota().catch(() => {}),
     Number(process.env.HUB_QUOTA_INTERVAL_MS ?? 60_000),
   );
@@ -203,7 +216,6 @@ export function startAgent(options: {
   const stats = { reconnects: 0, lastCloseCode: -1, lastDisconnectAt: '' };
   let reconnectAttempts = 0;
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-  let stopped = false;
   let heartbeat: ReturnType<typeof setInterval> | null = null;
   let remoteAlive = false;
 
@@ -304,10 +316,13 @@ export function startAgent(options: {
     stats.lastCloseCode = code;
     stats.lastDisconnectAt = new Date().toISOString();
     // 1008 限流是瞬时态（同机重启/内部注册密集），重连即可；其余 FATAL 码为配置/策略错误，
-    // 重连无意义，exit 让 systemd/PM2 兜底
+    // 独立进程 exit 让 systemd/PM2 兜底；组模式仅隔离该实例退避重连，避免拉倒其它正常隧道
     if (FATAL_CODES.has(code) && !(code === 1008 && /rate limited/i.test(reasonText))) {
-      process.exit(code === 1000 ? 0 : 1);
-      return;
+      if (!isolateFatal) {
+        process.exit(code === 1000 ? 0 : 1);
+        return;
+      }
+      warn(`[agent] fatal gateway close (code ${code}); instance isolated, backoff retry without exiting group`);
     }
     // 瞬态断连：进程内指数退避重连（1s ×2 封顶 30s + ±30% jitter）；
     // 不设硬上限（长驻中继保活优于重启），连败 ≥10 次升 error 告警防静默
@@ -336,6 +351,12 @@ export function startAgent(options: {
   /** 协调器按 gateway.config 广播移除该实例时调用：停重连/心跳/所有子连接 */
   const stop = () => {
     stopped = true;
+    if (quotaTimer) { clearInterval(quotaTimer); quotaTimer = null; }
+    for (const rpc of pendingHubRpc.values()) {
+      clearTimeout(rpc.timer);
+      rpc.reject(new Error('agent stopped'));
+    }
+    pendingHubRpc.clear();
     if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
     if (heartbeat) { clearInterval(heartbeat); heartbeat = null; }
     for (const conn of localConns.values()) conn.close();

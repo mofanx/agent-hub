@@ -31,11 +31,13 @@ export type AgentCaps = {
 
 /**
  * 静态种子：离线/未协商期兜底，只填有实测证据的格子——
- * deepseek 的 false 组源自 README 能力契约与初始化实测；devin 的 quota/auth 源自
+ * deepseek 的 resume/quota/auth 源自 README 能力契约与初始化实测；devin 的 quota/auth 源自
  * quota.ts 与 localDevinAuth 既有事实。其余类型留空（在线时 probe 值覆盖）。
  * 注意：此表是唯一会过期的部分——新后端到货或上游能力变化时只更新本表。
  * dsh@0.2.0-rc.2 起 acp profile 实测上报 model configOption（可选范围由 profile
- * 的 provider 配置决定），configOptions 由 false 更新为 true。
+ * 的 provider 配置决定），configOptions 由 false 更新为 true；
+ * deepseek/dsh ACP 现已上报 agent_thought_chunk 与 tool_call/tool_call_update，
+ * 过程明细可展示，toolCall 由 false 更新为 true（旧版不支持时客户端仍会诚实空态）。
  */
 export const STATIC_CAPS: Record<string, AgentCaps> = {
   // nativeGoal 源自 devin session_info_update._meta["cognition.ai/goal"] 观测式快照（native-goal.ts 实证）
@@ -43,7 +45,7 @@ export const STATIC_CAPS: Record<string, AgentCaps> = {
   deepseek: {
     resume: false,
     configOptions: true,
-    toolCall: false,
+    toolCall: true,
     quota: false,
     auth: "apiKeyEnv",
   },

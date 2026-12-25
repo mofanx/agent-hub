@@ -85,9 +85,10 @@ import {
   parseSensitivity,
   type IfcRule,
 } from "./ifc.js";
-import { buildConnectUri, buildConnectInfo, lanIps, setGatewayInfo, getGatewayInfo, validateGatewayAnnounce, workerJoinCommand } from "./connect.js";
+import { buildConnectUri, buildConnectInfo, lanIps, setGatewayInfo, getGatewayInfo, listGatewayInfos, removeGatewayInfoByHubId, removeGatewayInfoByUrl, validateGatewayAnnounce, workerJoinCommand } from "./connect.js";
 import {
   parseGatewayConfigs, addGatewayConfig, removeGatewayConfig, serializeGatewayConfigs,
+  publicGatewayConfigs, normalizeGatewayUrl, GATEWAY_AGENT_CONFIG_FILE, SAFE_URL, SAFE_TOKEN,
   GATEWAY_CONFIG_META_KEY, GATEWAY_CONFIG_EVENT, type GatewayConfig,
 } from "./gateway-config.js";
 
@@ -140,17 +141,35 @@ const sessionResumes = new Map<string, Promise<unknown>>();
 const localAgentErrors = new Map<string, string>();
 const store = new Store();
 
-/** 集中式 gateway 列表：客户端 RPC 增删 → meta 持久化 → 广播给所有 gateway agent */
+/** 集中式 gateway 列表：客户端 RPC 增删 → meta 持久化 → 广播（仅公开字段）给所有客户端。
+ *  含 gatewayToken 的完整配置单独写入本机私有文件，供 gateway agent 组读取，不进广播/列表响应。 */
+let gatewayConfigsConfigured = store.getMeta(GATEWAY_CONFIG_META_KEY) !== undefined;
 let gatewayConfigs: GatewayConfig[] = parseGatewayConfigs(store.getMeta(GATEWAY_CONFIG_META_KEY));
-/** 用部署层凭证向一个 gateway 注册一次，拿回 gateway 侧独立分配的 (publicUrl, publicToken, hubId)。
- * 这里只做握手取凭证；长期隧道由 agent 组按 gateway.config 广播自持。 */
-function registerGateway(url: string, gatewayToken: string): Promise<{
+const gatewayConfigFile = path.join(store.dir, GATEWAY_AGENT_CONFIG_FILE);
+
+function writePrivateGatewayConfigs(): void {
+  try {
+    const tmp = `${gatewayConfigFile}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify({ configured: gatewayConfigsConfigured, gateways: gatewayConfigs }), { encoding: "utf8", mode: 0o600 });
+    fs.renameSync(tmp, gatewayConfigFile);
+    try { fs.chmodSync(gatewayConfigFile, 0o600); } catch { /* Windows 无 POSIX 权限位 */ }
+  } catch (err) {
+    logWarn("gateway", `write private gateway config failed: ${String(err)}`);
+  }
+}
+
+/** 用部署层凭证向一个 gateway 注册一次；构造 WS 前即校验 URL/Token（防 SSRF）。 */
+function registerGateway(rawUrl: string, rawGatewayToken: string): Promise<{
   hubId: string; publicToken: string; publicUrl: string;
 }> {
+  const url = normalizeGatewayUrl(rawUrl);
+  const gatewayToken = String(rawGatewayToken ?? "").trim();
+  if (!SAFE_URL.test(url)) return Promise.reject(new Error("invalid gateway url"));
+  if (!SAFE_TOKEN.test(gatewayToken)) return Promise.reject(new Error("invalid gateway token"));
   return new Promise((resolve, reject) => {
     const hubId = randomBytes(16).toString("hex");
-    const base = url.replace(/\/+$/, "");
-    const wsUrl = `${base.replace(/^wss:/, "wss:").replace(/^ws:/, "ws:")}/control/${hubId}`;
+    const base = url;
+    const wsUrl = `${base}/control/${hubId}`;
     const ws = new WebSocket(wsUrl, {
       headers: { Authorization: `Bearer ${gatewayToken}` },
     });
@@ -180,10 +199,33 @@ function registerGateway(url: string, gatewayToken: string): Promise<{
   });
 }
 
-function publishGatewayConfigs(): void {
-  store.setMeta(GATEWAY_CONFIG_META_KEY, serializeGatewayConfigs(gatewayConfigs));
-  broadcast({ method: GATEWAY_CONFIG_EVENT, params: { gateways: gatewayConfigs } } as HubEvent);
+/** gateway agent 上报连接归属：连接断开时清掉其上报的公网接入点，防死地址堆积 */
+const gatewayInfoOwners = new Map<WebSocket, string>();
+const gatewayInfoOwnerByUrl = new Map<string, WebSocket>();
+function pruneGatewayInfoOwners(): void {
+  const urls = new Set(listGatewayInfos().map((i) => i.publicUrl));
+  for (const url of [...gatewayInfoOwnerByUrl.keys()]) if (!urls.has(url)) gatewayInfoOwnerByUrl.delete(url);
+  for (const [ws, url] of gatewayInfoOwners) if (!urls.has(url)) gatewayInfoOwners.delete(ws);
 }
+function dropGatewayAnnouncements(removed: GatewayConfig[]): void {
+  if (removed.length === 0) return;
+  for (const c of removed) {
+    removeGatewayInfoByHubId(c.hubId);
+    removeGatewayInfoByUrl(c.publicUrl);
+  }
+  pruneGatewayInfoOwners();
+}
+
+function publishGatewayConfigs(): void {
+  gatewayConfigsConfigured = true;
+  store.setMeta(GATEWAY_CONFIG_META_KEY, serializeGatewayConfigs(gatewayConfigs));
+  writePrivateGatewayConfigs();
+  broadcast({
+    method: GATEWAY_CONFIG_EVENT,
+    params: { gateways: publicGatewayConfigs(gatewayConfigs), configured: true },
+  } as HubEvent);
+}
+writePrivateGatewayConfigs();
 
 const attachments = new Attachments(store.dir, Number(process.env.HUB_ATTACHMENT_TTL_MS) || undefined);
 const remoteTransfers = new WeakMap<AcpAgent, ReturnType<typeof workerSender> | null>();
@@ -1363,14 +1405,20 @@ function flushTurnProcess(sessionId: string, status: "done" | "failed" | "interr
   // 落库统一按 append 时刻：at/id 同向单调，卡不再锚回事件时刻插到时间线中段；
   // 事件时序保留在 meta.turnStartAt/turnEndAt 供客户端归位钻取
   const flushAt = Date.now();
+  let historyEndAt = flushAt;
   const roomId = roomIdForSessionTurn(sessionId);
   for (const item of buf) {
-    broadcastEntry("session", sessionId, store.append("session", sessionId, {
+    const rowId = store.append("session", sessionId, {
       at: flushAt,
       kind: item.kind,
       author: item.author,
       text: item.text,
-    }));
+    });
+    if (rowId > 0) {
+      const storedAt = store.entryAt(rowId);
+      if (storedAt != null && storedAt > historyEndAt) historyEndAt = storedAt;
+      broadcastEntry("session", sessionId, rowId);
+    }
   }
   if (!roomId) return flushAt;
   // 自动决策回合的过程卡与 assistant 草稿同等隐藏：host 内部模式思考落房史即成孤儿卡
@@ -1388,6 +1436,7 @@ function flushTurnProcess(sessionId: string, status: "done" | "failed" | "interr
     roomModeManager.flowIdForTurn(sessionId, roomId),
     missionManager.missionIdForTurn(sessionId, roomId),
     sessionMetas.get(sessionId)?.connectionId,
+    historyEndAt,
   );
   if (!opLedger.commit(`process:${roomId}:${meta.processId}`, "process")) return flushAt;
   const at = flushAt;
@@ -1947,6 +1996,30 @@ function broadcastRoomNotice(roomId: string, message: string, meta?: unknown): v
 
 /** 单客户端发送缓冲上限：超过即认为对端消费跟不上，丢高频可丢事件防队列无限堆积 */
 const WS_BUFFER_LIMIT = 8 * 1024 * 1024;
+const WS_BUFFER_HARD_LIMIT = WS_BUFFER_LIMIT * 2;
+/** 低水位进展判定步长：积压需下降至少该量才重置停滞计时，避免小流量慢慢排空也被误杀/或轻微抖动重置 */
+const BUFFER_PROGRESS_BYTES = 512 * 1024;
+/** 关键状态事件：超过软上限仍优先保留，避免静默丢状态直到重连 */
+const BUFFER_CRITICAL_METHODS = new Set<string>([
+  "room.update",
+  "task.update",
+  "room.flowUpdate",
+  "room.blackboardUpdate",
+  "room.modeSelected",
+  "room.notice",
+  "gateway.config",
+  "agent.status",
+  "member.status",
+  "session.status",
+  "session.notice",
+  "session.goal",
+  "prompt.error",
+  "mission.update",
+  "decision.request",
+  "decision.resolve",
+  "decision.update",
+  "room.artifact",
+]);
 let lastDropWarnAt = 0;
 
 function warnBufferThrottled(ws: WebSocket, detail: string): void {
@@ -1962,41 +2035,51 @@ function warnBufferThrottled(ws: WebSocket, detail: string): void {
 /** 订阅分层：client.subscribe 声明 tier；未声明按 detail 全量（兼容旧客户端） */
 const clientSubs = new Map<WebSocket, ClientSub>();
 
-/** 缓冲停滞检测：超过软上限且长时间不下降说明对端活但不消费（心跳回 pong 救不了），
+/** 缓冲停滞检测：超过软上限且长时间无低水位进展说明对端活但不消费（心跳回 pong 救不了），
  *  terminate 让客户端重连追平，避免一个僵尸连接拖慢全局 RPC。 */
-const bufferStall = new Map<WebSocket, { since: number; at: number }>();
+const bufferStall = new Map<WebSocket, { since: number; lowWater: number }>();
 const BUFFER_STALL_MS = 15_000;
 function stalledBuffer(ws: WebSocket): boolean {
   const amount = ws.bufferedAmount;
   if (amount <= WS_BUFFER_LIMIT) { bufferStall.delete(ws); return false; }
   const now = Date.now();
   const prev = bufferStall.get(ws);
-  if (!prev || amount < prev.at) {
-    bufferStall.set(ws, { since: now, at: amount });
+  if (!prev) {
+    bufferStall.set(ws, { since: now, lowWater: amount });
     return false;
   }
+  if (amount < prev.lowWater - BUFFER_PROGRESS_BYTES) {
+    bufferStall.set(ws, { since: now, lowWater: amount });
+    return false;
+  }
+  if (amount < prev.lowWater) prev.lowWater = amount;
   return now - prev.since > BUFFER_STALL_MS;
+}
+
+function terminateStuckClient(ws: WebSocket, detail: string): void {
+  warnBufferThrottled(ws, detail);
+  bufferStall.delete(ws);
+  ws.terminate();
 }
 
 function broadcast(event: HubEvent): void {
   const data = JSON.stringify(event);
+  const critical = BUFFER_CRITICAL_METHODS.has(event.method);
   for (const ws of clients) {
     if (ws.readyState !== ws.OPEN) continue;
     if (!shouldDeliver(clientSubs.get(ws), event)) continue;
-    // 硬上限：积压 4 倍于软上限说明对端实质卡死（可丢事件也已无意义），
-    // 直接 terminate 回收内存——否则非可丢事件仍会无限排队
-    // 卡死连接回收：2x 软上限即视为对端实质不消费，terminate 让客户端重连追平，
-    // 比让非可丢事件无限排队拖慢全局 RPC 更正确（旧 4x=32MB 阈值实践上永不到达）
-    if (stalledBuffer(ws)) {
-      warnBufferThrottled(ws, "buffer stalled over soft limit; terminating stuck client");
-      bufferStall.delete(ws);
-      ws.terminate();
+    // 硬上限：2x 软上限即视为对端实质不消费，terminate 让客户端重连追平
+    if (stalledBuffer(ws) || ws.bufferedAmount > WS_BUFFER_HARD_LIMIT) {
+      terminateStuckClient(ws, "buffer stalled over soft limit; terminating stuck client");
       continue;
     }
-    // 软上限内已积压：不再继续灌入其它事件，等缓冲排空自然恢复
+    // 软上限内已积压：高频可丢事件不再灌入，关键状态事件保留投递；等缓冲排空自然恢复
     if (ws.bufferedAmount > WS_BUFFER_LIMIT) {
-      warnBufferThrottled(ws, `dropping ${event.method}`);
-      continue;
+      if (!critical) {
+        warnBufferThrottled(ws, `dropping ${event.method}`);
+        continue;
+      }
+      warnBufferThrottled(ws, `critical ${event.method} kept over soft limit`);
     }
     ws.send(data);
   }
@@ -2004,11 +2087,9 @@ function broadcast(event: HubEvent): void {
 
 function send(ws: WebSocket, msg: unknown): void {
   if (ws.readyState !== ws.OPEN) return;
-  // 响应不可丢，但缓冲 2x 说明对端已卡死：terminate 触发重连追平而非无限排队
-  if (stalledBuffer(ws)) {
-    warnBufferThrottled(ws, "response buffer stalled; terminating stuck client");
-    bufferStall.delete(ws);
-    ws.terminate();
+  // 响应不可丢，但缓冲停滞/超硬上限说明对端已卡死：terminate 触发重连追平而非无限排队
+  if (stalledBuffer(ws) || ws.bufferedAmount > WS_BUFFER_HARD_LIMIT) {
+    terminateStuckClient(ws, "response buffer stalled; terminating stuck client");
     return;
   }
   if (ws.bufferedAmount > WS_BUFFER_LIMIT) {
@@ -2016,6 +2097,16 @@ function send(ws: WebSocket, msg: unknown): void {
   }
   ws.send(JSON.stringify(msg));
 }
+
+// 空闲连接不会触发 broadcast/send：周期巡检回收已积压停滞的僵尸连接
+setInterval(() => {
+  for (const ws of clients) {
+    if (ws.readyState !== ws.OPEN) continue;
+    if (stalledBuffer(ws) || ws.bufferedAmount > WS_BUFFER_HARD_LIMIT) {
+      terminateStuckClient(ws, "idle buffer stalled; terminating stuck client");
+    }
+  }
+}, 5000).unref();
 
 /** 落库条目实时下发：room 复用 room.process 信封（kind 任意，客户端按 kind 归位/去重），
  *  session 用 session.entry {scope,id,entry} 形态；draft=1 行不广播（半成品由 recover 拉取归位）。
@@ -2161,10 +2252,18 @@ const modelSlashDeps: ModelSlashDeps = {
   },
 };
 
+const injectedConfigOptions = new Map<string, unknown[]>();
 function injectLiveConfigOptions(): void {
   for (const sessionId of owners.keys()) {
     const options = agentForSession(sessionId)?.getConfigOptions(sessionId);
-    if (options) modelManager.injectConfigOptions(memberBackendType(sessionId), options);
+    if (!options) continue;
+    // getConfigOptions 返回的数组引用未变时无需重复解析 options（会话多时列表延迟明显）
+    if (injectedConfigOptions.get(sessionId) === options) continue;
+    injectedConfigOptions.set(sessionId, options);
+    modelManager.injectConfigOptions(memberBackendType(sessionId), options);
+  }
+  for (const sessionId of [...injectedConfigOptions.keys()]) {
+    if (!owners.has(sessionId)) injectedConfigOptions.delete(sessionId);
   }
 }
 
@@ -2909,28 +3008,38 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       return { room: enrichRoom(room) };
     }
     case "gateway.register": {
-      const url = String(req.params?.url ?? "").trim();
+      const url = normalizeGatewayUrl(req.params?.url);
       const gatewayToken = String(req.params?.gatewayToken ?? "").trim();
+      if (!SAFE_URL.test(url)) throw new Error("invalid gateway url");
+      if (!SAFE_TOKEN.test(gatewayToken)) throw new Error("invalid gateway token");
       const reg = await registerGateway(url, gatewayToken);
+      const before = gatewayConfigs;
       gatewayConfigs = addGatewayConfig(gatewayConfigs, {
         url, gatewayToken, hubId: reg.hubId,
         publicToken: reg.publicToken, publicUrl: reg.publicUrl,
       });
+      dropGatewayAnnouncements(before.filter((o) => !gatewayConfigs.some((n) =>
+        n.url === o.url && n.hubId === o.hubId && n.publicUrl === o.publicUrl)));
       publishGatewayConfigs();
       // 返回给客户端的只有「独立地址 + 独立 public token」，部署层凭证不回显
       return { publicUrl: reg.publicUrl, publicToken: reg.publicToken };
     }
     case "gateway.config.list":
-      return { gateways: gatewayConfigs };
+      return { gateways: publicGatewayConfigs(gatewayConfigs), configured: gatewayConfigsConfigured };
     case "gateway.config.add": {
+      const before = gatewayConfigs;
       gatewayConfigs = addGatewayConfig(gatewayConfigs, req.params ?? {});
+      dropGatewayAnnouncements(before.filter((o) => !gatewayConfigs.some((n) =>
+        n.url === o.url && n.hubId === o.hubId && n.publicUrl === o.publicUrl)));
       publishGatewayConfigs();
-      return { gateways: gatewayConfigs };
+      return { gateways: publicGatewayConfigs(gatewayConfigs), configured: true };
     }
     case "gateway.config.remove": {
-      gatewayConfigs = removeGatewayConfig(gatewayConfigs, req.params?.url);
+      const before = gatewayConfigs;
+      gatewayConfigs = removeGatewayConfig(before, req.params?.url);
+      dropGatewayAnnouncements(before.filter((o) => !gatewayConfigs.some((n) => n.url === o.url)));
       publishGatewayConfigs();
-      return { gateways: gatewayConfigs };
+      return { gateways: publicGatewayConfigs(gatewayConfigs), configured: true };
     }
     case "connection.list":
       return {
@@ -2950,6 +3059,16 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
     case "hub.gatewayAnnounce": {
       // gateway agent 上报公网接入点；仅认证 WS 可达（/worker 通道走独立处理器）
       const info = validateGatewayAnnounce(req.params);
+      const sock = conn as WebSocket | undefined;
+      if (sock) {
+        const prevUrl = gatewayInfoOwners.get(sock);
+        if (prevUrl && prevUrl !== info.publicUrl && gatewayInfoOwnerByUrl.get(prevUrl) === sock) {
+          removeGatewayInfoByUrl(prevUrl);
+          gatewayInfoOwnerByUrl.delete(prevUrl);
+        }
+        gatewayInfoOwners.set(sock, info.publicUrl);
+        gatewayInfoOwnerByUrl.set(info.publicUrl, sock);
+      }
       setGatewayInfo(info);
       console.log(`[hub] gateway announced: ${info.publicUrl}`);
       return { ok: true };
@@ -3958,10 +4077,18 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       const dispatchBody = async () => {
         // agent 侧斜杠命令（/goal、/login 等）必须原文送达：hub 前缀会把它埋进文本中间导致 agent 无法识别
         // 部分 ACP 后端（如 codebuddy --acp）忽略 session/new.cwd，工具目录由进程 cwd 决定；
-        // 会话 cwd 与进程 cwd 不同时注入一句事实，让 agent 自行 cd，保持会话级工作目录语义
-        const metaCwd = sessionMetas.get(sessionId)?.cwd;
-        const agentCwd = AGENT_DEFS[getConnectionById(owners.get(sessionId) ?? "")?.agent ?? ""]?.cwd ?? process.cwd();
-        const cwdFact = metaCwd && agentCwd && metaCwd !== agentCwd
+        // 仅对这类后端且会话 cwd 与真实 spawn cwd（connection.cwd > def.cwd > process.cwd）不同时注入事实
+        const sessionMeta = sessionMetas.get(sessionId);
+        const metaCwd = sessionMeta?.cwd;
+        const connection = getConnectionById(owners.get(sessionId) ?? sessionMeta?.connectionId);
+        const agentType = connection?.agent ?? sessionMeta?.agent ?? "";
+        const agentCwd = connection?.cwd ?? AGENT_DEFS[agentType]?.cwd ?? process.cwd();
+        const ignoresSessionCwd = agentType === "codebuddy";
+        let sameCwd = metaCwd === agentCwd;
+        if (metaCwd && agentCwd && !sameCwd) {
+          try { sameCwd = path.resolve(metaCwd) === path.resolve(agentCwd); } catch { sameCwd = false; }
+        }
+        const cwdFact = ignoresSessionCwd && metaCwd && agentCwd && !sameCwd
           ? `[Session working directory: ${metaCwd}] Run all shell commands with \`cd ${metaCwd} &&\` and use absolute paths under it for file operations.`
           : "";
         const prefix = slash ? "" : [note, cwdFact, rooms.missionDraftGuidanceFor(sessionId, historyText)].filter(Boolean).join("\n\n");
@@ -4656,9 +4783,10 @@ wss.on("connection", (ws, req) => {
   }
   if (url.searchParams.get("via") === "gateway") relayedClients.add(ws);
   clients.add(ws);
-  // 新客户端（含 gateway agent 的常驻上报连接）连上即单点下发当前 gateway 列表，避免漏配置
-  if (gatewayConfigs.length > 0) {
-    send(ws, { method: GATEWAY_CONFIG_EVENT, params: { gateways: gatewayConfigs } });
+  // 新客户端（含 gateway agent 的常驻上报连接）连上即单点下发当前 gateway 公开配置，避免漏配置；
+  // 部署层 gatewayToken 只走本机私有文件
+  if (gatewayConfigsConfigured || gatewayConfigs.length > 0) {
+    send(ws, { method: GATEWAY_CONFIG_EVENT, params: { gateways: publicGatewayConfigs(gatewayConfigs), configured: gatewayConfigsConfigured } });
   }
   const connectedAt = Date.now();
   const clientIp = req.socket.remoteAddress ?? "";
@@ -4668,6 +4796,14 @@ wss.on("connection", (ws, req) => {
     relayedClients.delete(ws);
     clientSubs.delete(ws);
     bufferStall.delete(ws);
+    const announced = gatewayInfoOwners.get(ws);
+    if (announced) {
+      gatewayInfoOwners.delete(ws);
+      if (gatewayInfoOwnerByUrl.get(announced) === ws) {
+        gatewayInfoOwnerByUrl.delete(announced);
+        removeGatewayInfoByUrl(announced);
+      }
+    }
     const lifetimeS = Math.round((Date.now() - connectedAt) / 1000);
     console.log(`[hub] client disconnected (code=${code}, reason=${String(reason)}, ip=${clientIp}, lifetime=${lifetimeS}s, ${clients.size} total)`);
   });

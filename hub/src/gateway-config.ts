@@ -20,9 +20,23 @@ export type GatewayConfig = {
 
 const META_KEY = "gateways.v1";
 
-const SAFE_URL = /^wss?:\/\/[\w.\-:]+(\/\S*)?$/;
-const SAFE_TOKEN = /^[a-zA-Z0-9_-]{16,256}$/;
+/** gateway 私有配置文件名：Hub 写入 data 目录，供本机 gateway agent 组读取部署层凭证 */
+export const GATEWAY_AGENT_CONFIG_FILE = "gateway-configs.private.json";
+
+export const SAFE_URL = /^wss?:\/\/[\w.\-:]+(\/\S*)?$/;
+export const SAFE_TOKEN = /^[a-zA-Z0-9_-]{16,256}$/;
 const SAFE_HUB_ID = /^[a-zA-Z0-9_-]{16,64}$/;
+
+/** 客户端可见的 gateway 配置：剥离部署层 gatewayToken */
+export type PublicGatewayConfig = Omit<GatewayConfig, "gatewayToken">;
+
+export function normalizeGatewayUrl(raw: unknown): string {
+  return String(raw ?? "").trim().replace(/\/+$/, "");
+}
+
+export function publicGatewayConfigs(list: GatewayConfig[]): PublicGatewayConfig[] {
+  return list.map(({ url, hubId, publicToken, publicUrl }) => ({ url, hubId, publicToken, publicUrl }));
+}
 
 export function parseGatewayConfigs(raw: string | undefined): GatewayConfig[] {
   if (!raw) return [];
@@ -32,15 +46,16 @@ export function parseGatewayConfigs(raw: string | undefined): GatewayConfig[] {
     const out: GatewayConfig[] = [];
     for (const g of list) {
       const o = g as Record<string, unknown> | null;
-      if (!o || typeof o.url !== "string" || !SAFE_URL.test(o.url)) continue;
+      const url = normalizeGatewayUrl(o?.url);
+      if (!o || !SAFE_URL.test(url)) continue;
       const gatewayToken = String(o.gatewayToken ?? "");
       const hubId = String(o.hubId ?? "");
       const publicToken = String(o.publicToken ?? "");
-      const publicUrl = String(o.publicUrl ?? "");
+      const publicUrl = normalizeGatewayUrl(o.publicUrl);
       // 旧形态（只有 url/可选 token）无注册结果，跳过
       if (!SAFE_TOKEN.test(gatewayToken) || !SAFE_TOKEN.test(publicToken) ||
           !SAFE_HUB_ID.test(hubId) || !SAFE_URL.test(publicUrl)) continue;
-      out.push({ url: o.url, gatewayToken, hubId, publicToken, publicUrl });
+      out.push({ url, gatewayToken, hubId, publicToken, publicUrl });
     }
     return out;
   } catch {
@@ -48,16 +63,16 @@ export function parseGatewayConfigs(raw: string | undefined): GatewayConfig[] {
   }
 }
 
-/** 注册结果落库：按 url 去重（同一 gateway 重新注册即刷新一对凭证） */
+/** 注册结果落库：按规范化 url 去重（同一 gateway 重新注册即刷新一对凭证） */
 export function addGatewayConfig(list: GatewayConfig[], input: {
   url?: unknown; gatewayToken?: unknown; hubId?: unknown;
   publicToken?: unknown; publicUrl?: unknown;
 }): GatewayConfig[] {
-  const url = String(input.url ?? "").trim();
+  const url = normalizeGatewayUrl(input.url);
   const gatewayToken = String(input.gatewayToken ?? "").trim();
   const hubId = String(input.hubId ?? "").trim();
   const publicToken = String(input.publicToken ?? "").trim();
-  const publicUrl = String(input.publicUrl ?? "").trim();
+  const publicUrl = normalizeGatewayUrl(input.publicUrl);
   if (!SAFE_URL.test(url)) throw new Error("invalid gateway url");
   if (!SAFE_TOKEN.test(gatewayToken)) throw new Error("invalid gateway token");
   if (!SAFE_HUB_ID.test(hubId)) throw new Error("invalid hubId");
@@ -67,7 +82,7 @@ export function addGatewayConfig(list: GatewayConfig[], input: {
 }
 
 export function removeGatewayConfig(list: GatewayConfig[], url: unknown): GatewayConfig[] {
-  const u = String(url ?? "").trim();
+  const u = normalizeGatewayUrl(url);
   return list.filter((g) => g.url !== u);
 }
 

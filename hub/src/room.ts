@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sanitizeBlock, sanitizeInline } from "./sanitize.js";
-import { missionDraftIntent } from "./prompts.js";
+import { missionDraftIntent, missionDraftFollowUp } from "./prompts.js";
 import fs from "node:fs";
 import path from "node:path";
 import type { Store } from "./store.js";
@@ -453,10 +453,32 @@ export class RoomManager {
   private hasBoundMission?: (sessionId: string) => boolean;
   private hasRoomMission?: (roomId: string) => boolean;
 
+  private previousUserText(scope: "room" | "session", id: string, currentText?: string): string | undefined {
+    const entries = this.store?.read(scope, id) ?? [];
+    const texts: string[] = [];
+    for (let i = entries.length - 1; i >= 0 && texts.length < 3; i--) {
+      const e = entries[i]!;
+      if (e.kind !== "user") continue;
+      if (currentText !== undefined && e.text === currentText) continue;
+      texts.unshift(e.text);
+    }
+    return texts.length ? texts.join("\n") : undefined;
+  }
+
+  private hasMissionGuidanceIntent(
+    scope: "room" | "session",
+    id: string,
+    text: string,
+    previousText?: string,
+  ): boolean {
+    if (missionDraftIntent(text)) return true;
+    return missionDraftFollowUp(text, previousText ?? this.previousUserText(scope, id, text));
+  }
+
   /** mission 起草引导文案：仅「已绑活跃工单」或「本轮无工单意图」时摘除——避免每轮向无关闲聊注入元指令。房路径与单会话路径共用 */
-  missionDraftGuidanceFor(sessionId: string, text?: string): string {
+  missionDraftGuidanceFor(sessionId: string, text?: string, previousText?: string): string {
     if (this.hasBoundMission?.(sessionId)) return "";
-    if (text !== undefined && !missionDraftIntent(text)) return "";
+    if (text !== undefined && !this.hasMissionGuidanceIntent("session", sessionId, text, previousText)) return "";
     return MISSION_DRAFT_GUIDE;
   }
 
@@ -472,9 +494,9 @@ export class RoomManager {
     this.hasRoomMission = fn;
   }
 
-  roomMissionDraftGuidanceFor(roomId: string, text?: string): string {
+  roomMissionDraftGuidanceFor(roomId: string, text?: string, previousText?: string): string {
     if (this.hasRoomMission?.(roomId)) return "";
-    if (text !== undefined && !missionDraftIntent(text)) return "";
+    if (text !== undefined && !this.hasMissionGuidanceIntent("room", roomId, text, previousText)) return "";
     return MISSION_DRAFT_GUIDE;
   }
 
@@ -1328,12 +1350,23 @@ export class RoomManager {
     return roots;
   }
 
+  /** Hub 数据目录（含 hub.db 与 gateway 私有凭证文件）不对客户端文件接口开放；仅允许 artifacts 缓存目录 */
+  private isHubDataPath(real: string): boolean {
+    const dir = this.store?.dir;
+    if (!dir) return false;
+    const resolvedDir = path.resolve(dir);
+    const resolved = path.resolve(real);
+    if (!isWithin(resolvedDir, resolved)) return false;
+    return !isWithin(FILES_DIR, resolved);
+  }
+
   private resolveEntry(input: string, roots: string[], kind?: "file" | "dir"): { real: string; root: string } | undefined {
     for (const root of roots) {
       const loc = path.resolve(root, input);
       try {
         const real = fs.realpathSync(loc);
         if (!isWithin(root, real)) continue;
+        if (this.isHubDataPath(real)) continue;
         const stat = fs.statSync(real);
         if (kind === "file" && !stat.isFile()) continue;
         if (kind === "dir" && !stat.isDirectory()) continue;
@@ -1379,8 +1412,10 @@ export class RoomManager {
       try {
         const realParent = fs.realpathSync(parent);
         if (!isWithin(root, realParent)) continue;
+        if (this.isHubDataPath(realParent)) continue;
         const real = path.join(realParent, path.basename(input));
         if (!isWithin(root, real)) continue;
+        if (this.isHubDataPath(real)) continue;
         return { real, root };
       } catch {
         continue;
@@ -1414,11 +1449,13 @@ export class RoomManager {
           const child = path.join(dir, e.name);
           if (e.isDirectory()) {
             if (shouldSkipFile(e.name)) continue;
+            if (this.isHubDataPath(child)) continue;
             queue.push(child);
           } else if (e.isFile()) {
             try {
               const real = fs.realpathSync(child);
               if (!isWithin(root, real)) continue;
+              if (this.isHubDataPath(real)) continue;
               const tail = path
                 .relative(root, real)
                 .replace(/\\/g, "/")
@@ -1507,6 +1544,7 @@ export class RoomManager {
         try {
           const resolved = fs.realpathSync(loc);
           if (!isWithin(root, resolved)) continue;
+          if (this.isHubDataPath(resolved)) continue;
           const stat = fs.statSync(resolved);
           if (!stat.isFile()) continue;
           return fileResultFromBuf(fs.readFileSync(resolved), resolved);

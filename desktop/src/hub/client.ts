@@ -82,8 +82,11 @@ export class HubClient {
 
   isConnected = false;
   connectionState: ConnectionState = "offline";
+  private options: HubClientOptions;
 
-  constructor(private options: HubClientOptions = {}) {}
+  constructor(options: HubClientOptions = {}) {
+    this.options = options;
+  }
 
   private setConnectionState(state: ConnectionState) {
     if (this.connectionState === state) return;
@@ -132,10 +135,26 @@ export class HubClient {
       return;
     }
     this.ws = ws;
-    ws.onopen = () => this._onOpen();
-    ws.onmessage = (ev) => this._onMessage(ev.data);
-    ws.onclose = (ev) => this._onClose(ev?.code, ev?.reason);
-    ws.onerror = () => this._onFailure("websocket error");
+    let closeHandled = false;
+    const handleClose = (code?: number, reason?: string) => {
+      if (closeHandled || this.ws !== ws) return;
+      closeHandled = true;
+      this._onClose(code, reason);
+    };
+    ws.onopen = () => {
+      if (closeHandled || this.ws !== ws) return;
+      this._onOpen();
+    };
+    ws.onmessage = (ev) => {
+      if (closeHandled || this.ws !== ws) return;
+      this._onMessage(ev.data);
+    };
+    ws.onclose = (ev) => handleClose(ev?.code, ev?.reason);
+    ws.onerror = () => {
+      if (closeHandled || this.ws !== ws) return;
+      this._onFailure("websocket error");
+      handleClose(1006, "websocket error");
+    };
   }
 
   private _onOpen() {
@@ -208,9 +227,7 @@ export class HubClient {
     this._failPending(new Error(msg));
     this.errorListeners.forEach((l) => l(msg));
     this.callbacks?.onFailure(msg);
-    if (!this.ws && !this.closed && this.shouldReconnect) {
-      this._scheduleReconnect();
-    }
+    if (!this.closed && this.shouldReconnect) this._scheduleReconnect();
   }
 
   private _failPending(err: Error) {

@@ -1,5 +1,5 @@
 import { WebSocketServer, WebSocket } from 'ws';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { parse } from 'node:url';
 import { randomBytes } from 'node:crypto';
 
@@ -74,6 +74,21 @@ export function startServer(options: {
 
     // /resolve：客户端只填 wss 根地址 + PUBLIC_TOKEN，后端按 token 反查 hubId 自动补 /hub/<hubId>
     if (parts[0] === 'resolve' && parts.length === 1) {
+      // WebView 跨源请求会先发 OPTIONS 预检；CORS 头必须对所有响应（含 401）都带
+      res.setHeader('Access-Control-Allow-Origin', '*');
+      res.setHeader('Access-Control-Allow-Headers', 'X-Public-Token, Content-Type');
+      res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
+      res.setHeader('Access-Control-Max-Age', '600');
+      if (req.method === 'OPTIONS') {
+        res.statusCode = 204;
+        res.end();
+        return;
+      }
+      if (req.method !== 'GET') {
+        res.statusCode = 405;
+        res.end('Method not allowed');
+        return;
+      }
       const pub = String(req.headers['x-public-token'] || '');
       const match = pub && Array.from(hubs.entries()).find(([, st]) =>
         st.publicToken === pub && st.agent.readyState === WebSocket.OPEN && st.hello);
@@ -85,9 +100,8 @@ export function startServer(options: {
         res.end('Unauthorized');
         return;
       }
-      const proto = String(req.headers['x-forwarded-proto'] || 'https');
       const hostHdr = req.headers.host || 'gateway.example.com';
-      const scheme = proto === 'https' ? 'wss' : 'ws';
+      const scheme = requestScheme(req) === 'https' ? 'wss' : 'ws';
       res.setHeader('Content-Type', 'application/json');
       res.end(JSON.stringify({
         hubId: match[0],
@@ -231,9 +245,8 @@ export function startServer(options: {
       hubs.set(hubId, state);
       console.log(`[gateway] hub registered: ${hubId}`);
 
-      const proto = String(req.headers['x-forwarded-proto'] || 'https');
       const host = req.headers.host || 'gateway.example.com';
-      const scheme = proto === 'https' ? 'wss' : 'ws';
+      const scheme = requestScheme(req) === 'https' ? 'wss' : 'ws';
       const publicUrl = `${scheme}://${host}/hub/${hubId}`;
       ws.send(
         JSON.stringify({
@@ -344,6 +357,13 @@ export function startServer(options: {
     console.log(`[gateway] listening on ${host}:${port}`);
   });
   return httpServer;
+}
+
+/** 公网 scheme：显式 X-Forwarded-Proto 优先（TLS 反代需配置），否则按连接是否加密判定，纯明文 ws 不再误报 wss */
+function requestScheme(req: IncomingMessage): 'http' | 'https' {
+  const fwd = String(req.headers['x-forwarded-proto'] || '').split(',')[0]!.trim().toLowerCase();
+  if (fwd) return fwd === 'https' || fwd === 'wss' ? 'https' : 'http';
+  return (req.socket as { encrypted?: boolean }).encrypted ? 'https' : 'http';
 }
 
 function getBearer(auth?: string): string | undefined {

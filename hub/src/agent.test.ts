@@ -2672,11 +2672,11 @@ describe("AcpAgent integration (in-memory stream)", () => {
     }
   });
 
-  it("capsForType：deepseek 返回证据静态表，未知类型返回 undefined", () => {
+  it("capsForType：deepseek 返回证据静态表（含过程 toolCall 上报），未知类型返回 undefined", () => {
     assert.deepEqual(capsForType("deepseek"), {
       resume: false,
       configOptions: true,
-      toolCall: false,
+      toolCall: true,
       quota: false,
       auth: "apiKeyEnv",
     });

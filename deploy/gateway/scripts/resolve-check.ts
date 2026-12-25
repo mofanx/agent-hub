@@ -29,11 +29,25 @@ await sleep(600);
 
 const resolve = (token: string) => fetch(`${BASE}/resolve`, { headers: { 'X-Public-Token': token } });
 
+// 0. CORS 预检：WebView 跨源带 X-Public-Token 自定义头必须能过 OPTIONS
+const preflight = await fetch(`${BASE}/resolve`, {
+  method: 'OPTIONS',
+  headers: { Origin: 'http://tauri.localhost', 'Access-Control-Request-Method': 'GET', 'Access-Control-Request-Headers': 'x-public-token' },
+});
+check('resolve OPTIONS 预检 204', preflight.status === 204);
+check('resolve 预检带 Access-Control-Allow-Origin', preflight.headers.get('access-control-allow-origin') === '*');
+check('resolve 预检允许 X-Public-Token 头', (preflight.headers.get('access-control-allow-headers') ?? '').toLowerCase().includes('x-public-token'));
+
 // 1. 正确 token → 返回 hubId 与 publicUrl
 const ok = await resolve(PUBLIC_TOKEN);
 const okBody = await ok.json() as { hubId?: string; publicUrl?: string };
 check('resolve 正确 token 返回 hubId', ok.status === 200 && okBody.hubId === HUB_ID);
 check('resolve publicUrl 含 /hub/<hubId>', (okBody.publicUrl ?? '').includes(`/hub/${HUB_ID}`));
+check('resolve GET 响应带 CORS 头', ok.headers.get('access-control-allow-origin') === '*');
+check('明文 ws 部署默认返回 ws://（不误报 wss）', (okBody.publicUrl ?? '').startsWith('ws://'));
+const fwd = await fetch(`${BASE}/resolve`, { headers: { 'X-Public-Token': PUBLIC_TOKEN, 'X-Forwarded-Proto': 'https' } });
+const fwdBody = await fwd.json() as { publicUrl?: string };
+check('反代声明 X-Forwarded-Proto=https 时返回 wss://', (fwdBody.publicUrl ?? '').startsWith('wss://'));
 
 // 2. 错误 token → 401 且不泄漏其他 hub 信息
 const bad = await resolve('wrong-' + 'z'.repeat(45));

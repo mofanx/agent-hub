@@ -7,12 +7,37 @@ export const PLAN_FORMAT_FIX_PROMPT =
 export const SELF_MODE_NOTE =
   "本轮由你直接作答，请直接回复用户消息，不要输出任何 JSON 或模式选择；不要在回复中 @ 其他成员——文本 @ 不会派发任务，如需协作请直接说明诉求。";
 
-/** 工单意图：建/改/停/查目标工单的双语关键词。仅用于决定是否注入起草引导，不参与业务判定。 */
-const MISSION_INTENT =
-  /目标工单|工作目标单|工单|建个目标|记个目标|定个目标|改目标|修改目标|停目标|停止目标|目标进度|目标状态|验收标准|验收|任务契约|mission|acceptance\s*criteria|做出来并验收/i;
+/** 工单意图：动作 + 目标/工单/任务契约或英文 mission/goal 语义，避免裸「验收/工单」误伤普通请求。 */
+const MISSION_ACTION =
+  "(?:建|创建|新建|立|定|制定|设定|设|记|开|改|修改|调整|停|停止|终止|查|查看|更新|跟踪|管理|启动|开始|完成|验收|起草|写|补|加|删|删除)";
+const MISSION_OBJECT = "(?:目标|工单|任务契约|mission|goal)";
+const MISSION_STATE =
+  "(?:进度|状态|管理|启动|停止|创建|验收|草稿|草案|契约)";
+const MISSION_INTENT = new RegExp(
+  [
+    "目标工单|工作目标单|使命工单|目标单",
+    "验收标准",
+    `${MISSION_ACTION}(?:一个|个|一下|份|条)?[^，。！？,.!?\\n]{0,8}${MISSION_OBJECT}`,
+    `${MISSION_OBJECT}(?:的)?[^，。！？,.!?\\n]{0,8}${MISSION_STATE}`,
+    "(?:create|make|set|start|stop|update|track|check|show|add|define|draft|write)\\s+(?:a\\s+|an\\s+|the\\s+)?(?:mission|goal)s?\\b",
+    "(?:mission|goal)\\s+(?:progress|status|draft|acceptance|criteria)\\b",
+    "acceptance\\s*criteria",
+  ].join("|"),
+  "i",
+);
 
 export function missionDraftIntent(text: string): boolean {
   return MISSION_INTENT.test(text);
+}
+
+const MISSION_FOLLOW_UP =
+  /^(?:好的?|好吧|好嘞|可以|行|嗯+|继续|按你说的(?:办|来|做)?|就按(?:你说的|这个|这样|那样)(?:办|来|做)?|就照这个(?:办|来|做)?|照这个来|没问题|ok(?:ay)?|sure|go ahead|do it|yes|yep)[\s\S]{0,40}$/i;
+
+/** 多轮追问：上一轮已在谈工单，本轮是简短确认/继续（不含关键词）时仍保留起草引导 */
+export function missionDraftFollowUp(text: string, previousText?: string): boolean {
+  if (!previousText || !missionDraftIntent(previousText)) return false;
+  const t = text.trim();
+  return t.length > 0 && t.length <= 60 && MISSION_FOLLOW_UP.test(t);
 }
 
 /** 成员列表渲染：排除 conductor，"name (id: sessionId)" 顿号连接 */

@@ -50,16 +50,39 @@ type GatewayAnnounce = { publicUrl: string; publicToken: string };
 /** gateway agent 上报的公网接入点（内存态，按 publicUrl 去重；重启由 agent 重连后重新上报） */
 const gatewayInfos = new Map<string, GatewayAnnounce>();
 
+function gatewayHubId(publicUrl: string): string | undefined {
+  try {
+    const parts = new URL(publicUrl).pathname.split("/").filter(Boolean);
+    return parts[0] === "hub" ? parts[1] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export function setGatewayInfo(a: GatewayAnnounce): void {
+  // 重新插入使最新上报排在末尾，listGatewayInfos 逆序返回即最新优先
+  gatewayInfos.delete(a.publicUrl);
   gatewayInfos.set(a.publicUrl, a);
 }
 
+/** 最新上报的公网接入点优先，旧单值兼容字段不再固定指向最早注册的死地址 */
 export function getGatewayInfo(): GatewayAnnounce | undefined {
-  return [...gatewayInfos.values()][0];
+  return listGatewayInfos()[0];
 }
 
 export function listGatewayInfos(): GatewayAnnounce[] {
-  return [...gatewayInfos.values()];
+  return [...gatewayInfos.values()].reverse();
+}
+
+export function removeGatewayInfoByUrl(publicUrl: string): void {
+  gatewayInfos.delete(publicUrl);
+}
+
+export function removeGatewayInfoByHubId(hubId: string): void {
+  if (!hubId) return;
+  for (const url of [...gatewayInfos.keys()]) {
+    if (gatewayHubId(url) === hubId) gatewayInfos.delete(url);
+  }
 }
 
 /**

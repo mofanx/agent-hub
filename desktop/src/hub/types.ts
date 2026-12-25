@@ -474,6 +474,8 @@ export type ChatItem =
       connectionId?: string;
       turnStartAt?: number;
       turnEndAt?: number;
+      /** 过程明细在 session history 的实际落库上界（append 时刻） */
+      historyEndAt?: number;
       steps: number;
       taskId?: string;
       status: string;

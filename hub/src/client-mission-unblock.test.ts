@@ -135,6 +135,9 @@ test("cwd 一致性：本地 agent 进程按 connection.cwd 派生目录，会�
   // 忽略 session/new.cwd 的后端：会话 cwd 与进程 cwd 不同时注入一句工作目录事实
   assert.match(indexSrc, /Session working directory/);
   assert.match(indexSrc, /cwdFact/);
+  // 仅对忽略 session cwd 的后端（codebuddy）注入，且进程 cwd 按真实 spawn 优先级计算
+  assert.ok(indexSrc.includes('const ignoresSessionCwd = agentType === "codebuddy"'));
+  assert.ok(indexSrc.includes("const agentCwd = connection?.cwd ?? AGENT_DEFS[agentType]?.cwd ?? process.cwd()"));
 });
 
 test("gateway 多实例：单元名按 (hubId, gatewayKey) 派生，down 按前缀批量停，gateways 列表集中", () => {
@@ -188,8 +191,11 @@ test("Hub 侧 gateway 配置：RPC 增删 + meta 持久化 + 广播/单点下发
   assert.match(index, /case "gateway.config.list"/);
   assert.match(index, /publishGatewayConfigs\(\)/);
   assert.match(index, /send\(ws, \{ method: GATEWAY_CONFIG_EVENT/, "新连接单点下发");
+  assert.match(index, /publicGatewayConfigs\(gatewayConfigs\)/, "广播/下发剥离 gatewayToken");
+  assert.ok(!index.includes("params: { gateways: gatewayConfigs }"), "不得原样广播含 gatewayToken 的完整配置");
   assert.match(cfg, /GATEWAY_CONFIG_META_KEY/);
-  assert.match(sub, /"gateway.config"/, "global 白名单放行");
+  assert.match(cfg, /publicGatewayConfigs/);
+  assert.match(sub, /"gateway\.config"/, "global 白名单放行");
 });
 
 test("agent 组：按 gateway.config 自持多实例，客户端加完自动应用", () => {
@@ -211,7 +217,7 @@ test("客户端 Gateway 服务配置：配置界面调 gateway.register，返回
   assert.ok(dtStore.includes('"gateway.register"'), "Desktop 调 gateway.register");
   assert.ok(dtStore.includes("registerGateway"), "Desktop store 动作");
   assert.ok(dtScreen.includes("GatewayConfigCard"), "Desktop 配置界面");
-  assert.ok(dtScreen.includes("saveProfileAndConnect(r.publicUrl"), "返回的一对落成档案");
+  assert.ok(dtScreen.includes("store.upsertProfile(r.publicUrl") && dtScreen.includes("store.connect(r.publicUrl"), "返回的一对落档案并连接");
 });
 
 test("慢客户端缓冲积压：软上限内停止灌入，2x 时 terminate 回收（不拖慢全局 RPC）", () => {
@@ -219,6 +225,9 @@ test("慢客户端缓冲积压：软上限内停止灌入，2x 时 terminate 回
   assert.ok(src.includes("bufferStall") && src.includes("terminating stuck client"), "缓冲停滞检测 terminate");
   assert.match(src, /response buffer stalled; terminating stuck client/);
   assert.ok(src.includes("dropping ${event.method}"), "软上限内停止灌入其它事件");
+  assert.ok(src.includes("BUFFER_CRITICAL_METHODS"), "关键状态事件白名单保留");
+  assert.ok(src.includes("BUFFER_PROGRESS_BYTES"), "低水位进展判定");
+  assert.ok(src.includes("idle buffer stalled; terminating stuck client"), "空闲积压连接周期巡检回收");
   assert.doesNotMatch(src, /WS_BUFFER_LIMIT \* 4/, "旧 4x=32MB 永不到达阈值应移除");
 });
 
@@ -245,6 +254,8 @@ test("gateway.register：Hub 侧用部署凭证注册、返回独立地址/token
   assert.match(index, /case "gateway.register"/);
   assert.match(index, /function registerGateway/);
   assert.ok(index.includes("Authorization: `Bearer ${gatewayToken}`"), "注册走 Bearer Header");
+  assert.ok(index.includes('if (!SAFE_URL.test(url)) throw new Error("invalid gateway url")'), "握手前校验 gateway url");
+  assert.ok(index.includes('if (!SAFE_TOKEN.test(gatewayToken)) throw new Error("invalid gateway token")'), "握手前校验 gateway token");
   assert.match(index, /return \{ publicUrl: reg.publicUrl, publicToken: reg.publicToken \}/, "只回显独立一对");
   assert.ok(connect.includes("listGatewayInfos()"), "接入点多值");
   assert.ok(connect.includes("gateways: gwUris"), "下发多个接入码");
@@ -256,7 +267,9 @@ test("agent 组按配置项各自凭证派生，去掉共用 fallback", () => {
   assert.ok(group.includes("hubId: entry.hubId"), "用配置项自己的 hubId");
   assert.ok(group.includes("gatewayToken: entry.gatewayToken"), "用配置项自己的 gatewayToken");
   assert.ok(group.includes("publicToken: entry.publicToken"), "用配置项自己的 publicToken");
-  assert.ok(group.includes("if (!gatewayToken || !hubId || !publicToken) continue"), "旧形态无凭证则跳过");
+  assert.ok(group.includes("if (!gatewayToken || !hubId) continue"), "旧形态无凭证则跳过（publicToken 可回落自动生成）");
+  assert.ok(group.includes("isolateFatal: true"), "组模式单实例 FATAL 不退出整个组");
+  assert.ok(group.includes("readPrivateConfigs"), "部署层凭证从本机私有配置读取");
   assert.doesNotMatch(group, /fallbackToken/, "不再有共用凭证 fallback");
 });
 
@@ -267,7 +280,7 @@ test("双端 Gateway 服务配置界面：两字段 + 返回一对独立凭证�
   const andScreen = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/SettingsScreen.kt", import.meta.url), "utf8");
   const andStrings = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/Strings.kt", import.meta.url), "utf8");
   assert.ok(dtScreen.includes("GatewayConfigCard") && dtScreen.includes("S.gwServiceUrl") && dtScreen.includes("S.gwServiceToken"));
-  assert.ok(dtScreen.includes("saveProfileAndConnect(r.publicUrl"), "Desktop 返回一对落档案");
+  assert.ok(dtScreen.includes("store.upsertProfile(r.publicUrl") && dtScreen.includes("store.connect(r.publicUrl"), "Desktop 返回一对落档案并连接");
   assert.ok(vm.includes('hubCall("gateway.register"'), "Android 调 gateway.register");
   assert.ok(vm.includes("upsertProfile(null"), "Android 落档案");
   assert.ok(andScreen.includes("GatewayConfigCard") && andScreen.includes("S.gwServiceUrl") && andScreen.includes("S.gwServiceToken"));
@@ -277,10 +290,10 @@ test("双端 Gateway 服务配置界面：两字段 + 返回一对独立凭证�
   }
 });
 
-test("agent 组离线兜底：up --to 老单元补齐注册结果、空配置不覆盖兜底实例", () => {
+test("agent 组离线兜底：up --to 缺省 PUBLIC_TOKEN 仍可启动、空配置仅在 configured 时停止", () => {
   const group = readFileSync(new URL("../../deploy/gateway/src/agent-group.ts", import.meta.url), "utf8");
-  assert.ok(group.includes("opts.to\n    ? (opts.publicToken"), "`up --to` 单 gateway 兼容补齐");
-  assert.ok(group.includes("hubId: opts.hubId, publicToken: opts.publicToken"), "兜底用自身凭证");
-  assert.ok(group.includes("if (target.size > 0) apply(target)"), "空配置不覆盖离线兜底");
-  assert.ok((group.match(/if \(target.size > 0\) apply\(target\)/g) ?? []).length >= 2, "广播与查询响应都要守住");
+  assert.ok(group.includes("const initialRaw = opts.to"), "`up --to` 单 gateway 兼容补齐");
+  assert.ok(group.includes("hubId: opts.hubId, publicToken: opts.publicToken ?? ''"), "兜底缺省 publicToken 由 startAgent 生成持久化");
+  assert.ok(group.includes("apply(target, configured)"), "按 configured 语义处理空列表");
+  assert.ok(group.includes("priv.configured"), "私有配置携带 configured 标记");
 });

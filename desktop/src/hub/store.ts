@@ -320,6 +320,7 @@ interface Actions {
   syncBusyIdsFromList(list: SessionInfo[], request: number): void;
   syncBusyIds(): Promise<void>;
   handleSlashCommand(text: string): boolean;
+  upsertProfile(address: string, token: string, name?: string, publicToken?: string): void;
   saveProfileAndConnect(address: string, token: string, name?: string, publicToken?: string): void;
   restoreCurrentScreen(): Promise<void>;
   refreshFlow(roomId: string): Promise<void>;
@@ -683,6 +684,16 @@ export const useHubStore = create<State & Actions>((set, get) => {
     } catch {}
   };
 
+  const upsertProfileRecord = (address: string, token: string, name?: string, publicToken?: string): ConnProfile => {
+    const derived = address.replace(/^wss?:\/\//, "").split(/[\/\?:]/)[0];
+    const profileName = name?.trim() || derived;
+    const profile: ConnProfile = { name: profileName, address, token, ...(publicToken ? { publicToken } : {}) };
+    const profiles = [...get().profiles.filter((p) => p.address !== address), profile];
+    set({ profiles });
+    persist();
+    return profile;
+  };
+
   const MAX_HISTORY_CACHE = 20;
 
   const historyCacheKey = (scope: "session" | "room", id: string) => `${scope}:${id}`;
@@ -874,6 +885,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       connectionId: typeof m.connectionId === "string" ? m.connectionId : undefined,
       turnStartAt: typeof m.turnStartAt === "number" ? m.turnStartAt : undefined,
       turnEndAt: typeof m.turnEndAt === "number" ? m.turnEndAt : undefined,
+      historyEndAt: typeof m.historyEndAt === "number" ? m.historyEndAt : undefined,
       steps: Array.isArray(m.steps)
         ? m.steps.length
         : typeof m.steps === "number"
@@ -3274,6 +3286,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
 
     connect: async (address: string, token: string, name?: string, publicToken?: string) => {
       get().disconnect();
+      const epoch = ++connectionEpoch;
       restoreProfileRuntime(address, token);
       deliveryProfile = { address, token };
       set({ connecting: true, connectError: null, connectionState: "connecting" });
@@ -3281,6 +3294,7 @@ export const useHubStore = create<State & Actions>((set, get) => {
       // gateway 模式：URL 不拼 HUB_TOKEN（token 走 X-Public-Token Header）；
       // 且用户只填 wss 根地址时先 /resolve 反查 hubId 自动补 /hub/<hubId>
       const effectiveAddress = gateway ? await resolveGateway(address, publicToken!) : address;
+      if (epoch !== connectionEpoch) return;
       const url = buildWsUrl(effectiveAddress, gateway ? "" : token);
 
       const client = new HubClient({
@@ -3334,15 +3348,15 @@ export const useHubStore = create<State & Actions>((set, get) => {
         url,
         async () => {
           if (get().client !== client) return;
-          const epoch = ++connectionEpoch;
+          const openEpoch = ++connectionEpoch;
           set({ connecting: false, connectError: null, deliveryReady: false, agentStatus: stringsFor(get().lang).connected });
           try {
             await get().reconnectRecovery();
-            if (get().client === client && epoch === connectionEpoch) {
+            if (get().client === client && openEpoch === connectionEpoch) {
               get().saveProfileAndConnect(address, token, name, publicToken);
             }
           } catch {
-            if (get().client === client && epoch === connectionEpoch) {
+            if (get().client === client && openEpoch === connectionEpoch) {
               set({ connectError: stringsFor(get().lang).recoveryFailed, deliveryReady: false, linkDown: false });
             }
           }
@@ -5347,16 +5361,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
       set({ newCounts: next, seenCache: seenMap });
     },
 
+    upsertProfile: (address: string, token: string, name?: string, publicToken?: string) => {
+      upsertProfileRecord(address, token, name, publicToken);
+    },
+
     saveProfileAndConnect: (address: string, token: string, name?: string, publicToken?: string) => {
-      const derived = address
-        .replace(/^wss?:\/\//, "")
-      .split(/[\/\?:]/)[0];
-      const profileName = name?.trim() || derived;
-      let profiles = get().profiles.filter((p) => p.address !== address);
-      const profile: ConnProfile = { name: profileName, address, token, ...(publicToken ? { publicToken } : {}) };
-      profiles = [...profiles, profile];
-      set({ profiles, currentProfile: profile, drawerOpen: false });
-      persist();
+      const profile = upsertProfileRecord(address, token, name, publicToken);
+      set({ currentProfile: profile, drawerOpen: false });
       saveLastProfile(address, token).catch(() => {});
       if (!get().currentRoom && !get().currentSession) set({ screen: "sessions" });
     },

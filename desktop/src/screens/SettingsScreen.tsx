@@ -322,8 +322,9 @@ function GatewayConfigCard() {
     const r = await store.registerGateway(url.trim(), token.trim());
     setBusy(false);
     if (!r) { setStatus("fail"); return; }
-    // 配置返回的一对独立地址/token 落成当前 Hub 的新接入档案；之后档案列表点一下即切换
-    store.saveProfileAndConnect(r.publicUrl, "", undefined, r.publicToken);
+    // 先落成新档案再连接；currentProfile 由连接成功后的持久化更新，避免与 live client 错位
+    store.upsertProfile(r.publicUrl, "", undefined, r.publicToken);
+    void store.connect(r.publicUrl, "", undefined, r.publicToken);
     setStatus("ok");
     setToken("");
   };

@@ -6,6 +6,9 @@ import {
   buildConnectUri,
   getGatewayInfo,
   lanIps,
+  listGatewayInfos,
+  removeGatewayInfoByHubId,
+  removeGatewayInfoByUrl,
   setGatewayInfo,
   validateGatewayAnnounce,
   workerJoinCommand,
@@ -69,6 +72,22 @@ test("validateGatewayAnnounce: 合法通过，非法拒绝", () => {
 test("setGatewayInfo/getGatewayInfo 存取", () => {
   setGatewayInfo({ publicUrl: "wss://g/hub/h", publicToken: "pub-0123456789abcdef0123456789abcdef" });
   assert.equal(getGatewayInfo()?.publicUrl, "wss://g/hub/h");
+});
+
+test("gatewayInfos: 最新上报优先，按 hubId/URL 清理死地址", () => {
+  const tok = "pub-0123456789abcdef0123456789abcdef";
+  const h1 = "hub-aaaaaaaaaaaaaaaaaaaaaaaa";
+  const h2 = "hub-bbbbbbbbbbbbbbbbbbbbbbbb";
+  const u1 = `wss://gw.example.com/hub/${h1}`;
+  const u2 = `wss://gw.example.com/hub/${h2}`;
+  setGatewayInfo({ publicUrl: u1, publicToken: tok });
+  setGatewayInfo({ publicUrl: u2, publicToken: tok });
+  assert.equal(getGatewayInfo()?.publicUrl, u2, "旧单值字段应指向最新地址而非最早注册地址");
+  assert.equal(listGatewayInfos()[0]!.publicUrl, u2, "列表最新优先");
+  removeGatewayInfoByHubId(h1);
+  assert.ok(!listGatewayInfos().some((g) => g.publicUrl === u1));
+  removeGatewayInfoByUrl(u2);
+  assert.ok(!listGatewayInfos().some((g) => g.publicUrl === u2));
 });
 
 test("buildConnectInfo: relayed 连接拿不到 HUB_TOKEN 与 LAN 卡，本机直连不受影响", () => {

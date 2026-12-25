@@ -257,6 +257,32 @@ describe("process history persistence", () => {
     }
   });
 
+  it("过程卡 historyEndAt 记录 flush 落库上界，补齐 turnEndAt 早于落库时刻的钻取窗口", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-store-"));
+    const store = new Store(dir);
+    try {
+      const buf = [
+        { at: 100, kind: "thought" as const, author: "bot", text: "想" },
+        { at: 200, kind: "tool" as const, author: "bot", text: "工具" },
+      ];
+      // 与 index.ts flushTurnProcess 一致：明细按 flush 时刻统一落库
+      const flushAt = 300;
+      for (const item of buf) {
+        store.append("session", "s1", { at: flushAt, kind: item.kind, author: item.author, text: item.text });
+      }
+      const meta = buildProcessMeta("room1", "s1", buf, "t1", "done", undefined, undefined, undefined, flushAt);
+      assert.equal(meta.turnEndAt, 200, "事件时序锚点保留");
+      assert.equal(meta.historyEndAt, 300, "明细实际落库上界写入 meta");
+      const oldWindow = store.readBefore("session", "s1", meta.turnEndAt + 1, 200);
+      assert.equal(oldWindow.length, 0, "仅用 turnEndAt 窗口会漏掉 flush 时刻落库的明细");
+      const fixedWindow = store.readBefore("session", "s1", meta.historyEndAt! + 1, 200);
+      assert.deepEqual(fixedWindow.map((e) => e.kind), ["thought", "tool"], "historyEndAt 窗口可取回全部过程明细");
+    } finally {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("readAfter 返回下界（含）之后的条目，用于任务时间窗钻取", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "hub-store-"));
     const store = new Store(dir);

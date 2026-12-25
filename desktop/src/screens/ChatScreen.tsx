@@ -2907,11 +2907,14 @@ function ProcessCard({
     setExpanded(next);
     if (!next || isDispatch || isCompaction || items !== null || loading || toolCallUnsupported) return;
     setLoading(true);
+    // 过程明细按 flush 时刻统一落库，turnEndAt 是最后事件时刻（可能早于落库时刻）；
+    // 旧卡无 historyEndAt 时以卡自身 at 兜底，避免上行窗口把全部明细过滤掉
+    const endAt = Math.max(item.turnEndAt ?? 0, item.historyEndAt ?? 0, item.at ?? 0);
     setItems(
       await store.fetchProcessItems(item.sessionId, {
         running,
         from: item.turnStartAt,
-        to: item.turnEndAt,
+        to: endAt || item.turnEndAt,
       }),
     );
     setLoading(false);

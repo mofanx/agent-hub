@@ -253,6 +253,7 @@ sealed class ChatItem {
         val steps: List<ProcessStep>,
         val turnStartAt: Long,
         val turnEndAt: Long,
+        val historyEndAt: Long = 0L,
         val cardType: String = "",
         val dispatchCount: Int = 0,
         val dispatchTasks: List<DispatchTask> = emptyList(),
@@ -837,7 +838,7 @@ fun migrateAddress(address: String, port: String): String {
     return "$address:$port"
 }
 
-fun buildWsUrl(address: String, token: String, publicToken: String = ""): String {
+suspend fun buildWsUrl(address: String, token: String, publicToken: String = ""): String {
     if (address.startsWith("ws://") || address.startsWith("wss://")) {
         if (address.contains("/hub/")) return address
         // gateway 模式：只填了 wss 根地址 + token，由 /resolve 反查 hubId 自动补 /hub/<hubId>
@@ -882,6 +883,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private var hub = HubClient(viewModelScope) { stringsFor(lang) }
     private val prefs = app.getSharedPreferences("agent-hub", Context.MODE_PRIVATE)
     private var profileEpoch = 0
+    private var connectResolveJob: Job? = null
     private var connectionWanted = false
     private var networkMonitor: NetworkReconnectMonitor? = null
     private var recoveryJob: Job? = null
@@ -2451,52 +2453,56 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         hubBadges.remove(address)
-        val url = buildWsUrl(address, token, publicToken)
-        client.connect(url, publicToken,
-            onOpen = {
-                PerfTrace.mark("ws.open", "addr=$address")
-                if (epoch == profileEpoch && connectionWanted) {
-                    connectionState = client.state
-                    val generation = ++missionConnectionGeneration
-                    collectActiveEvents(client, epoch, generation)
-                    connecting = false
-                    connectError = null
-                    saveProfile(address, token, publicToken, name)
-                    startHubService()
-                    agentStatus = "connected"
-                    viewModelScope.launch {
-                        hubLocalOnly = runCatching {
-                            hubCall("hub.connectInfo")["localOnly"]?.jsonPrimitive?.booleanOrNull == true
-                        }.getOrDefault(false)
-                    }
-                    if (!openedOnce) screen = Screen.Sessions
-                    openedOnce = true
-                    subscribeScope()
-                    startDeliveryRecovery(epoch, generation, fastPath = fastPath && !linkDegraded,
-                        onLinkDegraded = { linkDegraded = true })
-                }
-            },
-            onFailure = { msg ->
-                if (epoch == profileEpoch) {
-                    connecting = false
-                    connectError = msg
-                    if (hub.state.terminal) {
-                        connectionWanted = false
-                        agentStatus = "offline"
-                        val reason = when (hub.state) {
-                            HubConnectionState.AuthFailed -> "auth"
-                            HubConnectionState.PolicyRejected -> "policy"
-                            else -> "invalid_config"
+        connectResolveJob?.cancel()
+        connectResolveJob = viewModelScope.launch {
+            val url = buildWsUrl(address, token, publicToken)
+            if (epoch != profileEpoch || !connectionWanted || hub !== client) return@launch
+            client.connect(url, publicToken,
+                onOpen = {
+                    PerfTrace.mark("ws.open", "addr=$address")
+                    if (epoch == profileEpoch && connectionWanted) {
+                        connectionState = client.state
+                        val generation = ++missionConnectionGeneration
+                        collectActiveEvents(client, epoch, generation)
+                        connecting = false
+                        connectError = null
+                        saveProfile(address, token, publicToken, name)
+                        startHubService()
+                        agentStatus = "connected"
+                        viewModelScope.launch {
+                            hubLocalOnly = runCatching {
+                                hubCall("hub.connectInfo")["localOnly"]?.jsonPrimitive?.booleanOrNull == true
+                            }.getOrDefault(false)
                         }
-                        prefs.edit().apply {
-                            if (savedHubConnection(getApplication()) == profile) remove("last").remove("last_v2")
-                            putString("background_stop_reason", reason)
-                        }.apply()
-                        getApplication<Application>().stopService(Intent(getApplication(), HubService::class.java))
-                        refreshBackgroundStatus()
-                    } else agentStatus = "reconnecting"
-                }
-            })
+                        if (!openedOnce) screen = Screen.Sessions
+                        openedOnce = true
+                        subscribeScope()
+                        startDeliveryRecovery(epoch, generation, fastPath = fastPath && !linkDegraded,
+                            onLinkDegraded = { linkDegraded = true })
+                    }
+                },
+                onFailure = { msg ->
+                    if (epoch == profileEpoch) {
+                        connecting = false
+                        connectError = msg
+                        if (hub.state.terminal) {
+                            connectionWanted = false
+                            agentStatus = "offline"
+                            val reason = when (hub.state) {
+                                HubConnectionState.AuthFailed -> "auth"
+                                HubConnectionState.PolicyRejected -> "policy"
+                                else -> "invalid_config"
+                            }
+                            prefs.edit().apply {
+                                if (savedHubConnection(getApplication()) == profile) remove("last").remove("last_v2")
+                                putString("background_stop_reason", reason)
+                            }.apply()
+                            getApplication<Application>().stopService(Intent(getApplication(), HubService::class.java))
+                            refreshBackgroundStatus()
+                        } else agentStatus = "reconnecting"
+                    }
+                })
+        }
     }
 
     private fun currentConnection(epoch: Int, generation: Int) =
@@ -3167,6 +3173,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         missionConnectionGeneration++
         connectionWanted = false
         recoveryJob?.cancel()
+        connectResolveJob?.cancel()
+        connectResolveJob = null
         eventJob?.cancel()
         eventJob = null
         if (disconnectHub) hub.disconnect()
@@ -5753,6 +5761,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             } ?: emptyList(),
             turnStartAt = data["turnStartAt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
             turnEndAt = data["turnEndAt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
+            historyEndAt = data["historyEndAt"]?.jsonPrimitive?.contentOrNull?.toLongOrNull() ?: 0L,
             cardType = data["type"]?.jsonPrimitive?.contentOrNull
                 ?: data["card"]?.jsonPrimitive?.contentOrNull ?: "",
             dispatchTasks = (data["tasks"] as? JsonArray)?.mapNotNull { t ->
@@ -6050,7 +6059,8 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch {
             try {
                 val running = item.turnEndAt <= 0L || item.status == "running"
-                processItems[key] = fetchProcessItems(item.sessionId, item.turnStartAt, item.turnEndAt, running)
+                val endAt = maxOf(item.turnEndAt, item.historyEndAt, item.at)
+                processItems[key] = fetchProcessItems(item.sessionId, item.turnStartAt, endAt, running)
             } catch (e: Exception) {
                 processErrors[key] = e.message ?: "error"
             } finally {

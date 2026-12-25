@@ -310,6 +310,8 @@ describe("room", () => {
     assert.ok(!rooms.missionDraftGuidanceFor("s1", "帮我建个目标工单").includes("目标工单起草"), "已绑活跃工单会话应整体摘除引导");
     assert.ok(rooms.missionDraftGuidanceFor("s2", "帮我建个目标工单").includes("目标工单起草"), "未绑定会话保留引导");
     assert.equal(rooms.missionDraftGuidanceFor("s2", "你是谁？"), "", "无工单意图不注入引导");
+    assert.ok(rooms.missionDraftGuidanceFor("s2", "好的就按你说的", "帮我建个目标工单").includes("目标工单起草"), "上一轮工单意图 + 本轮确认保留引导");
+    assert.equal(rooms.missionDraftGuidanceFor("s2", "好的就按你说的"), "", "无上文或非确认不误注入");
   });
 
   it("buildPrompt 按 dependsOn 只注入上游 task 的 artifact", () => {
@@ -514,6 +516,28 @@ describe("room", () => {
     const rooms = new RoomManager();
     const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }]);
     assert.throws(() => rooms.sendFile(room.roomId, "/etc/passwd"), /outside project root/);
+  });
+
+  it("房间/会话文件接口拒绝读取 Hub 数据目录（hub.db 与 gateway 私有凭证）", () => {
+    const dataDir = fs.mkdtempSync(path.join(PROJECT_ROOT, "hub", ".room-deny-"));
+    const store = new Store(dataDir);
+    try {
+      const priv = path.join(dataDir, "gateway-configs.private.json");
+      fs.writeFileSync(priv, JSON.stringify({ gateways: [{ gatewayToken: "secret-token-value" }] }));
+      const rel = path.relative(PROJECT_ROOT, priv).split(path.sep).join("/");
+      const rooms = new RoomManager();
+      rooms.setStore(store);
+      rooms.setCwdResolver(() => PROJECT_ROOT);
+      const room = rooms.create("team", [{ sessionId: "s1", name: "a1" }]);
+      assert.throws(() => rooms.getFile(room.roomId, rel), /file not found/);
+      assert.throws(() => rooms.sendFile(room.roomId, rel, "s1"), /outside project root/);
+      assert.throws(() => rooms.sessionGetFile("s1", rel), /file not found/);
+      assert.ok(!rooms.buildPrompt(room.roomId, `看看 #${rel}`, "s1").includes("secret-token-value"));
+      assert.ok(rooms.buildPrompt(room.roomId, `看看 #${rel}`, "s1").includes("未找到文件或文件夹"));
+    } finally {
+      store.close();
+      fs.rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it("getFile 可以通过工作区根目录或 session cwd 解析文件", () => {

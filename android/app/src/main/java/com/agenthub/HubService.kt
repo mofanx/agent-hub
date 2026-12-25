@@ -79,6 +79,10 @@ class HubService : Service() {
     private var isDestroyed = false
     private var activeProfile: Triple<String, String, String>? = null
     private var connectionGeneration = 0
+    private var connectJob: Job? = null
+    private var connectProfile: Triple<String, String, String>? = null
+    private var reconcileJob: Job? = null
+    private var reconcileGen = 0
     private var networkMonitor: NetworkReconnectMonitor? = null
     private var networkMonitoringAvailable = true
     private lateinit var attentionLedger: AttentionLedger
@@ -176,6 +180,11 @@ class HubService : Service() {
     private fun stopConnection(reason: String? = null, forgetProfile: Boolean = false) {
         if (isDestroyed) return
         isDestroyed = true
+        connectJob?.cancel()
+        connectJob = null
+        connectProfile = null
+        reconcileJob?.cancel()
+        reconcileJob = null
         runningStatus.value = false
         if (::linkManager.isInitialized) linkManager.closeAll()
         hubBadgesFlow.value = emptyMap()
@@ -268,6 +277,9 @@ class HubService : Service() {
         if (activeProfile != profile) {
             hub?.disconnect()
             hub = null
+            connectJob?.cancel()
+            connectJob = null
+            connectProfile = null
             attentionLedger.cancelVisible()
             attentionReady = false
             attentionFlows.clear()
@@ -279,21 +291,43 @@ class HubService : Service() {
             activeProfile = profile
             noteActiveProfile(profile.first)
         }
-        reconcileLinks()
+        reconcileLinksAsync()
         hub?.let {
             if (!it.isConnected) it.kickReconnect()
             return
         }
-        connect(profile)
+        if (connectJob?.isActive == true && connectProfile == profile) return
+        connectJob?.cancel()
+        connectProfile = profile
+        connectJob = scope.launch { connect(profile) }
     }
 
-    /** 多 hub 后台链路对账：非活跃 profile 按 MRU 各挂一条 global 层链路（上限见 HubLinkManager） */
-    private fun reconcileLinks() {
+    private fun reconcileLinksAsync() {
+        reconcileJob?.cancel()
+        reconcileJob = scope.launch { reconcileLinks() }
+    }
+
+    /** 多 hub 后台链路对账：非活跃 profile 按 MRU 各挂一条 global 层链路（上限见 HubLinkManager）；
+     *  网关 profile 的 /resolve 并发预解析，避免多档案串行阻塞。 */
+    private suspend fun reconcileLinks() {
         if (!::linkManager.isInitialized) return
-        val targets = savedProfiles(this).mapNotNull { p ->
-            val url = try { buildWsUrl(p.address, p.token, p.publicToken) } catch (_: Exception) { return@mapNotNull null }
-            LinkTarget(p.address, url, p.publicToken, deliveryOriginFor(p.address, p.token, p.publicToken))
+        val gen = ++reconcileGen
+        val profiles = savedProfiles(this@HubService)
+        val targets = coroutineScope {
+            profiles.map { p ->
+                async {
+                    val url = try {
+                        buildWsUrl(p.address, p.token, p.publicToken)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        return@async null
+                    }
+                    LinkTarget(p.address, url, p.publicToken, deliveryOriginFor(p.address, p.token, p.publicToken))
+                }
+            }.awaitAll().filterNotNull()
         }
+        if (isDestroyed || gen != reconcileGen) return
         linkManager.reconcile(targets, activeProfile?.first, loadLinkMru())
         publishHubBadges()
     }
@@ -314,12 +348,17 @@ class HubService : Service() {
         android.util.Log.i("agenthub", "linkBadges ${map.entries.joinToString { "${it.key}:${it.value.targets.size}@${it.value.connected}" }}")
     }
 
-    private fun connect(profile: Triple<String, String, String>) {
+    private suspend fun connect(profile: Triple<String, String, String>) {
         val (address, token, publicToken) = profile
-        val url = try { buildWsUrl(address, token, publicToken) } catch (_: Exception) {
-            stopConnection("invalid_config", forgetProfile = true)
+        val url = try {
+            buildWsUrl(address, token, publicToken)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            if (!isDestroyed && activeProfile == profile) stopConnection("invalid_config", forgetProfile = true)
             return
         }
+        if (isDestroyed || activeProfile != profile || hub != null) return
         if (wakeLock?.isHeld != true) {
             wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "AgentHub:HubService").apply {
                 setReferenceCounted(false)

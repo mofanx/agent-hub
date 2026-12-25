@@ -4,6 +4,7 @@ import {
   PLAN_FORMAT_FIX_PROMPT,
   SELF_MODE_NOTE,
   missionDraftIntent,
+  missionDraftFollowUp,
   autoDecisionPrompt,
   autoHistorySection,
   conductorMemberList,
@@ -331,11 +332,19 @@ describe("prompts 模板集中化", () => {
   });
 
   it("missionDraftIntent: 工单语义命中，普通闲聊与通用任务不命中", () => {
-    for (const t of ["帮我建个目标工单", "记个工单", "改目标", "停目标", "目标进度怎么样", "验收标准是什么", "create a mission", "acceptance criteria"]) {
+    for (const t of ["帮我建个目标工单", "记个工单", "改目标", "停目标", "目标进度怎么样", "验收标准是什么", "create a mission", "create a goal", "定一个目标", "定一个目标并跟踪进度", "acceptance criteria"]) {
       assert.equal(missionDraftIntent(t), true, t);
     }
-    for (const t of ["你是谁？", "你好", "继续", "请评估", "帮我把 X 做出来", "解释一下这段代码"]) {
+    for (const t of ["你是谁？", "你好", "继续", "请评估", "帮我把 X 做出来", "解释一下这段代码", "帮我写个验收测试", "生成验收测试报告", "解释一下任务契约"]) {
       assert.equal(missionDraftIntent(t), false, t);
     }
+  });
+
+  it("missionDraftFollowUp: 多轮确认仅在上一轮有工单意图时保留引导", () => {
+    assert.equal(missionDraftFollowUp("好的就按你说的", "帮我建个目标工单"), true);
+    assert.equal(missionDraftFollowUp("继续", "说明一下这个工单的验收标准"), true);
+    assert.equal(missionDraftFollowUp("好的就按你说的", "你是谁？"), false);
+    assert.equal(missionDraftFollowUp("帮我写个验收测试", "帮我建个目标工单"), false);
+    assert.equal(missionDraftFollowUp("继续", undefined), false);
   });
 });

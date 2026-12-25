@@ -64,6 +64,8 @@ function printHelp() {
   LOCAL_HUB_URL      本地 Hub 地址（默认 ws://127.0.0.1:8787）
   MAX_CLIENTS        每个 hubId 最大公网并发数（默认 5）
   PUBLIC_TOKEN       指定公网客户端 token（up 用；未指定时自动生成并持久化到 agent-<hubId>.token）
+  HUB_DATA_DIR       Hub 数据目录（用于探测 gateway-configs.private.json）
+  HUB_GATEWAY_CONFIG_FILE  显式指定 Hub 私有 gateway 配置文件路径（同机部署默认自动探测）
 `);
 }
 
