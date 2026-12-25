@@ -18,7 +18,14 @@ interface Strings {
     val gwServiceTokenPlaceholder: String
     val gwConfigApply: String
     val gwConfigOk: String
+    val gwConfigOkReused: String
+    val gwConfigOkNew: String
     val gwConfigFail: String
+    val gwModeLabel: String
+    val gwModeReuse: String
+    val gwModeNew: String
+    val gwModeReuseDesc: String
+    val gwModeNewDesc: String
     val connect: String
     val searchHistory: String
     val searchConversations: String
@@ -763,7 +770,14 @@ object ZhStrings : Strings {
     override val gwServiceTokenPlaceholder = "GATEWAY_TOKEN"
     override val gwConfigApply = "获取并保存连接"
     override val gwConfigOk = "已获取独立地址与 Public Token，并保存为新连接档案"
+    override val gwConfigOkReused = "已复用已有连接，档案已更新"
+    override val gwConfigOkNew = "已新建连接，档案已保存"
     override val gwConfigFail = "配置失败，请检查服务地址与 Gateway Token"
+    override val gwModeLabel = "连接方式"
+    override val gwModeReuse = "复用已有连接"
+    override val gwModeNew = "新建连接"
+    override val gwModeReuseDesc = "优先复用该 Gateway 上仍可用的 hub 槽位与凭证；仅当凭证变化或旧槽位不可用时自动新建"
+    override val gwModeNewDesc = "为该 Gateway 新建 hub 槽位与凭证，旧连接将失效并被替换"
     override val connect = "连接"
     override val searchHistory = "搜索历史…"
     override val searchConversations = "搜索结果"
@@ -1538,7 +1552,14 @@ object EnStrings : Strings {
     override val gwServiceTokenPlaceholder = "GATEWAY_TOKEN"
     override val gwConfigApply = "Get & save connection"
     override val gwConfigOk = "Got an independent URL and Public Token, saved as a new profile"
+    override val gwConfigOkReused = "Reused the existing connection; profile updated"
+    override val gwConfigOkNew = "Created a new connection; profile saved"
     override val gwConfigFail = "Config failed — check the service address and Gateway Token"
+    override val gwModeLabel = "Connection mode"
+    override val gwModeReuse = "Reuse existing"
+    override val gwModeNew = "Create new"
+    override val gwModeReuseDesc = "Prefer reusing the active hub slot and credentials on this gateway; create a new one only if the token changed or the old slot is unavailable"
+    override val gwModeNewDesc = "Create a new hub slot and credentials for this gateway; the old connection will be invalidated and replaced"
     override val connect = "Connect"
     override val searchHistory = "Search history…"
     override val searchConversations = "Search results"

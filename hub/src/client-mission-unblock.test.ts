@@ -256,7 +256,11 @@ test("gateway.register：Hub 侧用部署凭证注册、返回独立地址/token
   assert.ok(index.includes("Authorization: `Bearer ${gatewayToken}`"), "注册走 Bearer Header");
   assert.ok(index.includes('if (!SAFE_URL.test(url)) throw new Error("invalid gateway url")'), "握手前校验 gateway url");
   assert.ok(index.includes('if (!SAFE_TOKEN.test(gatewayToken)) throw new Error("invalid gateway token")'), "握手前校验 gateway token");
-  assert.match(index, /return \{ publicUrl: reg.publicUrl, publicToken: reg.publicToken \}/, "只回显独立一对");
+  assert.ok(index.includes("registerOrReuseGateway"), "gateway.register 走复用/新建决策");
+  assert.ok(index.includes("() => gatewayConfigs"), "gateway.register 读取最新配置避免并发快照覆盖");
+  assert.ok(index.includes("if (!result.reused && entry)"), "复用命中不回写配置");
+  assert.ok(index.includes("gatewayConfigs = addGatewayConfig(before, entry)"), "新建仅将新 entry 应用到最新配置");
+  assert.match(index, /return result;/, "只回显独立一组（publicUrl/publicToken）");
   assert.ok(connect.includes("listGatewayInfos()"), "接入点多值");
   assert.ok(connect.includes("gateways: gwUris"), "下发多个接入码");
   assert.ok(connect.includes("gateway: gwUris[0]"), "旧单值兼容");
@@ -273,18 +277,49 @@ test("agent 组按配置项各自凭证派生，去掉共用 fallback", () => {
   assert.doesNotMatch(group, /fallbackToken/, "不再有共用凭证 fallback");
 });
 
-test("双端 Gateway 服务配置界面：两字段 + 返回一对独立凭证落档案（i18n 中英齐备）", () => {
+test("双端 Gateway 服务配置界面：两字段 + 复用/新建 + 返回一对独立凭证落档案（i18n 中英齐备）", () => {
   const dtScreen = readFileSync(new URL("../../desktop/src/screens/SettingsScreen.tsx", import.meta.url), "utf8");
   const dtStrings = readFileSync(new URL("../../desktop/src/hub/strings.ts", import.meta.url), "utf8");
+  const gwProfile = readFileSync(new URL("../../desktop/src/hub/gateway-profile.ts", import.meta.url), "utf8");
+  const gwConfig = readFileSync(new URL("./gateway-config.ts", import.meta.url), "utf8");
   const vm = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ChatViewModel.kt", import.meta.url), "utf8");
   const andScreen = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/SettingsScreen.kt", import.meta.url), "utf8");
   const andStrings = readFileSync(new URL("../../android/app/src/main/java/com/agenthub/ui/Strings.kt", import.meta.url), "utf8");
   assert.ok(dtScreen.includes("GatewayConfigCard") && dtScreen.includes("S.gwServiceUrl") && dtScreen.includes("S.gwServiceToken"));
   assert.ok(dtScreen.includes("store.upsertProfile(r.publicUrl") && dtScreen.includes("store.connect(r.publicUrl"), "Desktop 返回一对落档案并连接");
+  assert.ok(gwProfile.includes('GatewayRegisterMode = "reuse" | "new"') && gwProfile.includes("mode"), "Desktop mode 契约 reuse|new");
+  assert.match(gwConfig, /function parseGatewayRegisterMode/, "Hub 侧解析 reuse|new");
   assert.ok(vm.includes('hubCall("gateway.register"'), "Android 调 gateway.register");
+  assert.ok(vm.includes('suspend fun registerGateway(url: String, gatewayToken: String, mode: String = "reuse")'), "Android registerGateway 支持 mode 默认 reuse");
+  assert.ok(vm.includes('put("mode", registerMode)'), "Android gateway.register 透传 mode");
   assert.ok(vm.includes("upsertProfile(null"), "Android 落档案");
   assert.ok(andScreen.includes("GatewayConfigCard") && andScreen.includes("S.gwServiceUrl") && andScreen.includes("S.gwServiceToken"));
-  for (const key of ["gwConfigSection", "gwServiceToken", "gwConfigApply", "gwConfigOk", "gwConfigFail"]) {
+  assert.ok(andScreen.includes('var mode by remember { mutableStateOf("reuse") }'), "Android 默认复用");
+  assert.ok(andScreen.includes("S.gwModeLabel") && andScreen.includes("S.gwModeReuse") && andScreen.includes("S.gwModeNew"), "Android 分段选择接线");
+  assert.ok(andScreen.includes("S.gwModeReuseDesc") && andScreen.includes("S.gwModeNewDesc"), "Android 模式说明接线");
+  assert.ok(andScreen.includes("vm.registerGateway(url.trim(), token.trim(), selectedMode)"), "Android 显式传 mode");
+  assert.ok(vm.includes("GatewayRegisterResult") && vm.includes("hubIdentity"), "Android 解析 reused/hubIdentity");
+  assert.ok(vm.includes("normalizeGatewayRoot") && vm.includes("p.hubIdentity == resolvedIdentity"), "Android 按根地址+hubIdentity 安全归并");
+  assert.ok(
+    vm.includes('val path = m.groupValues[3].trimEnd(\'/\').replace(Regex("/hub/[^/]+$"), "")'),
+    "Android 根地址先去路径尾斜杠再移除 /hub/<hubId>",
+  );
+  assert.ok(
+    vm.includes("var replacedCurrent = false") &&
+      vm.includes("if (connectNow || replacedCurrent)") &&
+      !vm.includes("if (replacedCurrent) currentProfile = newProfile"),
+    "Android replacedCurrent 不再只改 currentProfile",
+  );
+  assert.ok(
+    vm.includes("if (replacedCurrent) {") &&
+      vm.includes("hub.disconnect()") &&
+      vm.includes("connect(address, token, publicToken, newProfile.name)"),
+    "Android 替换当前档案时断开旧 live hub 并自动连接新档案",
+  );
+  assert.ok(andScreen.includes("r.reused") && andScreen.includes("S.gwConfigOkReused") && andScreen.includes("S.gwConfigOkNew"), "Android reused 反馈");
+  assert.ok(dtScreen.includes("r.hubIdentity") && dtScreen.includes("S.gwConfigOkReused") && dtScreen.includes("S.gwConfigOkNew"), "Desktop reused/hubIdentity 接线");
+  for (const key of ["gwConfigSection", "gwServiceToken", "gwConfigApply", "gwConfigOk", "gwConfigFail",
+    "gwModeLabel", "gwModeReuse", "gwModeNew", "gwModeReuseDesc", "gwModeNewDesc", "gwConfigOkReused", "gwConfigOkNew"]) {
     assert.ok((dtStrings.match(new RegExp(key, "g")) ?? []).length >= 3, `desktop ${key} 类型+中英`);
     assert.ok((andStrings.match(new RegExp(key, "g")) ?? []).length >= 3, `android ${key} 类型+中英`);
   }

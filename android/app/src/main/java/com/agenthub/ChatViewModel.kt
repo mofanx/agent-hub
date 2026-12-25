@@ -831,7 +831,39 @@ data class ConnProfile(
     val address: String,
     val token: String,
     val publicToken: String = "",
+    val hubIdentity: String = "",
 )
+
+data class GatewayRegisterResult(
+    val publicUrl: String,
+    val publicToken: String,
+    val reused: Boolean,
+    val hubIdentity: String = "",
+)
+
+fun normalizeGatewayRoot(raw: String): String {
+    val s = raw.trim()
+    if (s.isEmpty()) return ""
+    val m = Regex("^([a-zA-Z][a-zA-Z0-9+.-]*)://([^/?#]+)(/.*)?$").matchEntire(s)
+        ?: return s.trimEnd('/')
+    val scheme = m.groupValues[1].lowercase()
+    val authority = m.groupValues[2]
+    var host = authority
+    var port = ""
+    val colon = authority.lastIndexOf(':')
+    if (colon > -1) {
+        val tail = authority.substring(colon + 1)
+        if (tail.isNotEmpty() && tail.all { it.isDigit() }) {
+            host = authority.substring(0, colon)
+            port = tail
+        }
+    }
+    host = host.lowercase()
+    val portNum = port.toIntOrNull() ?: 0
+    if ((scheme == "ws" && portNum == 80) || (scheme == "wss" && portNum == 443)) port = ""
+    val path = m.groupValues[3].trimEnd('/').replace(Regex("/hub/[^/]+$"), "")
+    return "$scheme://$host${if (port.isNotEmpty()) ":$port" else ""}$path"
+}
 
 fun migrateAddress(address: String, port: String): String {
     if (port.isBlank() || address.contains(":")) return address
@@ -1329,7 +1361,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
     private fun persistProfiles() {
         prefs.edit().putStringSet(
             "profiles_v2",
-            profiles.map { "${it.name}\u0001${it.address}\u0001${it.token}\u0001${it.publicToken}" }.toSet(),
+            profiles.map { "${it.name}\u0001${it.address}\u0001${it.token}\u0001${it.publicToken}\u0001${it.hubIdentity}" }.toSet(),
         ).apply()
     }
 
@@ -1345,17 +1377,21 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
 
     fun switchProfile(p: ConnProfile) = swapTo(p)
 
-    /** Gateway 服务配置：用 (服务地址, Gateway Token) 向 Hub 注册，返回 gateway 侧独立分配的 (接入地址, Public Token) 并落档案 */
-    suspend fun registerGateway(url: String, gatewayToken: String): Pair<String, String>? {
+    /** Gateway 服务配置：用 (服务地址, Gateway Token, mode=reuse|new) 向 Hub 注册，返回 gateway 侧独立分配的 (接入地址, Public Token, reused, hubIdentity) 并落档案 */
+    suspend fun registerGateway(url: String, gatewayToken: String, mode: String = "reuse"): GatewayRegisterResult? {
+        val registerMode = if (mode == "new") "new" else "reuse"
         return try {
             val r = hubCall("gateway.register", buildJsonObject {
                 put("url", url)
                 put("gatewayToken", gatewayToken)
+                put("mode", registerMode)
             })
             val publicUrl = r["publicUrl"]?.jsonPrimitive?.contentOrNull ?: return null
             val publicToken = r["publicToken"]?.jsonPrimitive?.contentOrNull ?: return null
-            upsertProfile(null, "", publicUrl, "", publicToken, connectNow = false)
-            Pair(publicUrl, publicToken)
+            val reused = r["reused"]?.jsonPrimitive?.booleanOrNull == true
+            val hubIdentity = r["hubIdentity"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+            upsertProfile(null, "", publicUrl, "", publicToken, connectNow = false, hubIdentity = hubIdentity)
+            GatewayRegisterResult(publicUrl, publicToken, reused, hubIdentity)
         } catch (_: Exception) {
             null
         }
@@ -1368,13 +1404,18 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         token: String,
         publicToken: String = "",
         connectNow: Boolean = false,
+        hubIdentity: String = "",
     ) {
+        val existing = profiles.find { it.address == address }
+        val resolvedIdentity = hubIdentity.trim().ifEmpty {
+            old?.hubIdentity?.trim().orEmpty().ifEmpty { existing?.hubIdentity?.trim().orEmpty() }
+        }
         val newProfile = ConnProfile(
             name.ifBlank {
                 address.removePrefix("wss://").removePrefix("ws://")
                     .substringBefore("/").substringBefore(":").substringBefore("?")
             },
-            address, token, publicToken,
+            address, token, publicToken, resolvedIdentity,
         )
         if (old != null) {
             profiles.remove(old)
@@ -1387,14 +1428,36 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         profiles.removeAll { it.address == address }
+        var replacedCurrent = false
+        if (resolvedIdentity.isNotEmpty()) {
+            val root = normalizeGatewayRoot(address)
+            val replaced = profiles.filter { p ->
+                p.publicToken.isNotBlank() &&
+                    p.hubIdentity.isNotBlank() &&
+                    p.hubIdentity == resolvedIdentity &&
+                    normalizeGatewayRoot(p.address) == root
+            }
+            if (replaced.isNotEmpty()) {
+                replacedCurrent = currentProfile?.address?.let { cur -> replaced.any { it.address == cur } } == true
+                profiles.removeAll(replaced.toSet())
+                replaced.forEach { p ->
+                    dropSlot(p.address)
+                    HubService.dropLink(p.address)
+                }
+            }
+        }
         profiles.add(newProfile)
-        if (connectNow) {
+        if (connectNow || replacedCurrent) {
+            if (replacedCurrent) {
+                // 当前活跃连接指向被替换的旧档案：先断开旧 live hub，避免仅改 currentProfile 造成错位/旧连接泄漏
+                hub.disconnect()
+            }
             currentProfile = newProfile
         } else if (currentProfile == old && old?.address == address) {
             currentProfile = newProfile
         }
         persistProfiles()
-        if (connectNow) {
+        if (connectNow || replacedCurrent) {
             connect(address, token, publicToken, newProfile.name)
         }
     }
@@ -1403,8 +1466,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         val derived = address.removePrefix("wss://").removePrefix("ws://")
             .substringBefore("/").substringBefore(":").substringBefore("?")
         val profileName = name?.takeIf { it.isNotBlank() } ?: derived
+        val existingIdentity = profiles.find { it.address == address }?.hubIdentity.orEmpty()
         profiles.removeAll { it.address == address }
-        val profile = ConnProfile(profileName, address, token, publicToken)
+        val profile = ConnProfile(profileName, address, token, publicToken, existingIdentity)
         profiles.add(profile)
         currentProfile = profile
         persistProfiles()
@@ -2420,6 +2484,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             name ?: address.removePrefix("wss://").removePrefix("ws://")
                 .substringBefore("/").substringBefore(":").substringBefore("?"),
             address, token, publicToken,
+            profiles.find { it.address == address }?.hubIdentity.orEmpty(),
         )
         connecting = true
         connectError = null
@@ -8599,7 +8664,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         if (v2Profiles.isNotEmpty()) {
             v2Profiles.forEach { line ->
                 val parts = line.split("\u0001")
-                if (parts.size >= 4) {
+                if (parts.size >= 5) {
+                    profiles.add(ConnProfile(parts[0], parts[1], parts[2], parts[3], parts[4]))
+                } else if (parts.size == 4) {
                     profiles.add(ConnProfile(parts[0], parts[1], parts[2], parts[3]))
                 } else if (parts.size == 3) {
                     profiles.add(ConnProfile(parts[0], parts[1], parts[2]))
@@ -8619,10 +8686,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         savedHubConnection(getApplication())?.let { (address, token, publicToken) ->
-            val name = profiles.find { it.address == address }?.name
+            val savedProfile = profiles.find { it.address == address }
+            val name = savedProfile?.name
                 ?: address.removePrefix("wss://").removePrefix("ws://")
                     .substringBefore("/").substringBefore(":").substringBefore("?")
-            currentProfile = ConnProfile(name, address, token, publicToken)
+            currentProfile = ConnProfile(name, address, token, publicToken, savedProfile?.hubIdentity.orEmpty())
             connect(address, token, publicToken, name)
         }
     }

@@ -597,6 +597,7 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
 private fun GatewayConfigCard(vm: ChatViewModel, S: Strings) {
     var url by remember { mutableStateOf("") }
     var token by remember { mutableStateOf("") }
+    var mode by remember { mutableStateOf("reuse") }
     var busy by remember { mutableStateOf(false) }
     var status by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
@@ -629,15 +630,35 @@ private fun GatewayConfigCard(vm: ChatViewModel, S: Strings) {
                 modifier = Modifier.fillMaxWidth(),
             )
             Spacer(Modifier.height(8.dp))
+            Text(S.gwModeLabel, style = MaterialTheme.typography.labelLarge)
+            SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth().padding(top = 4.dp)) {
+                listOf("reuse" to S.gwModeReuse, "new" to S.gwModeNew).forEachIndexed { i, (value, label) ->
+                    SegmentedButton(
+                        selected = mode == value,
+                        onClick = { mode = value },
+                        shape = SegmentedButtonDefaults.itemShape(index = i, count = 2),
+                        enabled = !busy,
+                    ) { Text(label) }
+                }
+            }
+            Text(
+                if (mode == "reuse") S.gwModeReuseDesc else S.gwModeNewDesc,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Spacer(Modifier.height(8.dp))
             OutlinedButton(
                 onClick = {
                     if (url.isBlank() || token.isBlank() || busy) return@OutlinedButton
+                    val selectedMode = mode
                     busy = true
                     status = null
                     scope.launch {
-                        val r = vm.registerGateway(url.trim(), token.trim())
+                        val r = vm.registerGateway(url.trim(), token.trim(), selectedMode)
                         busy = false
-                        status = if (r != null) S.gwConfigOk else S.gwConfigFail
+                        status = if (r != null) {
+                            if (r.reused) S.gwConfigOkReused else S.gwConfigOkNew
+                        } else S.gwConfigFail
                         if (r != null) token = ""
                     }
                 },

@@ -457,6 +457,13 @@ export interface Strings {
   gwConfigApply: string;
   gwConfigOk: string;
   gwConfigFail: string;
+  gwConfigOkReused: string;
+  gwConfigOkNew: string;
+  gwModeLabel: string;
+  gwModeReuse: string;
+  gwModeNew: string;
+  gwModeReuseDesc: string;
+  gwModeNewDesc: string;
   tokenValueFmt: string;
   copyToken: string;
   qrCodeAlt: string;
@@ -1283,6 +1290,13 @@ const zh: Strings = {
   gwConfigApply: "获取并保存连接",
   gwConfigOk: "已获取独立地址与 Public Token，已保存为新连接档案并正在连接",
   gwConfigFail: "配置失败，请检查服务地址与 Gateway Token",
+  gwConfigOkReused: "已复用已有连接，档案已更新并正在连接",
+  gwConfigOkNew: "已新建连接，档案已保存并正在连接",
+  gwModeLabel: "连接方式",
+  gwModeReuse: "复用已有连接",
+  gwModeNew: "新建连接",
+  gwModeReuseDesc: "优先复用该 Gateway 上仍可用的 hub 槽位与凭证；仅当凭证变化或旧槽位不可用时自动新建",
+  gwModeNewDesc: "为该 Gateway 新建 hub 槽位与凭证，旧连接将失效并被替换",
   tokenValueFmt: "令牌：%s",
   copyToken: "复制 Token",
   qrCodeAlt: "接入二维码",
@@ -2109,6 +2123,13 @@ const en: Strings = {
   gwConfigApply: "Get & save connection",
   gwConfigOk: "Got an independent URL and Public Token, saved as a new profile and connecting",
   gwConfigFail: "Config failed — check the service address and Gateway Token",
+  gwConfigOkReused: "Reused the existing connection; profile updated and connecting",
+  gwConfigOkNew: "Created a new connection; profile saved and connecting",
+  gwModeLabel: "Connection mode",
+  gwModeReuse: "Reuse existing",
+  gwModeNew: "Create new",
+  gwModeReuseDesc: "Prefer reusing the active hub slot and credentials on this gateway; create a new one only if the token changed or the old slot is unavailable",
+  gwModeNewDesc: "Create a new hub slot and credentials for this gateway; the old connection will be invalidated and replaced",
   tokenValueFmt: "Token: %s",
   copyToken: "Copy token",
   qrCodeAlt: "Connection QR code",

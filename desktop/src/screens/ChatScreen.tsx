@@ -43,6 +43,7 @@ import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionSt
 import type { ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
+import { isExternalUrl, openExternal } from "../hub/commands";
 import {
   ATTACHMENT_COUNT, ATTACHMENT_FILE_MIB, ATTACHMENT_TOTAL_MIB, ATTACH_TEXT_EXT, DRAFT_TEXT_LIMIT, attachmentMime, attachmentName,
   attachmentBytes, attachmentSendBudget, drafts, encodeAttachmentImage, filesFromClipboard, hasTransparentPixels, isNativeDropInZone, readAttachmentBatch, readNativePasteFile, selectAttachmentFiles,
@@ -2548,6 +2549,13 @@ const ChatMessage = memo(function ChatMessage({
 
   const onTextClick = (e: React.MouseEvent) => {
     const target = e.target as HTMLElement;
+    const anchor = target.closest("a") as HTMLAnchorElement | null;
+    if (anchor) {
+      e.preventDefault();
+      const href = anchor.getAttribute("href") ?? "";
+      if (isExternalUrl(href)) void openExternal(href);
+      return;
+    }
     const pill = target.closest(".file-pill") as HTMLElement | null;
     if (pill && onFilePillClick) {
       e.preventDefault();
@@ -2632,7 +2640,7 @@ const ChatMessage = memo(function ChatMessage({
                 {S.quoteLineFmt.replace("%s", item.quoteAuthor).replace("%s", item.quoteText?.slice(0, 80) ?? "")}
               </div>
             )}
-            <div className="text" onClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item, showFullBody || !previewable ? undefined : bodyPreview, showFullBody ? "f" : "p") }} />
+            <div className="text" onClick={onTextClick} onAuxClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item, showFullBody || !previewable ? undefined : bodyPreview, showFullBody ? "f" : "p") }} />
             {previewable && !showFullBody && (
               <button type="button" className="body-expand" onClick={() => setBodyExpanded(true)}>{S.expandMessageBody}</button>
             )}
@@ -2662,7 +2670,7 @@ const ChatMessage = memo(function ChatMessage({
               <div className="text stream-plain" onClick={onTextClick}>{item.text}</div>
             ) : (
               <>
-                <div className="text" onClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item, showFullBody || !previewable ? undefined : bodyPreview, showFullBody ? "f" : "p") }} />
+                <div className="text" onClick={onTextClick} onAuxClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item, showFullBody || !previewable ? undefined : bodyPreview, showFullBody ? "f" : "p") }} />
                 {previewable && !showFullBody && (
                   <button type="button" className="body-expand" onClick={() => setBodyExpanded(true)}>{S.expandMessageBody}</button>
                 )}
@@ -2695,7 +2703,7 @@ const ChatMessage = memo(function ChatMessage({
             {expanded && (item.streaming ? (
               <div className="text stream-plain" onClick={onTextClick}>{item.text}</div>
             ) : (
-              <div className="text" onClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item) }} />
+              <div className="text" onClick={onTextClick} onAuxClick={onTextClick} dangerouslySetInnerHTML={{ __html: markdownHtml(item) }} />
             ))}
           </div>
           {menuEl}

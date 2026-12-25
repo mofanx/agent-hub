@@ -48,7 +48,7 @@ const md = new Marked({
       const text = this.parser.parseInline(token.tokens);
       const href = token.href;
       if (!isSafeUrl(href)) return text;
-      let out = `<a href="${escapeHtml(href)}"`;
+      let out = `<a href="${escapeHtml(href)}" target="_blank" rel="noopener noreferrer"`;
       if (token.title) out += ` title="${escapeHtml(token.title)}"`;
       return out + ">" + text + "</a>";
     },

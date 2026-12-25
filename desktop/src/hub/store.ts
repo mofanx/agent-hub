@@ -1,5 +1,13 @@
 import { create } from "zustand";
 import { createTauriSocket, resolveGateway, clearResolveCache } from "./tauri-ws-transport";
+import {
+  buildGatewayRegisterParams,
+  mergeGatewayProfiles,
+  migrateProfile,
+  parseGatewayRegisterResult,
+  type GatewayRegisterMode,
+  type GatewayRegisterResult,
+} from "./gateway-profile";
 import type {
   AppConfig,
   ArtifactInfo,
@@ -216,7 +224,7 @@ interface Actions {
     connectionId?: string,
   ): Promise<void>;
   /** 客户端添加 gateway：把 wss 根地址应用到 Hub 侧，由其广播给所有 agent */
-  registerGateway(url: string, gatewayToken: string): Promise<{ publicUrl: string; publicToken: string } | null>;
+  registerGateway(url: string, gatewayToken: string, mode?: GatewayRegisterMode): Promise<GatewayRegisterResult | null>;
   createConnection(
     name: string,
     agent: string,
@@ -320,7 +328,7 @@ interface Actions {
   syncBusyIdsFromList(list: SessionInfo[], request: number): void;
   syncBusyIds(): Promise<void>;
   handleSlashCommand(text: string): boolean;
-  upsertProfile(address: string, token: string, name?: string, publicToken?: string): void;
+  upsertProfile(address: string, token: string, name?: string, publicToken?: string, gatewayRootHint?: string, hubIdentity?: string): void;
   saveProfileAndConnect(address: string, token: string, name?: string, publicToken?: string): void;
   restoreCurrentScreen(): Promise<void>;
   refreshFlow(roomId: string): Promise<void>;
@@ -477,21 +485,6 @@ function buildWsUrl(address: string, token: string): string {
   }
   const host = address.includes(":") ? address : `${address}:8787`;
   return `ws://${host}/?token=${encodeURIComponent(token)}`;
-}
-
-function migrateAddress(address: string, port?: string): string {
-  if (!port || address.includes(":")) return address;
-  return `${address}:${port}`;
-}
-
-function migrateProfile(p: unknown): ConnProfile {
-  const o = p as Record<string, unknown>;
-  const address = migrateAddress(String(o.address ?? ""), o.port as string | undefined);
-  return {
-    name: String(o.name ?? ""),
-    address,
-    token: String(o.token ?? ""),
-  };
 }
 
 function findLastIndex<T>(arr: T[], pred: (it: T) => boolean): number {
@@ -684,11 +677,34 @@ export const useHubStore = create<State & Actions>((set, get) => {
     } catch {}
   };
 
-  const upsertProfileRecord = (address: string, token: string, name?: string, publicToken?: string): ConnProfile => {
+  const upsertProfileRecord = (
+    address: string,
+    token: string,
+    name?: string,
+    publicToken?: string,
+    gatewayRootHint?: string,
+    mergeGatewayRoot = false,
+    hubIdentity?: string,
+  ): ConnProfile => {
     const derived = address.replace(/^wss?:\/\//, "").split(/[\/\?:]/)[0];
     const profileName = name?.trim() || derived;
-    const profile: ConnProfile = { name: profileName, address, token, ...(publicToken ? { publicToken } : {}) };
-    const profiles = [...get().profiles.filter((p) => p.address !== address), profile];
+    const prev = get().profiles;
+    const existing = prev.find((p) => p.address === address);
+    const resolvedIdentity = hubIdentity?.trim() || existing?.hubIdentity?.trim() || undefined;
+    const profile: ConnProfile = {
+      name: profileName,
+      address,
+      token,
+      ...(publicToken ? { publicToken } : {}),
+      ...(resolvedIdentity ? { hubIdentity: resolvedIdentity } : {}),
+    };
+    const profiles = mergeGatewayRoot
+      ? mergeGatewayProfiles(prev, profile, gatewayRootHint)
+      : [...prev.filter((p) => p.address !== address), profile];
+    if (mergeGatewayRoot) {
+      const kept = new Set(profiles);
+      for (const old of prev) if (!kept.has(old)) profileRuntimeSnapshots.delete(old.address);
+    }
     set({ profiles });
     persist();
     return profile;
@@ -3765,14 +3781,13 @@ export const useHubStore = create<State & Actions>((set, get) => {
       }
     },
 
-    registerGateway: async (url: string, gatewayToken: string) => {
+    registerGateway: async (url: string, gatewayToken: string, mode?: GatewayRegisterMode) => {
       const client = get().client;
       if (!client || !client.isConnected) return null;
       try {
-        const r = await client.call("gateway.register", { url, gatewayToken }) as
-          { publicUrl?: string; publicToken?: string };
-        return r?.publicUrl && r?.publicToken
-          ? { publicUrl: r.publicUrl, publicToken: r.publicToken } : null;
+        return parseGatewayRegisterResult(
+          await client.call("gateway.register", buildGatewayRegisterParams(url, gatewayToken, mode)),
+        );
       } catch { return null; }
     },
     createConnection: async (name, agent, address, cwd, token = "", local = false) => {
@@ -5361,8 +5376,8 @@ export const useHubStore = create<State & Actions>((set, get) => {
       set({ newCounts: next, seenCache: seenMap });
     },
 
-    upsertProfile: (address: string, token: string, name?: string, publicToken?: string) => {
-      upsertProfileRecord(address, token, name, publicToken);
+    upsertProfile: (address: string, token: string, name?: string, publicToken?: string, gatewayRootHint?: string, hubIdentity?: string) => {
+      upsertProfileRecord(address, token, name, publicToken, gatewayRootHint, true, hubIdentity);
     },
 
     saveProfileAndConnect: (address: string, token: string, name?: string, publicToken?: string) => {

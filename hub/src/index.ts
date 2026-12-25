@@ -88,7 +88,8 @@ import {
 import { buildConnectUri, buildConnectInfo, lanIps, setGatewayInfo, getGatewayInfo, listGatewayInfos, removeGatewayInfoByHubId, removeGatewayInfoByUrl, validateGatewayAnnounce, workerJoinCommand } from "./connect.js";
 import {
   parseGatewayConfigs, addGatewayConfig, removeGatewayConfig, serializeGatewayConfigs,
-  publicGatewayConfigs, normalizeGatewayUrl, GATEWAY_AGENT_CONFIG_FILE, SAFE_URL, SAFE_TOKEN,
+  publicGatewayConfigs, normalizeGatewayUrl, probeGatewaySlot, registerOrReuseGateway,
+  serializeGatewayRegister, GATEWAY_AGENT_CONFIG_FILE, SAFE_URL, SAFE_TOKEN,
   GATEWAY_CONFIG_META_KEY, GATEWAY_CONFIG_EVENT, type GatewayConfig,
 } from "./gateway-config.js";
 
@@ -3012,17 +3013,26 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
       const gatewayToken = String(req.params?.gatewayToken ?? "").trim();
       if (!SAFE_URL.test(url)) throw new Error("invalid gateway url");
       if (!SAFE_TOKEN.test(gatewayToken)) throw new Error("invalid gateway token");
-      const reg = await registerGateway(url, gatewayToken);
-      const before = gatewayConfigs;
-      gatewayConfigs = addGatewayConfig(gatewayConfigs, {
-        url, gatewayToken, hubId: reg.hubId,
-        publicToken: reg.publicToken, publicUrl: reg.publicUrl,
+      return serializeGatewayRegister(url, async () => {
+        const { result, entry } = await registerOrReuseGateway(
+          () => gatewayConfigs,
+          { url, gatewayToken, mode: req.params?.mode, hubIdentity: hubId },
+          {
+            probe: (publicUrl, publicToken, expectedHubId) => probeGatewaySlot(publicUrl, publicToken, expectedHubId),
+            register: registerGateway,
+          },
+        );
+        // 复用命中不改当前配置（也不回写等待期间可能已被并发修改的快照）；新建只把新 entry 应用到最新列表
+        if (!result.reused && entry) {
+          const before = gatewayConfigs;
+          gatewayConfigs = addGatewayConfig(before, entry);
+          dropGatewayAnnouncements(before.filter((o) => !gatewayConfigs.some((n) =>
+            n.url === o.url && n.hubId === o.hubId && n.publicUrl === o.publicUrl)));
+          publishGatewayConfigs();
+        }
+        // 返回给客户端的只有「独立地址 + 独立 public token + 稳定 Hub 身份」，部署层凭证不回显
+        return result;
       });
-      dropGatewayAnnouncements(before.filter((o) => !gatewayConfigs.some((n) =>
-        n.url === o.url && n.hubId === o.hubId && n.publicUrl === o.publicUrl)));
-      publishGatewayConfigs();
-      // 返回给客户端的只有「独立地址 + 独立 public token」，部署层凭证不回显
-      return { publicUrl: reg.publicUrl, publicToken: reg.publicToken };
     }
     case "gateway.config.list":
       return { gateways: publicGatewayConfigs(gatewayConfigs), configured: gatewayConfigsConfigured };

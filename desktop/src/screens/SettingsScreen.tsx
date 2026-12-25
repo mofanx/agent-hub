@@ -7,6 +7,8 @@ import QRCode from "qrcode";
 import { version } from "../../package.json";
 import { FormRow } from "../components/FormRow";
 import { OutboxPanel } from "../components/OutboxPanel";
+import { openExternal } from "../hub/commands";
+import type { GatewayRegisterMode } from "../hub/gateway-profile";
 
 type Tab = "general" | "connections" | "roles";
 
@@ -125,7 +127,7 @@ function GeneralSettings() {
       <div className="card">
         <h3>{S.aboutSection}</h3>
         <p className="card-desc">{S.aboutDescFmt.replace("%s", version)}</p>
-        <button onClick={() => window.open("https://github.com/mofanx/agent-hub", "_blank")}>
+        <button onClick={() => void openExternal("https://github.com/mofanx/agent-hub")}>
           <ExternalLink size={14} /> {S.openRepo}
         </button>
       </div>
@@ -313,18 +315,21 @@ function GatewayConfigCard() {
   const S = stringsFor(store.lang);
   const [url, setUrl] = useState("");
   const [token, setToken] = useState("");
+  const [mode, setMode] = useState<GatewayRegisterMode>("reuse");
   const [busy, setBusy] = useState(false);
   const [status, setStatus] = useState<"ok" | "fail" | null>(null);
+  const [reused, setReused] = useState(false);
   const apply = async () => {
     if (!url.trim() || !token.trim() || busy) return;
     setBusy(true);
     setStatus(null);
-    const r = await store.registerGateway(url.trim(), token.trim());
+    const r = await store.registerGateway(url.trim(), token.trim(), mode);
     setBusy(false);
     if (!r) { setStatus("fail"); return; }
     // 先落成新档案再连接；currentProfile 由连接成功后的持久化更新，避免与 live client 错位
-    store.upsertProfile(r.publicUrl, "", undefined, r.publicToken);
+    store.upsertProfile(r.publicUrl, "", undefined, r.publicToken, url.trim(), r.hubIdentity);
     void store.connect(r.publicUrl, "", undefined, r.publicToken);
+    setReused(r.reused === true);
     setStatus("ok");
     setToken("");
   };
@@ -338,10 +343,21 @@ function GatewayConfigCard() {
       <FormRow label={S.gwServiceToken}>
         <input value={token} onChange={(e) => setToken(e.currentTarget.value)} placeholder={S.gwServiceTokenPlaceholder} />
       </FormRow>
+      <FormRow label={S.gwModeLabel}>
+        <div className="seg-control">
+          <button type="button" disabled={busy} className={mode === "reuse" ? "active" : ""} onClick={() => setMode("reuse")}>
+            {S.gwModeReuse}
+          </button>
+          <button type="button" disabled={busy} className={mode === "new" ? "active" : ""} onClick={() => setMode("new")}>
+            {S.gwModeNew}
+          </button>
+        </div>
+      </FormRow>
+      <div className="muted">{mode === "reuse" ? S.gwModeReuseDesc : S.gwModeNewDesc}</div>
       <button disabled={busy || !url.trim() || !token.trim()} onClick={() => void apply()}>
         {S.gwConfigApply}
       </button>
-      {status === "ok" && <div className="muted">{S.gwConfigOk}</div>}
+      {status === "ok" && <div className="muted">{reused ? S.gwConfigOkReused : S.gwConfigOkNew}</div>}
       {status === "fail" && <div className="muted">{S.gwConfigFail}</div>}
     </div>
   );

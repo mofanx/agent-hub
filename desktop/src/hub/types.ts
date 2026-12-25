@@ -28,6 +28,8 @@ export interface ConnProfile {
   token: string;
   /** gateway 模式的 X-Public-Token；非空时走 Tauri 原生 WS（Header 通道） */
   publicToken?: string;
+  /** Hub 侧身份标识（来自 gateway.register 响应），用于同一 gateway 上区分不同 Hub 的档案 */
+  hubIdentity?: string;
 }
 
 export interface ConnectionInfo {
