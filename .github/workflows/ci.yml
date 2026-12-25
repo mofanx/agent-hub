@@ -28,7 +28,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v3
         with:
-          version: 9
+          version: 12
 
       - name: Set up Node
         uses: actions/setup-node@v4
@@ -39,6 +39,11 @@ jobs:
 
       - name: Install dependencies
         working-directory: hub
+        run: pnpm install --frozen-lockfile
+
+      # Hub 单测/类型检查引用 ../../desktop 源码与依赖（react/marked/typescript 等），需一并安装
+      - name: Install desktop dependencies
+        working-directory: desktop
         run: pnpm install --frozen-lockfile
 
       - name: Type check
