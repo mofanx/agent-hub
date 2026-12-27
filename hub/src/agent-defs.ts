@@ -38,6 +38,9 @@ export type AgentCaps = {
  * 的 provider 配置决定），configOptions 由 false 更新为 true；
  * deepseek/dsh ACP 现已上报 agent_thought_chunk 与 tool_call/tool_call_update，
  * 过程明细可展示，toolCall 由 false 更新为 true（旧版不支持时客户端仍会诚实空态）。
+ * goose 1.64.0 acp 实测：initialize 上报 loadSession:true、sessionCapabilities.close、
+ * promptCapabilities.image/embeddedContext；session/new 返回 model/mode/provider/thinking_effort
+ * configOptions；prompt 期间上报 tool_call/tool_call_update（过程可展示）。
  */
 export const STATIC_CAPS: Record<string, AgentCaps> = {
   // nativeGoal 源自 devin session_info_update._meta["cognition.ai/goal"] 观测式快照（native-goal.ts 实证）
@@ -48,6 +51,15 @@ export const STATIC_CAPS: Record<string, AgentCaps> = {
     toolCall: true,
     quota: false,
     auth: "apiKeyEnv",
+  },
+  goose: {
+    image: true,
+    embeddedContext: true,
+    resume: true,
+    configOptions: true,
+    toolCall: true,
+    close: true,
+    auth: "agentAuth",
   },
 };
 
@@ -146,6 +158,10 @@ export function buildAgentDefs(env: NodeJS.ProcessEnv): Record<string, AgentDef>
     openclaw: {
       bin: env.OPENCLAW_BIN ?? "openclaw",
       args: parseArgs(env.OPENCLAW_ARGS, ["acp"]),
+    },
+    goose: {
+      bin: env.GOOSE_BIN ?? "goose",
+      args: parseArgs(env.GOOSE_ARGS, ["acp"]),
     },
     deepseek: getDeepseekDef(env),
   };

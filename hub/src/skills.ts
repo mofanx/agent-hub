@@ -84,7 +84,7 @@ function scanDir(root: string, scope: "project" | "user", results: SkillInfo[]):
 /**
  * 发现可用 skill。
  * cwd 是当前会话的工作目录，用于扫描项目级 skill。
- * agentType 用于确定客户端特有路径（devin/claude/codex/opencode/openclaw/codebuddy）。
+ * agentType 用于确定客户端特有路径（devin/claude/codex/opencode/openclaw/codebuddy/goose）。
  */
 export function discoverSkills(cwd?: string, agentType?: string): SkillInfo[] {
   const home = os.homedir();
@@ -122,6 +122,10 @@ export function discoverSkills(cwd?: string, agentType?: string): SkillInfo[] {
     codebuddy: [
       cwd ? [path.join(cwd, ".codebuddy", "skills"), path.join(cwd, ".agents", "skills")] : [],
       [path.join(home, ".codebuddy", "skills"), path.join(home, ".agents", "skills")],
+    ],
+    goose: [
+      cwd ? [path.join(cwd, ".goose", "skills"), path.join(cwd, ".agents", "skills"), path.join(cwd, ".claude", "skills")] : [],
+      [path.join(home, ".config", "goose", "skills"), path.join(home, ".agents", "skills"), path.join(home, ".claude", "skills")],
     ],
   };
 

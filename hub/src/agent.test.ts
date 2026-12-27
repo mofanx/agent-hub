@@ -2681,6 +2681,8 @@ describe("AcpAgent integration (in-memory stream)", () => {
       auth: "apiKeyEnv",
     });
     assert.equal(capsForType("devin")?.quota, true);
+    assert.equal(capsForType("goose")?.resume, true);
+    assert.equal(capsForType("goose")?.toolCall, true);
     assert.equal(capsForType("custom"), undefined);
     assert.equal(capsForType("never-heard-of"), undefined);
   });

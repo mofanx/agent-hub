@@ -72,6 +72,16 @@ test("buildAgentDefs: 既有 agent 默认 def 不回归", () => {
   assert.deepEqual(defs.opencode, { bin: "opencode", args: ["acp"] });
   assert.deepEqual(defs.openclaw, { bin: "openclaw", args: ["acp"] });
   assert.deepEqual(defs.codebuddy, { bin: "codebuddy", args: ["--acp"] });
+  assert.deepEqual(defs.goose, { bin: "goose", args: ["acp"] });
+});
+
+test("buildAgentDefs: GOOSE_BIN/GOOSE_ARGS 覆盖默认 ACP 入口", () => {
+  const defs = buildAgentDefs({
+    GOOSE_BIN: "/opt/goose",
+    GOOSE_ARGS: '["acp", "--with-builtin", "developer"]',
+  });
+  assert.equal(defs.goose!.bin, "/opt/goose");
+  assert.deepEqual(defs.goose!.args, ["acp", "--with-builtin", "developer"]);
 });
 
 test("buildAgentDefs: CODEBUDDY_BIN/CODEBUDDY_ARGS 覆盖默认 ACP 入口", () => {
@@ -83,8 +93,8 @@ test("buildAgentDefs: CODEBUDDY_BIN/CODEBUDDY_ARGS 覆盖默认 ACP 入口", () 
   assert.deepEqual(defs.codebuddy!.args, ["--acp", "--acp-transport", "stdio"]);
 });
 
-test("AGENT_DEFS/getAgentDef: 注册表含全部七个类型", () => {
-  for (const key of ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy"]) {
+test("AGENT_DEFS/getAgentDef: 注册表含全部八个类型", () => {
+  for (const key of ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy", "goose"]) {
     assert.ok(AGENT_DEFS[key], key);
     assert.equal(getAgentDef(key), AGENT_DEFS[key]);
   }

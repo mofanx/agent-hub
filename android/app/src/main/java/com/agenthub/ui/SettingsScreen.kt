@@ -241,6 +241,7 @@ fun SettingsScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
                         "codex" to "Codex", "opencode" to "OpenCode",
                         "openclaw" to "OpenClaw", "deepseek" to "DeepSeek",
                         "codebuddy" to "CodeBuddy Code",
+                        "goose" to "Goose",
                     )
                     val agentTypes = knownTypes + vm.hubAgentTypes
                         .filter { h -> knownTypes.none { it.first == h } }

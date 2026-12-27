@@ -110,6 +110,8 @@ function setSessionModel(
   sessionId: string,
   model: string,
 ): Promise<void> {
+  // 空值表示"使用 agent 默认模型"：不能下发空串覆盖 agent 上报的当前模型（goose 会因此把模型置空、下回合 400）
+  if (!model) return Promise.resolve();
   const configId = String(modelConfigOption(agent.getConfigOptions(sessionId))?.id ?? "model");
   return agent.setConfigOption(sessionId, configId, model);
 }

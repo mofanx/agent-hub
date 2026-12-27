@@ -392,9 +392,9 @@ export interface ModelInfo {
   backend: ModelBackend;
 }
 
-export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "custom";
+export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "goose" | "custom";
 
-export const KNOWN_AGENT_TYPES = ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy"];
+export const KNOWN_AGENT_TYPES = ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy", "goose"];
 
 export interface QuotaWindow {
   remainingPercent: number;

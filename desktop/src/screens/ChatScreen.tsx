@@ -195,6 +195,7 @@ function backendDisplayName(backend: string | undefined, S: Strings): string {
     openclaw: "OpenClaw",
     deepseek: "DeepSeek",
     codebuddy: "CodeBuddy Code",
+    goose: "Goose",
   };
   return names[backend ?? ""] ?? (backend === "custom" ? S.customOpt : backend ?? "");
 }
@@ -5210,7 +5211,7 @@ function ModelPicker() {
   }, [filtered]);
 
   const backendNames: Record<string, string> = Object.fromEntries(
-    ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy", "custom"].map((b) => [b, backendDisplayName(b, S)]),
+    ["devin", "claude", "codex", "opencode", "openclaw", "deepseek", "codebuddy", "goose", "custom"].map((b) => [b, backendDisplayName(b, S)]),
   );
 
   const recentRows = useMemo(() => {

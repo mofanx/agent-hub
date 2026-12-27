@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
 import { logError } from "./logger.js";
 
-export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "custom";
+export type ModelBackend = "devin" | "claude" | "codex" | "opencode" | "openclaw" | "deepseek" | "codebuddy" | "goose" | "custom";
 
 export type ModelInfo = {
   uid: string;
@@ -503,6 +503,7 @@ export class ModelManager {
       { id: "openclaw", name: "OpenClaw", type: "openclaw", enabled: true },
       { id: "deepseek", name: "DeepSeek", type: "deepseek", enabled: true },
       { id: "codebuddy", name: "CodeBuddy Code", type: "codebuddy", enabled: true },
+      { id: "goose", name: "Goose", type: "goose", enabled: true },
     ];
     if (existsSync(HUB_BACKENDS_PATH)) {
       try {
@@ -570,6 +571,9 @@ export class ModelManager {
       case "codebuddy":
         // codebuddy --acp 在 session/new 的 config_option_update 上报 model 选项，经 configOptions 注入
         return this.injectedModels.get("codebuddy") ?? [];
+      case "goose":
+        // goose acp 在 session/new 的 configOptions 上报 model 选项（当前 provider 的模型清单），经 configOptions 注入
+        return this.injectedModels.get("goose") ?? [];
       case "custom":
         return this.loadCustomModels(backend.config);
       default:
