@@ -130,6 +130,7 @@ interface Strings {
     val topicResolve: String
     val scanFromGallery: String
     val qrDecodeFailed: String
+    val cameraUnavailable: String
     val originLocal: String
     val originRemote: String
     val attachTypeNotAllowed: String
@@ -882,6 +883,7 @@ object ZhStrings : Strings {
     override val topicResolve = "标记已结"
     override val scanFromGallery = "从相册选择"
     override val qrDecodeFailed = "未识别到二维码，请重试"
+    override val cameraUnavailable = "无法启动相机，请检查相机权限或稍后重试；也可手动粘贴接入链接"
     override val originLocal = "本地"
     override val originRemote = "远程"
     override val attachTypeNotAllowed = "不支持的附件类型"
@@ -1664,6 +1666,7 @@ object EnStrings : Strings {
     override val topicResolve = "Mark done"
     override val scanFromGallery = "Choose from gallery"
     override val qrDecodeFailed = "No QR code detected, please retry"
+    override val cameraUnavailable = "Unable to start camera. Check camera permission or retry, or paste the connect link manually"
     override val originLocal = "local"
     override val originRemote = "remote"
     override val attachTypeNotAllowed = "Unsupported attachment type"

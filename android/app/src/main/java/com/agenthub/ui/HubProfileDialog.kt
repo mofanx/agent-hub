@@ -51,19 +51,27 @@ fun HubProfileDialog(
     val isCurrent = profile != null && vm.currentProfile == profile
     val hostChanged = profile != null && profile.address != host.trim()
 
+    fun applyConnectUri(raw: String): Boolean {
+        val p = com.agenthub.parseConnectUri(raw) ?: return false
+        host = p.address
+        if (name.isBlank()) name = p.name
+        // gateway 链接的 token 由 publicToken 承载，这里必须清空（含默认 dev-token），不能保留旧值
+        token = p.token
+        publicToken = p.publicToken
+        uriError = null
+        return true
+    }
+
     if (showScan) {
         QrScanDialog(
             onResult = { raw ->
                 showScan = false
-                if (raw.trim().startsWith("agenthub://")) {
-                    com.agenthub.parseConnectUri(raw)?.let { p ->
-                        host = p.address
-                        if (name.isBlank()) name = p.name
-                        token = p.token.ifBlank { token }
-                        publicToken = p.publicToken
-                        uriError = null
-                    } ?: run { uriError = S.invalidConnectUri }
-                } else vm.importConnectUri(raw)
+                val trimmed = raw.trim()
+                if (trimmed.startsWith("agenthub://")) {
+                    if (!applyConnectUri(trimmed)) uriError = S.invalidConnectUri
+                } else if (trimmed.isNotEmpty()) {
+                    uriError = S.invalidConnectUri
+                }
             },
             onDismiss = { showScan = false },
         )
@@ -92,14 +100,7 @@ fun HubProfileDialog(
                     onValueChange = { v ->
                         // 粘贴 agenthub://connect 链接自动拆分填充
                         if (v.trim().startsWith("agenthub://")) {
-                            val p = com.agenthub.parseConnectUri(v)
-                            if (p != null) {
-                                host = p.address
-                                if (name.isBlank()) name = p.name
-                                token = p.token.ifBlank { token }
-                                publicToken = p.publicToken
-                            }
-                            uriError = if (p == null) S.invalidConnectUri else null
+                            if (!applyConnectUri(v)) uriError = S.invalidConnectUri
                             return@OutlinedTextField
                         }
                         uriError = null

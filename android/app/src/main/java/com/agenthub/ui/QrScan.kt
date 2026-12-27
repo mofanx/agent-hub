@@ -46,11 +46,13 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.net.Uri
+import android.util.Log
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Text
 import androidx.exifinterface.media.ExifInterface
 import com.google.mlkit.vision.common.InputImage
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -83,12 +85,11 @@ fun QrScanDialog(onResult: (String) -> Unit, onDismiss: () -> Unit) {
     ) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         decoding = true
-        decodeScope.launch(Dispatchers.Default) {
-            val value = decodeQrFromUri(context, uri)
-            withContext(Dispatchers.Main) {
-                decoding = false
-                if (value != null) onResult(value) else decodeFailed = true
-            }
+        decodeFailed = false
+        decodeScope.launch {
+            val value = withContext(Dispatchers.IO) { decodeQrFromUri(context, uri) }
+            decoding = false
+            if (value != null) onResult(value) else decodeFailed = true
         }
     }
 
@@ -153,7 +154,8 @@ private fun CameraPreview(onResult: (String) -> Unit) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
     val controller = remember { LifecycleCameraController(context) }
-    val done = remember { mutableStateOf(false) }
+    val done = remember { AtomicBoolean(false) }
+    var cameraError by remember { mutableStateOf(false) }
     val scanner = remember {
         BarcodeScanning.getClient(
             BarcodeScannerOptions.Builder()
@@ -161,41 +163,58 @@ private fun CameraPreview(onResult: (String) -> Unit) {
                 .build(),
         )
     }
-    val executor = remember { Executors.newSingleThreadExecutor() }
+    val analysisExecutor = remember { Executors.newSingleThreadExecutor() }
+    val mainExecutor = remember(context) { ContextCompat.getMainExecutor(context) }
     DisposableEffect(controller) {
         onDispose {
-            controller.unbind()
-            scanner.close()
-            executor.shutdown()
+            runCatching { controller.unbind() }
+            runCatching { scanner.close() }
+            runCatching { analysisExecutor.shutdownNow() }
         }
     }
 
     LaunchedEffect(controller) {
-        controller.setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
-        controller.setImageAnalysisAnalyzer(
-            executor,
-            @Suppress("DEPRECATION")
-            MlKitAnalyzer(
-                listOf(scanner),
-                CameraController.COORDINATE_SYSTEM_VIEW_REFERENCED,
-                executor,
-            ) { result ->
-                if (done.value) return@MlKitAnalyzer
-                val value = result.getValue(scanner)?.firstOrNull()?.rawValue
-                if (!value.isNullOrBlank()) {
-                    done.value = true
-                    onResult(value)
-                }
-            },
-        )
-        controller.cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
-        controller.bindToLifecycle(lifecycleOwner)
+        try {
+            controller.setEnabledUseCases(CameraController.IMAGE_ANALYSIS)
+            controller.setImageAnalysisAnalyzer(
+                analysisExecutor,
+                @Suppress("DEPRECATION")
+                MlKitAnalyzer(
+                    listOf(scanner),
+                    CameraController.COORDINATE_SYSTEM_VIEW_REFERENCED,
+                    // 回调投递主线程：onResult 会写 Compose 状态并可能触发 Toast，不能留在分析线程
+                    mainExecutor,
+                ) { result ->
+                    if (done.get()) return@MlKitAnalyzer
+                    val value = runCatching { result.getValue(scanner) }
+                        .getOrNull()?.firstOrNull()?.rawValue
+                    if (!value.isNullOrBlank() && done.compareAndSet(false, true)) {
+                        onResult(value)
+                    }
+                },
+            )
+            controller.cameraSelector = CameraSelector.DEFAULT_BACK_CAMERA
+            controller.bindToLifecycle(lifecycleOwner)
+        } catch (e: Exception) {
+            Log.w("agenthub", "camera preview bind failed", e)
+            cameraError = true
+        }
     }
 
     AndroidView(
         factory = { ctx -> PreviewView(ctx).apply { this.controller = controller } },
         modifier = Modifier.fillMaxSize(),
     )
+    if (cameraError) {
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                LocalStrings.current.cameraUnavailable,
+                color = Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.padding(24.dp),
+            )
+        }
+    }
     // 取景框提示线
     Box(
         Modifier
@@ -205,7 +224,7 @@ private fun CameraPreview(onResult: (String) -> Unit) {
 }
 
 /** 相册图片解码 QR：inSampleSize 降采样 + EXIF 旋转，ML Kit 离线解码 */
-private fun decodeQrFromUri(context: android.content.Context, uri: Uri): String? {
+private fun decodeQrFromUri(context: android.content.Context, uri: Uri): String? = runCatching {
     val resolver = context.contentResolver
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) }
@@ -238,4 +257,4 @@ private fun decodeQrFromUri(context: android.content.Context, uri: Uri): String?
     } finally {
         scanner.close()
     }
-}
+}.getOrNull()
