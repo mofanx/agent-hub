@@ -43,8 +43,8 @@ android {
         applicationId = "com.agenthub"
         minSdk = 26
         targetSdk = 37
-        versionCode = 36
-        versionName = "0.14.22"
+        versionCode = 37
+        versionName = "0.14.23"
     }
 
     buildFeatures {
