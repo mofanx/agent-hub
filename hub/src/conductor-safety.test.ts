@@ -202,7 +202,10 @@ it("验收派发持续失败也有上限，不反复唤醒模型", async (t) => 
   t.after(() => { orch.cancel(f.room.roomId); });
   await orch.start(f.room, "goal", [task("t1", "a"), task("t2", "b"), task("t3", "c")]);
   for (const sid of ["a", "b", "c"]) await orch.onPromptDone(sid, "done");
-  await new Promise((r) => setTimeout(r, 80));
+  const deadline = Date.now() + 3000;
+  while (Date.now() < deadline && orch.getFlow(f.room.roomId)?.phase !== "awaiting-retry") {
+    await new Promise((r) => setTimeout(r, 10));
+  }
   assert.equal(orch.getFlow(f.room.roomId)?.phase, "awaiting-retry");
   assert.equal(attempts, 3);
 });
