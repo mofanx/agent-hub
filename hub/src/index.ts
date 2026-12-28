@@ -1099,6 +1099,41 @@ function sweepOrphanFlowCards(): void {
   });
 }
 
+// 缓冲治理常量/状态必须在 restoreRuntime 之前初始化：importRuntime 恢复 flow 时会同步 emitFlow → broadcast
+/** 单客户端发送缓冲上限：超过即认为对端消费跟不上，丢高频可丢事件防队列无限堆积 */
+const WS_BUFFER_LIMIT = 8 * 1024 * 1024;
+const WS_BUFFER_HARD_LIMIT = WS_BUFFER_LIMIT * 2;
+/** 低水位进展判定步长：积压需下降至少该量才重置停滞计时，避免小流量慢慢排空也被误杀/或轻微抖动重置 */
+const BUFFER_PROGRESS_BYTES = 512 * 1024;
+/** 关键状态事件：超过软上限仍优先保留，避免静默丢状态直到重连 */
+const BUFFER_CRITICAL_METHODS = new Set<string>([
+  "room.update",
+  "task.update",
+  "room.flowUpdate",
+  "room.blackboardUpdate",
+  "room.modeSelected",
+  "room.notice",
+  "gateway.config",
+  "agent.status",
+  "member.status",
+  "session.status",
+  "session.notice",
+  "session.goal",
+  "prompt.error",
+  "mission.update",
+  "decision.request",
+  "decision.resolve",
+  "decision.update",
+  "room.artifact",
+]);
+let lastDropWarnAt = 0;
+/** 订阅分层：client.subscribe 声明 tier；未声明按 detail 全量（兼容旧客户端） */
+const clientSubs = new Map<WebSocket, ClientSub>();
+/** 缓冲停滞检测：超过软上限且长时间无低水位进展说明对端活但不消费（心跳回 pong 救不了），
+ *  terminate 让客户端重连追平，避免一个僵尸连接拖慢全局 RPC。 */
+const bufferStall = new Map<WebSocket, { since: number; lowWater: number }>();
+const BUFFER_STALL_MS = 15_000;
+
 // 恢复运行时编排状态（必须在 roomModeManager 创建后，但 agents 可能尚未连接）
 const restoreRuntime = savedRuntime
   ? roomModeManager.importRuntime(savedRuntime)
@@ -1997,34 +2032,6 @@ function broadcastRoomNotice(roomId: string, message: string, meta?: unknown): v
   }
 }
 
-/** 单客户端发送缓冲上限：超过即认为对端消费跟不上，丢高频可丢事件防队列无限堆积 */
-const WS_BUFFER_LIMIT = 8 * 1024 * 1024;
-const WS_BUFFER_HARD_LIMIT = WS_BUFFER_LIMIT * 2;
-/** 低水位进展判定步长：积压需下降至少该量才重置停滞计时，避免小流量慢慢排空也被误杀/或轻微抖动重置 */
-const BUFFER_PROGRESS_BYTES = 512 * 1024;
-/** 关键状态事件：超过软上限仍优先保留，避免静默丢状态直到重连 */
-const BUFFER_CRITICAL_METHODS = new Set<string>([
-  "room.update",
-  "task.update",
-  "room.flowUpdate",
-  "room.blackboardUpdate",
-  "room.modeSelected",
-  "room.notice",
-  "gateway.config",
-  "agent.status",
-  "member.status",
-  "session.status",
-  "session.notice",
-  "session.goal",
-  "prompt.error",
-  "mission.update",
-  "decision.request",
-  "decision.resolve",
-  "decision.update",
-  "room.artifact",
-]);
-let lastDropWarnAt = 0;
-
 function warnBufferThrottled(ws: WebSocket, detail: string): void {
   const now = Date.now();
   if (now - lastDropWarnAt <= 5000) return;
@@ -2035,13 +2042,6 @@ function warnBufferThrottled(ws: WebSocket, detail: string): void {
   );
 }
 
-/** 订阅分层：client.subscribe 声明 tier；未声明按 detail 全量（兼容旧客户端） */
-const clientSubs = new Map<WebSocket, ClientSub>();
-
-/** 缓冲停滞检测：超过软上限且长时间无低水位进展说明对端活但不消费（心跳回 pong 救不了），
- *  terminate 让客户端重连追平，避免一个僵尸连接拖慢全局 RPC。 */
-const bufferStall = new Map<WebSocket, { since: number; lowWater: number }>();
-const BUFFER_STALL_MS = 15_000;
 function stalledBuffer(ws: WebSocket): boolean {
   const amount = ws.bufferedAmount;
   if (amount <= WS_BUFFER_LIMIT) { bufferStall.delete(ws); return false; }

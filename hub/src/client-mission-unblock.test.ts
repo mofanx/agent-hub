@@ -231,6 +231,23 @@ test("慢客户端缓冲积压：软上限内停止灌入，2x 时 terminate 回
   assert.doesNotMatch(src, /WS_BUFFER_LIMIT \* 4/, "旧 4x=32MB 永不到达阈值应移除");
 });
 
+test("启动恢复：缓冲治理声明先于 restoreRuntime，避免 importRuntime 同步广播触发 TDZ", () => {
+  const src = readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  const restoreAt = src.indexOf("const restoreRuntime = savedRuntime");
+  assert.ok(restoreAt > 0, "存在顶层 restoreRuntime");
+  for (const decl of [
+    "const WS_BUFFER_LIMIT",
+    "const BUFFER_CRITICAL_METHODS",
+    "const clientSubs",
+    "const bufferStall",
+    "const BUFFER_STALL_MS",
+  ]) {
+    const at = src.indexOf(decl);
+    assert.ok(at > 0, `存在声明 ${decl}`);
+    assert.ok(at < restoreAt, `${decl} 必须在 restoreRuntime 之前初始化`);
+  }
+});
+
 test("限流不误伤内部 control 注册：control 通道豁免连接计数、限流码不 FATAL 退出", () => {
   const server = readFileSync(new URL("../../deploy/gateway/src/server.ts", import.meta.url), "utf8");
   const agent = readFileSync(new URL("../../deploy/gateway/src/agent.ts", import.meta.url), "utf8");
