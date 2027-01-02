@@ -309,13 +309,6 @@ export function stripLoneSurrogates(s: string): string {
 // 默认收紧为 60s：超时路径 fail-closed（只选明确 reject 否则 cancelled），慢响应会话用 HUB_PERMISSION_TIMEOUT_MS 调大
 let permissionTimeoutMs = Number(process.env.HUB_PERMISSION_TIMEOUT_MS ?? 60_000);
 
-export function setPermissionTimeoutMs(v: number): void {
-  permissionTimeoutMs = v;
-}
-
-export function getPermissionTimeoutMs(): number {
-  return permissionTimeoutMs;
-}
 let promptAckTimeoutMs = Number(process.env.HUB_PROMPT_ACK_TIMEOUT_MS ?? 180_000);
 
 export function setPromptAckTimeoutMs(v: number): void {

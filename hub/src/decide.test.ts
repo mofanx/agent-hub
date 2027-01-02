@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { ModeDecider, DIRECT_MODES, DECIDE_CONFIDENCE_MIN, resolveDecideConfig } from "./decide.js";
+import { ModeDecider, DIRECT_MODES, DECIDE_CONFIDENCE_MIN, resolveDecideConfig, assessLanding, landingHint } from "./decide.js";
 
 const input = {
   roomId: "r1",
@@ -138,6 +138,23 @@ describe("fastRoute", () => {
   });
 });
 
+describe("简单需求 landing 规则直出", () => {
+  const m4 = [1, 2, 3, 4].map((i) => ({ sessionId: `s${i}`, name: `w${i}` }));
+  const d = new ModeDecider();
+  it("简单非疑问请求走 landing:simple 规则直出 self，疑问句/复杂可拆分仍交主持人", () => {
+    const simple = d.fastRoute({ roomId: "r", text: "把 README 更新一下", members: m4 }, false);
+    assert.equal(simple?.mode, "self");
+    assert.equal(simple?.action, "direct");
+    assert.match(simple?.reason ?? "", /^landing:simple:/);
+    // 疑问句仍需上下文，交主持人/LLM
+    assert.equal(d.fastRoute({ roomId: "r", text: "这个函数为什么返回 undefined？", members: m4 }, false), undefined);
+    // 复杂可拆分需求不在快通道直出（协作形式由 explicit landing 规则直出）
+    const complexText = "重构后端接口并同步数据库迁移，同时补充前端界面和测试";
+    assert.equal(d.fastRoute({ roomId: "r", text: complexText, members: m4 }, false), undefined);
+    assert.equal(d.explicitMention({ roomId: "r", text: complexText, members: m4 })?.mode, "conductor");
+  });
+});
+
 describe("explicit 全模式意图表", () => {
   const d = new ModeDecider({});
   const members = [
@@ -227,5 +244,51 @@ describe("保守不直派与泛化复核词", () => {
     assert.equal(d.explicitMention({ roomId: "r", text: "用流水线模式执行", members })?.mode, "pipeline");
     assert.equal(d.explicitMention({ roomId: "r", text: "辩论一下这个方案", members })?.mode, "debate");
     assert.equal(d.explicitMention({ roomId: "r", text: "@coder 不要执行，先看看", members })?.mode, "mention");
+  });
+});
+
+describe("智能落地方式：复杂度/可拆分性 → 单人独立 or 多人协作", () => {
+  const members = [
+    { sessionId: "h", name: "host" },
+    { sessionId: "a", name: "a" },
+    { sessionId: "b", name: "b" },
+    { sessionId: "c", name: "c" },
+  ];
+  it("简单需求判单人独立完成，不引入额外成员成本", () => {
+    const a = assessLanding({ roomId: "r", text: "这个函数为什么返回 undefined？", members });
+    assert.equal(a.route, "solo");
+    assert.equal(a.mode, "self");
+    assert.equal(a.complexity, "simple");
+    assert.match(a.reason, /单人独立完成/);
+  });
+  it("成员仅主持人+1 时恒单人（协作无增量）", () => {
+    const a = assessLanding({ roomId: "r", text: "重构前端和后端接口并补测试文档", members: members.slice(0, 2) });
+    assert.equal(a.route, "solo");
+    assert.equal(a.mode, "self");
+  });
+  it("复杂且可拆分需求自动选协作形式并说明理由（规则即可直出，无需用户指定模式）", () => {
+    const text = "重构后端接口并同步数据库迁移，同时补充前端界面和测试";
+    const a = assessLanding({ roomId: "r", text, members });
+    assert.equal(a.route, "collaborate");
+    assert.equal(a.complexity, "complex");
+    assert.equal(a.splittable, true);
+    assert.equal(a.mode, "conductor");
+    assert.match(a.reason, /可拆分/);
+    const d = new ModeDecider({ enforce: true });
+    const v = d.explicitMention({ roomId: "r", text, members });
+    assert.equal(v?.mode, "conductor");
+    assert.match(v?.reason ?? "", /^landing:/);
+    const seq = assessLanding({ roomId: "r", text: "先实现后端接口再交给测试验证并补文档，最后部署脚本", members });
+    assert.equal(seq.mode, "pipeline");
+    const op = assessLanding({ roomId: "r", text: "评估前端和后端两套接口方案的优缺点对比，同时给出迁移思路", members });
+    assert.equal(op.mode, "parallel");
+  });
+  it("landingHint 给出系统预判，供 auto 决策 prompt 注入", () => {
+    const simple = landingHint({ roomId: "r", text: "这个报错是什么原因", members });
+    assert.match(simple, /复杂度=simple/);
+    assert.match(simple, /建议落地方式=单人独立完成/);
+    const complex = landingHint({ roomId: "r", text: "重构后端接口并同步数据库迁移，同时补充前端界面和测试", members });
+    assert.match(complex, /复杂度=complex/);
+    assert.match(complex, /建议落地方式=多人协作·conductor/);
   });
 });

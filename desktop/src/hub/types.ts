@@ -160,6 +160,44 @@ export interface VerificationEvidenceDetail {
   artifactRefs?: string[];
 }
 
+/** 结构化等待原因（flow 级，向后兼容旧字符串 waitingFor）；未知 kind 客户端回退旧文案 */
+export interface FlowWaiting {
+  kind: string;
+  phase?: string;
+  since?: number;
+  waitingFor?: string;
+  member?: string;
+  targetMember?: string;
+  taskId?: string;
+  question?: string;
+  nextActions?: string[];
+}
+
+export interface AcceptanceEvidence {
+  taskId?: string;
+  kind?: string;
+  summary?: string;
+  by?: string;
+  exitCode?: number;
+  verdict?: string;
+}
+
+export interface AcceptanceMatrixItem {
+  index?: number;
+  criterion: string;
+  /** satisfied | blocked（失败/阻塞） | unverified；未知值按 unverified 渲染 */
+  status?: string;
+  evidence?: AcceptanceEvidence[];
+}
+
+export interface AcceptanceMatrix {
+  total?: number;
+  satisfied?: number;
+  unverified?: number;
+  blocked?: number;
+  items?: AcceptanceMatrixItem[];
+}
+
 export interface FlowVerification {
   by: string;
   verdict: string;
@@ -226,6 +264,7 @@ export interface FlowTask {
   verifyExitCode?: number;
   verifyStdout?: string;
   verifyStderr?: string;
+  reassigned?: boolean;
 }
 
 export interface ArtifactInfo {
@@ -251,6 +290,10 @@ export interface FlowInfo {
   startedAt?: number;
   finishedAt?: number;
   acceptanceCriteria?: string[];
+  /** 旧字符串等待语义（向后兼容） */
+  waitingFor?: string;
+  waiting?: FlowWaiting;
+  acceptanceMatrix?: AcceptanceMatrix;
   iteration?: number;
   maxIterations?: number | null;
   progress: { done: number; running: number; pending: number; failed: number; total: number };
@@ -273,6 +316,9 @@ export interface FlowCardSnapshot {
   startedAt?: number;
   finishedAt?: number;
   acceptanceCriteria?: string[];
+  waitingFor?: string;
+  waiting?: FlowWaiting;
+  acceptanceMatrix?: AcceptanceMatrix;
   progress: { done: number; running: number; pending: number; failed: number; total: number };
   tasks: FlowTask[];
   supplements?: string[];

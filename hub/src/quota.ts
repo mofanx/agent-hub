@@ -297,8 +297,3 @@ export function getDevinQuota(force = false): Promise<DevinQuota> {
   }
   return inflight;
 }
-
-export function resetDevinQuotaCache(): void {
-  cache = null;
-  inflight = null;
-}

@@ -2018,3 +2018,172 @@ describe("严格回流门控", () => {
     assert.deepEqual(sent, [{ sid: "s2", content: "/goal x" }]);
   });
 });
+
+describe("智能落地方式与房间级协作总线", () => {
+  it("auto 决策 prompt 注入落地方式预判（复杂可拆分 → 多人协作，附理由要求）", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "auto-landing",
+      [
+        { sessionId: "host", name: "host" },
+        { sessionId: "w1", name: "w1" },
+        { sessionId: "w2", name: "w2" },
+      ],
+      "auto",
+      { conductorId: "host" },
+    );
+    const prompts: { sessionId: string; content: unknown }[] = [];
+    const manager = new RoomModeManager(
+      {
+        prompt: async (sid, content) => {
+          prompts.push({ sessionId: sid, content });
+        },
+        isBusy: () => false,
+        cancel: async () => {},
+      },
+      rooms,
+      () => {},
+    );
+    await manager.handle(r, "重构后端接口并同步数据库迁移，同时补充前端界面和测试");
+    const hostPrompt = prompts.find((p) => p.sessionId === "host");
+    assert.ok(hostPrompt, "复杂需求应交主持人决策");
+    const text = String(hostPrompt!.content);
+    assert.match(text, /落地方式自动选择/);
+    assert.match(text, /系统预判/);
+    assert.match(text, /建议落地方式=多人协作/);
+    assert.match(text, /避免双重编排/);
+  });
+
+  it("房间级协作总线：mention 成员也能主动澄清/复核/移交，带预算与防环", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "collab-room",
+      [
+        { sessionId: "a", name: "a" },
+        { sessionId: "b", name: "b" },
+        { sessionId: "c", name: "c" },
+      ],
+      "mention",
+    );
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const manager = new RoomModeManager(
+      {
+        prompt: async (sid, content) => {
+          prompts.push({ sessionId: sid, content: String(content) });
+        },
+        isBusy: () => false,
+        cancel: async () => {},
+      },
+      rooms,
+      (method, params) => {
+        if (method === "room.notice") notices.push(String(params.message));
+      },
+    );
+    await manager.handle(r, "@a 帮我核对这份配置", {});
+    const consumed = await manager.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"clarify","to":"b","question":"这份配置针对哪个环境？","context":"正在核对 config.yml"}}\n```',
+    );
+    assert.equal(consumed, true);
+    assert.ok(notices.some((m) => m.includes("请 @b 澄清")));
+    const ask = prompts.find((p) => p.sessionId === "b")!;
+    assert.ok(ask, "协作请求应转给目标成员");
+    assert.match(ask.content, /澄清/);
+    assert.match(ask.content, /针对哪个环境/);
+    assert.match(ask.content, /正在核对 config.yml/);
+
+    const resumed = await manager.onPromptDone("b", "针对生产环境");
+    assert.equal(resumed, true);
+    const back = prompts.filter((p) => p.sessionId === "a").at(-1)!;
+    assert.match(back.content, /针对生产环境/);
+
+    // 同对重复求助 → 防环拦回（不阻断普通输出）
+    const replayed = await manager.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"clarify","to":"b","question":"到底哪个环境？"}}\n```',
+    );
+    assert.equal(replayed, false);
+    assert.ok(notices.some((m) => m.includes("被拦回") && m.includes("防环")));
+
+    // 移交给 c：一次性转交，不回传原成员（新一轮 @a 回合）
+    await manager.handle(r, "@a 继续处理配置", {});
+    const handoff = await manager.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"handoff","to":"c","question":"交给你输出最终报告","context":"已核对完配置"}}\n```',
+    );
+    assert.equal(handoff, true);
+    assert.ok(notices.some((m) => m.includes("移交给 @c")));
+    const cAsk = prompts.filter((p) => p.sessionId === "c").at(-1)!;
+    assert.match(cAsk.content, /接手/);
+    assert.match(cAsk.content, /已核对完配置/);
+    const cDone = await manager.onPromptDone("c", "最终报告如下：一切正常");
+    assert.equal(cDone, false, "移交后目标成员正常交付，不再回传原成员");
+  });
+
+  it("协作挂起表 TTL 惰性清理：长期不回的挂起交换与过期预算/防环对自动过期，删房也清理", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "collab-ttl",
+      [
+        { sessionId: "a", name: "a" },
+        { sessionId: "b", name: "b" },
+        { sessionId: "c", name: "c" },
+      ],
+      "mention",
+    );
+    const prompts: { sessionId: string; content: string }[] = [];
+    const manager = new RoomModeManager(
+      {
+        prompt: async (sid, content) => {
+          prompts.push({ sessionId: sid, content: String(content) });
+        },
+        isBusy: () => false,
+        cancel: async () => {},
+      },
+      rooms,
+      () => {},
+    );
+    const priv = manager as unknown as {
+      roomCollabs: Map<string, { at: number }>;
+      roomCollabBudget: Map<string, { at: number; count: number }>;
+      roomCollabPairs: Map<string, Map<string, number>>;
+    };
+    await manager.handle(r, "@a 帮我核对配置", {});
+    await manager.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"clarify","to":"b","question":"哪个环境？"}}\n```',
+    );
+    assert.equal(priv.roomCollabs.size, 1);
+    assert.equal(priv.roomCollabBudget.get(r.roomId)?.count, 1);
+    assert.ok(priv.roomCollabPairs.get(r.roomId)?.size);
+
+    // 模拟目标成员 31 分钟未回：挂起交换超 TTL；预算窗口 10 分钟、防环对 5 分钟也已过期
+    const old = Date.now() - 31 * 60 * 1000;
+    for (const ex of priv.roomCollabs.values()) ex.at = old;
+    const b = priv.roomCollabBudget.get(r.roomId)!;
+    b.at = old;
+    for (const pairs of priv.roomCollabPairs.values()) for (const k of pairs.keys()) pairs.set(k, old);
+
+    // 下一次协作总线入口惰性清理
+    await manager.handle(r, "@a 再核对一次", {});
+    const normalDone = await manager.onPromptDone("a", "普通核对结果");
+    assert.equal(normalDone, false);
+    assert.equal(priv.roomCollabs.size, 0, "过期挂起交换应被惰性清理");
+    assert.equal(priv.roomCollabBudget.has(r.roomId), false, "过期预算窗口应被清理");
+    assert.equal(priv.roomCollabPairs.has(r.roomId), false, "过期防环对应被清理");
+
+    // 重新挂起后删房：房间级清理必须抹掉全部协作状态
+    await manager.handle(r, "@a 继续核对字段", {});
+    await manager.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"clarify","to":"b","question":"字段口径？"}}\n```',
+    );
+    assert.equal(priv.roomCollabs.size, 1);
+    manager.onRoomRemoved(r.roomId);
+    assert.equal(priv.roomCollabs.size, 0);
+    assert.equal(priv.roomCollabBudget.has(r.roomId), false);
+    assert.equal(priv.roomCollabPairs.has(r.roomId), false);
+    assert.ok(prompts.some((p) => p.sessionId === "b"));
+  });
+});

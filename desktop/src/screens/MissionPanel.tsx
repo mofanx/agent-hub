@@ -209,7 +209,7 @@ function MissionDraftCard({ draft, room, sessionId, sourceId, S }: { draft: Miss
     : undefined;
   const visibleMission = sourceMission ?? occupied ?? null;
   const statusText = sourceMission
-    ? sourceMission.status === "draft" ? S.missionAutoFailed : S.missionAutoStarted
+    ? sourceMission.status === "draft" ? S.missionDraftPending : S.missionAutoStarted
     : !sourceId
       ? S.missionAutoCreating
       : occupied

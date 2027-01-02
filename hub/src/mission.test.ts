@@ -500,6 +500,41 @@ describe("mission", () => {
     assert.equal(h.manager.get(m.id)?.reasonCode, undefined, "回到常态执行清除等待徽标");
   });
 
+  it("flow done 交付摘要附验收对照：验收标准逐条对照证据，矩阵随 flow 快照透出", async () => {
+    const h = makeHarness(undefined, "conductor");
+    h.setDispatch(async () => {
+      h.state.activeFlow = true;
+      h.state.flow = flowView("f1", "working", [{ id: "t1", status: "running" }]);
+      return { sent: ["s1"], mentioned: [], skipped: [] };
+    });
+    const m = makeMission(h, { acceptanceCriteria: ["列表支持关键词搜索", "附带文档更新"] });
+    await h.manager.start(m.id);
+    h.state.flow = {
+      ...flowView("f1", "done", [
+        {
+          id: "t1",
+          name: "coder",
+          status: "done",
+          task: "为列表实现关键词搜索",
+          output: "已完成",
+          verifyCommand: "npm test",
+          verifyExitCode: 0,
+        },
+      ]),
+      acceptanceCriteria: ["列表支持关键词搜索", "附带文档更新"],
+    };
+    h.state.activeFlow = false;
+    h.manager.syncFlow(h.room.roomId, h.state.flow);
+    const cur = h.manager.get(m.id)!;
+    assert.equal(cur.status, "closed");
+    assert.ok(cur.output?.includes("验收对照"), "交付摘要应含验收对照段");
+    assert.match(cur.output ?? "", /✓ 1\. 列表支持关键词搜索/);
+    assert.match(cur.output ?? "", /\? 2\. 附带文档更新/);
+    const flow = cur.flow as { acceptanceMatrix?: { satisfied: number; unverified: number } } | undefined;
+    assert.equal(flow?.acceptanceMatrix?.satisfied, 1);
+    assert.equal(flow?.acceptanceMatrix?.unverified, 1);
+  });
+
   it("flow done → review（非 closed）；failed 任务 → closed/flow-tasks-failed", async () => {
     const h = makeHarness(undefined, "conductor");
     h.setDispatch(async () => {

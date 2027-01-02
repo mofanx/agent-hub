@@ -17,6 +17,7 @@ import {
   extrasBlock,
   helpRequestPrompt,
   helpResumePrompt,
+  leftoverFollowUpDescription,
   openTopicsSection,
   parallelSummarizerPrompt,
   peerReviewTaskDescription,
@@ -346,5 +347,56 @@ describe("prompts 模板集中化", () => {
     assert.equal(missionDraftFollowUp("好的就按你说的", "你是谁？"), false);
     assert.equal(missionDraftFollowUp("帮我写个验收测试", "帮我建个目标工单"), false);
     assert.equal(missionDraftFollowUp("继续", undefined), false);
+  });
+});
+
+describe("AI↔AI 协作与落地方式 prompt 段", () => {
+  it("autoDecisionPrompt 注入落地方式自动选择原则与系统预判", () => {
+    const out = autoDecisionPrompt({
+      roomName: "room",
+      members: "host (id: h)、w1 (id: w1)",
+      boardText: "",
+      historyText: "",
+      text: "重构后端并补测试",
+      landingHint: "系统预判（供参考）：复杂度=complex；可拆分性=可拆分；建议落地方式=多人协作·conductor；理由：可拆分",
+    });
+    assert.match(out, /落地方式自动选择/);
+    assert.match(out, /不引入额外成员成本/);
+    assert.match(out, /reason 必须写出为什么选/);
+    assert.match(out, /系统预判/);
+    assert.match(out, /避免双重编排/);
+  });
+
+  it("workerTaskPrompt 声明 AI 间协作总线（clarify/review/handoff）与预算", () => {
+    const out = workerTaskPrompt({ taskId: "t1", task: "实现接口" });
+    assert.match(out, /AI 间协作总线/);
+    assert.match(out, /"collab":\{"type":"clarify\|review\|handoff"/);
+    assert.match(out, /防环/);
+    assert.match(out, /预算/);
+  });
+
+  it("遗留项自动收敛：follow-up 任务无需用户确认，汇总说明已自动消化与仍需用户拍板", () => {
+    const task = leftoverFollowUpDescription(["补充边界用例（非阻断，后续小项）"]);
+    assert.match(task, /\[遗留自动收敛\]/);
+    assert.match(task, /补充边界用例/);
+    assert.match(task, /无需任何确认，直接处理完成/);
+    assert.match(task, /需要用户拍板/);
+    const sum = conductorSummarizePrompt({
+      roomName: "team",
+      goal: "g",
+      criteria: ["c1"],
+      hasFailures: false,
+      resultLines: ["- [t1] @a: done"],
+      hasChecks: false,
+      unverifiedDone: [],
+      leftoverLines: [
+        "已自动消化的遗留项：补充边界用例",
+        "仍需用户拍板/处理的遗留项：是否发版",
+      ],
+    });
+    assert.match(sum, /遗留项处置情况/);
+    assert.match(sum, /不要再要求用户确认是否处理/);
+    assert.match(sum, /已自动消化的遗留项/);
+    assert.match(sum, /仍需用户拍板的事项/);
   });
 });

@@ -652,6 +652,31 @@ export interface Strings {
   flowStripLocate: string;
   flowStripExpand: string;
   flowWaitingUser: string;
+  flowWaitingTitle: string;
+  flowWaitingQuestionLabel: string;
+  flowWaitingWaitForFmt: string;
+  flowWaitingRequesterFmt: string;
+  flowWaitingTargetFmt: string;
+  flowWaitingNextActionsLabel: string;
+  flowWaitingKindUserClarification: string;
+  flowWaitingKindHelpUser: string;
+  flowWaitingKindPeerHelp: string;
+  flowWaitingKindMemberBusy: string;
+  flowWaitingKindUserRetry: string;
+  flowWaitingKindBudget: string;
+  flowWaitingKindConductorBusy: string;
+  flowWaitingActionAnswer: string;
+  flowWaitingActionWait: string;
+  flowWaitingActionStop: string;
+  flowWaitingActionRetry: string;
+  flowWaitingActionReassign: string;
+  flowMatrixTitle: string;
+  flowMatrixSummaryFmt: string;
+  flowMatrixSatisfied: string;
+  flowMatrixFailed: string;
+  flowMatrixUnverified: string;
+  flowMatrixNoEvidence: string;
+  flowMatrixExitFmt: string;
   retryAllFailed: string;
   flowCardPendingFmt: string;
   previewFailedFmt: string;
@@ -788,6 +813,8 @@ export interface Strings {
   missionScheduleDraftOnly: string;
   missionTimeLabel: string;
   missionDraftClose: string;
+  missionDraftPending: string;
+  missionDraftGuideFmt: string;
   missionAcceptedNote: string;
   taskTemplateLocked: string;
   taskTemplateRebuild: string;
@@ -1485,6 +1512,31 @@ const zh: Strings = {
   flowStripLocate: "定位到编排卡",
   flowStripExpand: "展开任务列表",
   flowWaitingUser: "等待你",
+  flowWaitingTitle: "正在等待",
+  flowWaitingQuestionLabel: "等待原因",
+  flowWaitingWaitForFmt: "等待 %s",
+  flowWaitingRequesterFmt: "求助人：%s",
+  flowWaitingTargetFmt: "等待对象：%s",
+  flowWaitingNextActionsLabel: "下一步可选",
+  flowWaitingKindUserClarification: "等待你澄清需求细节",
+  flowWaitingKindHelpUser: "成员向你求助",
+  flowWaitingKindPeerHelp: "等待成员互助回复",
+  flowWaitingKindMemberBusy: "等待成员空闲",
+  flowWaitingKindUserRetry: "等待你决定是否重试",
+  flowWaitingKindBudget: "已触达预算上限，等待你处理",
+  flowWaitingKindConductorBusy: "等待指挥家推进",
+  flowWaitingActionAnswer: "回复澄清",
+  flowWaitingActionWait: "等待推进",
+  flowWaitingActionStop: "停止流程",
+  flowWaitingActionRetry: "重试失败任务",
+  flowWaitingActionReassign: "改派失败任务",
+  flowMatrixTitle: "验收对照",
+  flowMatrixSummaryFmt: "共 %s 条 · 满足 %s · 未通过 %s · 待验证 %s",
+  flowMatrixSatisfied: "满足",
+  flowMatrixFailed: "未通过",
+  flowMatrixUnverified: "待验证",
+  flowMatrixNoEvidence: "暂无可核对证据",
+  flowMatrixExitFmt: "退出码 %s",
   retryAllFailed: "重试失败任务",
   flowCardPendingFmt: "%s 个任务待执行",
   previewFailedFmt: "预览失败：%s",
@@ -1621,6 +1673,8 @@ const zh: Strings = {
   missionScheduleDraftOnly: "默认只创建待确认草稿；勾选自动启动将立即派发。",
   missionTimeLabel: "每日时间 (HH:mm)",
   missionDraftClose: "关闭草稿",
+  missionDraftPending: "工单草稿（未自动启动，可随时启动）",
+  missionDraftGuideFmt: "已生成工单草稿（暂未启动）：目标「%s」——需要时可在工单卡启动或取消。",
   missionAcceptedNote: "验收说明",
   taskTemplateLocked: "定时目标的契约与目标已冻结",
   taskTemplateRebuild: "修改契约/目标需删除后重新创建定时任务",
@@ -2318,6 +2372,31 @@ const en: Strings = {
   flowStripLocate: "Locate flow card",
   flowStripExpand: "Expand task list",
   flowWaitingUser: "Waiting for you",
+  flowWaitingTitle: "Waiting",
+  flowWaitingQuestionLabel: "Waiting on",
+  flowWaitingWaitForFmt: "Waiting for %s",
+  flowWaitingRequesterFmt: "From: %s",
+  flowWaitingTargetFmt: "Waiting on: %s",
+  flowWaitingNextActionsLabel: "Next steps",
+  flowWaitingKindUserClarification: "Waiting for your clarification",
+  flowWaitingKindHelpUser: "A member needs your help",
+  flowWaitingKindPeerHelp: "Waiting for a peer reply",
+  flowWaitingKindMemberBusy: "Waiting for a busy member",
+  flowWaitingKindUserRetry: "Waiting for your retry decision",
+  flowWaitingKindBudget: "Budget limit reached — waiting for you",
+  flowWaitingKindConductorBusy: "Waiting for the conductor",
+  flowWaitingActionAnswer: "Reply / clarify",
+  flowWaitingActionWait: "Wait",
+  flowWaitingActionStop: "Stop flow",
+  flowWaitingActionRetry: "Retry failed tasks",
+  flowWaitingActionReassign: "Reassign failed tasks",
+  flowMatrixTitle: "Acceptance check",
+  flowMatrixSummaryFmt: "%s total · %s satisfied · %s failed · %s unverified",
+  flowMatrixSatisfied: "Satisfied",
+  flowMatrixFailed: "Failed",
+  flowMatrixUnverified: "Unverified",
+  flowMatrixNoEvidence: "No evidence to check yet",
+  flowMatrixExitFmt: "exit %s",
   retryAllFailed: "Retry failed tasks",
   flowCardPendingFmt: "%s pending",
   previewFailedFmt: "Preview failed: %s",
@@ -2454,6 +2533,8 @@ const en: Strings = {
   missionScheduleDraftOnly: "Creates a pending draft by default; enabling auto start dispatches immediately.",
   missionTimeLabel: "Daily time (HH:mm)",
   missionDraftClose: "Close draft",
+  missionDraftPending: "Draft mission (not started automatically — start anytime)",
+  missionDraftGuideFmt: "Draft mission created (not started): \"%s\" — start or cancel it on the mission card whenever you need.",
   missionAcceptedNote: "Acceptance note",
   taskTemplateLocked: "Mission template contract and target are frozen",
   taskTemplateRebuild: "To change contract/target, delete and recreate the scheduled task",

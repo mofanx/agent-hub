@@ -6,12 +6,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import {
   ConductorOrchestrator,
+  buildAcceptanceMatrix,
+  classifyTaskFailure,
+  extractLeftoverItems,
+  isUserDecisionLeftover,
   parseTasks,
   extractTaskResult,
   extractHelpRequest,
   runIsolatedCheck,
   parseIsolatedChecks,
   workspaceSnapshotHash,
+  type AcceptanceMatrixTask,
+  type FlowWaiting,
 } from "./conductor.js";
 import { createPromptDoneParams, promptDoneInternalOutput, toPublicHubEvent } from "./agent.js";
 import { RoomManager, type Room } from "./room.js";
@@ -3630,4 +3636,757 @@ describe("conductor", () => {
     assert.equal(t1.automaticCheck?.reason, "command_mismatch");
   });
 
+  it("flow.waiting 结构化等待原因：主持人在途 / 用户澄清 / 成员协助，旧等待字段保持兼容", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "waiting-reasons",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "worker1", name: "a" },
+        { sessionId: "worker2", name: "b" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const orchestrator = new ConductorOrchestrator(
+      { prompt: async () => {}, isBusy: () => false },
+      rooms,
+      () => {},
+    );
+    await orchestrator.start(r, "写个口号");
+    const planning = orchestrator.getFlow(r.roomId) as { waiting?: FlowWaiting; waitingFor?: string };
+    assert.equal(planning.waiting?.kind, "conductor-busy");
+    assert.equal(planning.waiting?.phase, "planning");
+    assert.ok(planning.waiting?.nextActions.includes("wait"));
+    assert.equal(planning.waitingFor, undefined, "规划阶段不改变旧字符串字段语义");
+
+    await orchestrator.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[],"questions":["什么主题？"]}\n```',
+    );
+    const clar = orchestrator.getFlow(r.roomId) as { waiting?: FlowWaiting; waitingFor?: string };
+    assert.equal(clar.waiting?.kind, "user-clarification");
+    assert.equal(clar.waiting?.phase, "awaiting-input");
+    assert.equal(clar.waiting?.waitingFor, "user", "旧字符串语义一致：user");
+    assert.match(clar.waiting?.question ?? "", /什么主题/);
+    assert.ok(clar.waiting?.nextActions.includes("answer"));
+
+    assert.equal(orchestrator.answerClarification(r.roomId, "MoonTeaClub"), true);
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    await orchestrator.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现接口"}]}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    await orchestrator.onPromptDone(
+      "worker1",
+      '```json\n{"help":{"to":"b","question":"验收口径是什么？"}}\n```',
+    );
+    const peer = orchestrator.getFlow(r.roomId) as { waiting?: FlowWaiting };
+    assert.equal(peer.waiting?.kind, "peer-help");
+    assert.equal(peer.waiting?.taskId, "t1");
+    assert.match(peer.waiting?.targetMember ?? "", /b/);
+    assert.match(peer.waiting?.member ?? "", /a/);
+    assert.match(peer.waiting?.question ?? "", /验收口径/);
+    assert.ok(peer.waiting?.nextActions.includes("wait"));
+  });
+
+  it("flow.waiting：向用户求助 → help-user；交还用户 → user-retry 且保留旧 waitingFor 字符串", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "waiting-user-help",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "worker1", name: "a" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const orchestrator = new ConductorOrchestrator(
+      { prompt: async () => {}, isBusy: () => false },
+      rooms,
+      () => {},
+    );
+    await orchestrator.start(r, "任务");
+    await orchestrator.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现"}]}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    await orchestrator.onPromptDone(
+      "worker1",
+      '```json\n{"help":{"to":"user","question":"要不要兼容旧版？"}}\n```',
+    );
+    const help = orchestrator.getFlow(r.roomId) as { waiting?: FlowWaiting; phase?: string };
+    assert.equal(help.waiting?.kind, "help-user");
+    assert.equal(help.waiting?.waitingFor, "user");
+    assert.equal(help.waiting?.taskId, "t1");
+    assert.match(help.waiting?.question ?? "", /兼容旧版/);
+    assert.ok(help.waiting?.nextActions.includes("answer"));
+
+    // 全部派发失败 → 交还用户：waiting = user-retry，同时保留旧 waitingFor 字符串
+    const rooms2 = new RoomManager();
+    const r2 = rooms2.create(
+      "waiting-user-retry",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "worker1", name: "a" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const notices: string[] = [];
+    const orch2 = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId) => {
+          if (sessionId !== "conductor") throw new Error("worker unavailable");
+        },
+        isBusy: () => false,
+      },
+      rooms2,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orch2.start(r2, "任务");
+    await orch2.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现"}]}\n```',
+    );
+    for (let i = 0; i < 80; i++) {
+      await new Promise((res) => setTimeout(res, 1));
+      if ((orch2.getFlow(r2.roomId) as { phase?: string } | undefined)?.phase === "awaiting-retry") break;
+    }
+    const handback = orch2.getFlow(r2.roomId) as { waiting?: FlowWaiting; waitingFor?: string; phase?: string };
+    assert.equal(handback.phase, "awaiting-retry");
+    assert.equal(handback.waitingFor, "user", "旧字符串字段保持向后兼容");
+    assert.equal(handback.waiting?.kind, "user-retry");
+    assert.equal(handback.waiting?.waitingFor, "user");
+    assert.ok(handback.waiting?.nextActions.includes("retry"));
+    assert.ok(handback.waiting?.nextActions.includes("stop"));
+    assert.ok(notices.some((m) => m.includes("连续派发失败") || m.includes("安全上限")));
+  });
+
+  it("失败任务自动改派一次：同能力空闲成员接手并注入改派提示；无可用成员保持交还用户", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "reassign-available",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "gone", name: "a" },
+        { sessionId: "idle", name: "b" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orchestrator = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+        has: (sid) => sid !== "gone",
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orchestrator.start(r, "任务");
+    await orchestrator.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现接口"}]}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    const flow = orchestrator.getFlow(r.roomId) as {
+      tasks: { id: string; sessionId: string; reassigned?: boolean }[];
+    };
+    const t1 = flow.tasks.find((t) => t.id === "t1")!;
+    assert.equal(t1.sessionId, "idle", "会话失效任务应改派给空闲成员");
+    assert.equal(t1.reassigned, true);
+    const dispatched = prompts.find((p) => p.sessionId === "idle");
+    assert.ok(dispatched, "改派后应向新成员派发");
+    assert.match(dispatched!.content, /改派提示/);
+    assert.match(dispatched!.content, /实现接口/);
+    assert.ok(notices.some((m) => m.includes("已自动改派")));
+    assert.match(JSON.stringify(orchestrator.export()), /"reassigned":true/, "改派标记随快照持久化");
+
+    // 无可用成员：不改派，保持原交还用户路径
+    const rooms2 = new RoomManager();
+    const r2 = rooms2.create(
+      "reassign-none",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "gone", name: "a" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const notices2: string[] = [];
+    const orch2 = new ConductorOrchestrator(
+      { prompt: async () => {}, isBusy: () => false, has: (sid) => sid !== "gone" },
+      rooms2,
+      (n) => notices2.push(n.message),
+      undefined,
+      0,
+    );
+    await orch2.start(r2, "任务");
+    await orch2.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现接口"}]}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    const flow2 = orch2.getFlow(r2.roomId) as {
+      phase: string;
+      waiting?: FlowWaiting;
+      tasks: { id: string; status: string }[];
+    };
+    assert.equal(flow2.phase, "awaiting-retry");
+    assert.equal(flow2.tasks.find((t) => t.id === "t1")?.status, "failed");
+    assert.equal(flow2.waiting?.kind, "user-retry");
+    assert.ok(notices2.some((m) => m.includes("所有子任务均失败")));
+  });
+
+  it("buildAcceptanceMatrix：结构化证据才算 satisfied，失败 blocked，无证据 unverified，不伪造", () => {
+    const tasks: AcceptanceMatrixTask[] = [
+      { id: "t1", task: "为列表实现关键词搜索", status: "done", output: "已添加搜索框", verifyCommand: "npm test", verifyExitCode: 0 },
+      { id: "t2", task: "补充搜索文档", status: "done", output: "docs updated", verifications: [{ by: "reviewer", verdict: "pass" }] },
+      { id: "t3", task: "检查样式回归", status: "done", output: "看起来没问题" },
+      { id: "t4", task: "修复导出按钮", status: "done", output: "改好了", automaticCheck: { status: "exited_nonzero", exitCode: 1 } },
+      { id: "t5", task: "调整列表排序", status: "failed", failureMessage: "成员会话已失效" },
+    ];
+    const m = buildAcceptanceMatrix(
+      ["列表支持关键词搜索", "搜索文档已更新", "样式检查通过", "导出按钮修复完成", "列表排序", "完全无关的一项"],
+      tasks,
+    );
+    assert.equal(m.total, 6);
+    const expected = ["satisfied", "satisfied", "unverified", "blocked", "blocked", "unverified"] as const;
+    for (let i = 0; i < expected.length; i++) {
+      assert.equal(m.items[i]!.status, expected[i], `item ${i} (${m.items[i]!.criterion})`);
+    }
+    assert.equal(m.satisfied, 2);
+    assert.equal(m.blocked, 2);
+    assert.equal(m.unverified, 2);
+    assert.equal(m.items[0]!.evidence[0]?.kind, "verify_command");
+    assert.equal(m.items[0]!.evidence[0]?.exitCode, 0);
+    assert.equal(m.items[1]!.evidence[0]?.kind, "peer_verification");
+    assert.equal(m.items[3]!.evidence[0]?.kind, "automatic_check");
+    assert.equal(m.items[5]!.evidence.length, 0, "无匹配任务不伪造证据");
+
+    const genericText = "交付结果满足用户目标，并包含必要的实现与验证证据";
+    const generic = buildAcceptanceMatrix([genericText], tasks.filter((t) => ["t1", "t2", "t3"].includes(t.id!)));
+    assert.equal(generic.items[0]!.status, "satisfied", "通用默认验收项按全 flow 证据判定");
+    const noEvidence = buildAcceptanceMatrix([genericText], [{ id: "t9", task: "随便做点", status: "done", output: "口头说完成" }]);
+    assert.equal(noEvidence.items[0]!.status, "unverified", "仅口头输出不得判 satisfied");
+  });
+
+  it("getFlow 快照带 acceptanceMatrix：工单验收项与任务证据逐条对照", async () => {
+    const rooms = new RoomManager();
+    const r = rooms.create(
+      "matrix-flow",
+      [
+        { sessionId: "conductor", name: "leader" },
+        { sessionId: "worker", name: "coder" },
+      ],
+      "conductor",
+      { conductorId: "conductor" },
+    );
+    const orchestrator = new ConductorOrchestrator(
+      { prompt: async () => {}, isBusy: () => false },
+      rooms,
+      () => {},
+    );
+    await orchestrator.start(r, "实现搜索", undefined, undefined, undefined, "列表支持关键词搜索", {
+      goal: "列表支持关键词搜索",
+      acceptanceCriteria: ["列表支持关键词搜索", "附带文档更新"],
+    });
+    await orchestrator.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"worker","task":"为列表实现关键词搜索"}]}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    await orchestrator.onPromptDone(
+      "worker",
+      '```json\n{"text":"搜索已完成","artifacts":[{"type":"file","path":"src/search.ts","summary":"新增搜索"}],"verifyCommand":"npm test","verifyExitCode":0}\n```',
+    );
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+    const flow = orchestrator.getFlow(r.roomId) as {
+      acceptanceCriteria: string[];
+      acceptanceMatrix?: {
+        total: number;
+        satisfied: number;
+        unverified: number;
+        items: { criterion: string; status: string; evidence: { kind: string; exitCode?: number }[] }[];
+      };
+    };
+    assert.deepEqual(flow.acceptanceCriteria, ["列表支持关键词搜索", "附带文档更新"]);
+    const matrix = flow.acceptanceMatrix;
+    assert.ok(matrix, "flow 快照应携带 acceptanceMatrix");
+    assert.equal(matrix!.total, 2);
+    assert.equal(matrix!.items[0]!.status, "satisfied");
+    assert.equal(matrix!.items[0]!.evidence[0]!.kind, "verify_command");
+    assert.equal(matrix!.items[0]!.evidence[0]!.exitCode, 0);
+    assert.equal(matrix!.items[1]!.status, "unverified", "无证据的验收项不得伪造满足");
+  });
+
+});
+
+describe("AI↔AI 协作总线与失败自动处理", () => {
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+  };
+  const mkRoom = (id: string, members: { sessionId: string; name: string }[]) => {
+    const rooms = new RoomManager();
+    const room = rooms.create(id, members, "conductor", { conductorId: members[0]!.sessionId });
+    return { rooms, room };
+  };
+
+  it("协作总线：成员主动澄清带轮次与防环预算，答复转回续跑，重复/反向请求拦回自行决策", async () => {
+    const { rooms, room } = mkRoom("collab-clarify", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+      { sessionId: "b", name: "b" },
+    ]);
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orch = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orch.start(room, "任务");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现接口"}]}\n```');
+    await settle();
+
+    const consumed = await orch.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"clarify","to":"b","question":"字段口径是什么？","context":"正在写接口"}}\n```',
+    );
+    assert.equal(consumed, room.roomId);
+    const flow1 = orch.getFlow(room.roomId) as {
+      tasks: { id: string; status: string; waitingFor?: string }[];
+    };
+    const t1 = flow1.tasks.find((t) => t.id === "t1")!;
+    assert.equal(t1.status, "running");
+    assert.equal(t1.waitingFor, "b");
+    const ask = prompts.find((p) => p.sessionId === "b")!;
+    assert.ok(ask, "澄清请求应转给目标成员");
+    assert.match(ask.content, /澄清/);
+    assert.match(ask.content, /字段口径/);
+    assert.match(ask.content, /正在写接口/);
+    assert.ok(notices.some((m) => m.includes("请 @b 澄清")));
+
+    // 目标成员答复 → 转回原请求者且告知剩余协作次数
+    await orch.onPromptDone("b", "口径=snake_case");
+    const resume = prompts.filter((p) => p.sessionId === "a").at(-1)!;
+    assert.match(resume.content, /口径=snake_case/);
+    assert.match(resume.content, /剩余 1 次/);
+
+    // 同一对象重复澄清 → 防环拦回，不再转给 b，按当前输出继续（随后可按常规流程注入独立复核）
+    await orch.onPromptDone("a", '```json\n{"collab":{"type":"clarify","to":"b","question":"再确认一次？"}}\n```');
+    await settle();
+    assert.equal(
+      prompts.filter((p) => p.sessionId === "b" && p.content.includes("请你澄清")).length,
+      1,
+      "防环命中不得再向同一成员转发澄清请求",
+    );
+    assert.ok(notices.some((m) => m.includes("被拦回") && m.includes("防环")));
+  });
+
+  it("协作总线：review 请求转独立复核，handoff 将任务移交给同伴接手（每任务一次）", async () => {
+    const { rooms, room } = mkRoom("collab-review-handoff", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+      { sessionId: "b", name: "b" },
+    ]);
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orch = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orch.start(room, "任务");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现接口"}]}\n```');
+    await settle();
+
+    // review 协作：请求独立复核
+    await orch.onPromptDone("a", '```json\n{"collab":{"type":"review","to":"b","question":"请独立复核实现"}}\n```');
+    const reviewAsk = prompts.find((p) => p.sessionId === "b")!;
+    assert.match(reviewAsk.content, /独立复核/);
+    assert.match(reviewAsk.content, /请独立复核实现/);
+    await orch.onPromptDone("b", "复核完成：实现符合约定");
+    assert.ok(notices.some((m) => m.includes("已完成对 @a 的独立复核")));
+    const resume = prompts.filter((p) => p.sessionId === "a").at(-1)!;
+    assert.match(resume.content, /复核完成/);
+
+    // handoff：把任务移交同伴，任务 owner 变更并带移交说明派发
+    await orch.onPromptDone(
+      "a",
+      '```json\n{"collab":{"type":"handoff","to":"b","question":"交给你继续完成后端部分","context":"已完成接口层"}}\n```',
+    );
+    await settle();
+    const flow = orch.getFlow(room.roomId) as {
+      tasks: { id: string; sessionId: string }[];
+    };
+    assert.equal(flow.tasks.find((t) => t.id === "t1")!.sessionId, "b", "任务应移交给目标成员");
+    const handoffPrompt = prompts.filter((p) => p.sessionId === "b").at(-1)!;
+    assert.match(handoffPrompt.content, /移交说明/);
+    assert.match(handoffPrompt.content, /已完成接口层/);
+    assert.match(handoffPrompt.content, /交给你继续完成/);
+    assert.ok(notices.some((m) => m.includes("移交给 @b")));
+  });
+
+  it("失败分类：需求不明确/能力不匹配/依赖失败/可重试 分流", () => {
+    assert.equal(classifyTaskFailure({ failureMessage: "需求不明确：缺少接口规格" }), "ambiguous");
+    assert.equal(classifyTaskFailure({ failureMessage: "成员会话已失效" }), "capability");
+    assert.equal(classifyTaskFailure({ failureMessage: "前置依赖任务失败" }), "dependency");
+    assert.equal(classifyTaskFailure({ failureMessage: "执行回合中断" }), "retryable");
+    assert.equal(classifyTaskFailure({}), "retryable");
+  });
+
+  it("失败自动处理：全失败时先 AI 内部重规划一次（不先交还用户），成员≥2 才触发自动重规划", async () => {
+    const { rooms, room } = mkRoom("auto-replan", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+      { sessionId: "b", name: "b" },
+    ]);
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orch = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+        // 只有主持人可用：两名 worker 会话均失效 → 不能改派（无候选）→ 走内部重规划
+        has: (sid) => sid === "conductor",
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orch.start(room, "任务");
+    await orch.onPromptDone(
+      "conductor",
+      '```json\n{"tasks":[{"id":"t1","to":"a","task":"改前端"},{"id":"t2","to":"b","task":"改后端"}]}\n```',
+    );
+    await settle();
+    const flow = orch.getFlow(room.roomId) as { phase: string };
+    assert.equal(flow.phase, "planning", "全失败且成员≥2 应自动进入重规划而非直接交还用户");
+    assert.ok(notices.some((m) => m.includes("已自动重规划")));
+    const replan = prompts.filter((p) => p.sessionId === "conductor").at(-1)!;
+    assert.match(replan.content, /子任务自动失败后的重规划约束/);
+    assert.match(replan.content, /能力/);
+    assert.ok(!notices.some((m) => m.includes("所有子任务均失败")));
+  });
+
+  it("复核结论回注：独立复核 non-pass 时向原执行者追加一次修正任务并带上复核结论", async () => {
+    const { rooms, room } = mkRoom("peer-fix", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "coder" },
+      { sessionId: "b", name: "skeptic" },
+    ]);
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orch = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    await orch.start(room, "实现排序");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现排序"}]}\n```');
+    await settle();
+    await orch.onPromptDone("a", '```json\n{"text":"实现完成","artifacts":[{"type":"file","path":"sort.ts","summary":"实现"}]}\n```');
+    await settle();
+    const reviewAsk = prompts.filter((p) => p.sessionId === "b").at(-1)!;
+    assert.match(reviewAsk.content, /质疑/);
+
+    await orch.onPromptDone(
+      "b",
+      '```json\n{"text":"复核不通过","verify":[{"task":"t1","verdict":"fail","evidence":{"summary":"缺少边界用例"}}]}\n```',
+    );
+    await settle();
+    const flow = orch.getFlow(room.roomId) as {
+      tasks: { id: string; sessionId: string; status: string }[];
+    };
+    const fix = flow.tasks.find((t) => t.id === "fix-t1");
+    assert.ok(fix, "复核未通过应生成修正任务");
+    assert.equal(fix!.sessionId, "a", "修正任务回注给原执行者");
+    assert.ok(notices.some((m) => m.includes("复核结论回注")));
+    const fixPrompt = prompts.filter((p) => p.sessionId === "a").at(-1)!;
+    assert.match(fixPrompt.content, /复核修正/);
+    assert.match(fixPrompt.content, /缺少边界用例/);
+  });
+});
+
+describe("遗留项自动收敛（群聊内消化可解决遗留，只有需用户拍板才交还）", () => {
+  const settle = async () => {
+    for (let i = 0; i < 10; i++) await new Promise((res) => setImmediate(res));
+  };
+  const mkOrch = (
+    id: string,
+    members: { sessionId: string; name: string }[],
+    hooks: { has?: (sid: string) => boolean; maxRounds?: number } = {},
+  ) => {
+    const rooms = new RoomManager();
+    const room = rooms.create(id, members, "conductor", {
+      conductorId: members[0]!.sessionId,
+      ...(hooks.maxRounds !== undefined ? { maxRounds: hooks.maxRounds } : {}),
+    });
+    const prompts: { sessionId: string; content: string }[] = [];
+    const notices: string[] = [];
+    const orch = new ConductorOrchestrator(
+      {
+        prompt: async (sessionId, content) => {
+          prompts.push({ sessionId, content: String(content) });
+        },
+        isBusy: () => false,
+        ...(hooks.has ? { has: hooks.has } : {}),
+      },
+      rooms,
+      (n) => notices.push(n.message),
+      undefined,
+      0,
+    );
+    return { rooms, room, prompts, notices, orch };
+  };
+
+  it("extractLeftoverItems：识别遗留/待跟进/观察点/TODO，空声明不算，区分需用户拍板项", () => {
+    const text = [
+      "已完成主任务。",
+      "- 遗留事项：无",
+      "未解决或待确认事项：无",
+      "全部完成，无遗留事项。",
+      "- 非阻断观察点：roomCollabs 长期不回会残留内存，建议后续小项跟进",
+      "- TODO: 补充 README 示例",
+      "- 工作区改动尚未提交：是否发版与版本号同步留给用户决定",
+    ].join("\n");
+    const items = extractLeftoverItems(text);
+    assert.equal(items.length, 3, items.join(" | "));
+    assert.ok(items.some((i) => i.includes("观察点")));
+    assert.ok(items.some((i) => i.includes("TODO")));
+    assert.ok(items.some((i) => i.includes("发版")));
+    assert.equal(items.some((i) => i.includes("遗留事项：无")), false);
+    assert.equal(isUserDecisionLeftover(items.find((i) => i.includes("发版"))!), true);
+    assert.equal(isUserDecisionLeftover(items.find((i) => i.includes("TODO"))!), false);
+  });
+
+  it("验收通过后检测到可解决遗留项：自动派生 follow-up 任务并通知，消化后汇总说明已自动消化，不要求用户确认", async () => {
+    const { room, prompts, notices, orch } = mkOrch("leftover-auto", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+    ]);
+    await orch.start(room, "实现功能");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现功能"}]}\n```');
+    await settle();
+    await orch.onPromptDone("a", "功能已实现。\n- 非阻断观察点：补充边界用例，建议后续小项跟进");
+    await settle();
+    await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"主目标达成"}\n```');
+    await settle();
+    const flow1 = orch.getFlow(room.roomId) as {
+      phase: string;
+      rounds: number;
+      tasks: { id: string; sessionId: string; status: string; task: string }[];
+      autoDigestedLeftovers?: string[];
+    };
+    assert.equal(flow1.phase, "working");
+    const leftover = flow1.tasks.find((t) => t.id === "leftover-1");
+    assert.ok(leftover, "应自动派生遗留收敛任务");
+    assert.equal(leftover!.sessionId, "a");
+    assert.match(leftover!.task, /\[遗留自动收敛\]/);
+    assert.match(leftover!.task, /边界用例/);
+    assert.ok(flow1.autoDigestedLeftovers?.some((i) => i.includes("边界用例")));
+    assert.equal(flow1.rounds, 2, "自动收敛计入既有轮次预算");
+    assert.ok(
+      notices.some(
+        (m) =>
+          m.includes("验收已通过") && m.includes("自动在同一房间派生收敛任务") && m.includes("无需你确认"),
+      ),
+      notices.join("\n"),
+    );
+    const followPrompt = prompts.filter((p) => p.sessionId === "a").at(-1)!;
+    assert.match(followPrompt.content, /遗留自动收敛/);
+    assert.match(followPrompt.content, /无需任何确认/);
+
+    // 遗留任务完成后再次验收 → 进入汇总并说明已自动消化（不再派生第二轮）
+    await orch.onPromptDone("a", "已补充边界用例并通过测试");
+    await settle();
+    await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"全部达标"}\n```');
+    await settle();
+    const flow2 = orch.getFlow(room.roomId) as {
+      phase: string;
+      tasks: { id: string }[];
+      leftoverRounds?: number;
+    };
+    assert.equal(flow2.phase, "summarizing");
+    assert.equal(flow2.tasks.some((t) => t.id === "leftover-2"), false, "每 flow 最多一次遗留收敛");
+    const sumPrompt = prompts.filter((p) => p.sessionId === "conductor").at(-1)!;
+    assert.match(sumPrompt.content, /遗留项处置情况/);
+    assert.match(sumPrompt.content, /已自动消化的遗留项/);
+    assert.match(sumPrompt.content, /边界用例/);
+    assert.match(sumPrompt.content, /不要再要求用户确认/);
+    assert.ok(notices.some((m) => m.includes("遗留项处置") && m.includes("已自动消化的遗留项")));
+    await orch.onPromptDone("conductor", "最终总结");
+    assert.equal(orch.hasActiveFlow(room.roomId), false);
+  });
+
+  it("需用户拍板的遗留项只记录不自动派发，交汇总提示剩余事项", async () => {
+    const { room, prompts, notices, orch } = mkOrch("leftover-user", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+    ]);
+    await orch.start(room, "实现功能");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现功能"}]}\n```');
+    await settle();
+    await orch.onPromptDone("a", "功能已实现并提交。\n- 工作区改动尚未提交：是否发版与版本号同步留给用户决定");
+    await settle();
+    await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"主目标达成"}\n```');
+    await settle();
+    const flow = orch.getFlow(room.roomId) as {
+      phase: string;
+      tasks: { id: string }[];
+      pendingUserLeftovers?: string[];
+    };
+    assert.equal(flow.phase, "summarizing");
+    assert.equal(flow.tasks.some((t) => /^leftover-/.test(t.id)), false, "需用户拍板项不得自动派发");
+    assert.ok(flow.pendingUserLeftovers?.some((i) => i.includes("发版")));
+    const sumPrompt = prompts.filter((p) => p.sessionId === "conductor").at(-1)!;
+    assert.match(sumPrompt.content, /仍需用户拍板/);
+    assert.match(sumPrompt.content, /发版/);
+    assert.ok(notices.some((m) => m.includes("遗留项处置") && m.includes("仍需用户拍板")));
+  });
+
+  it("超出自动收敛上限被跳过的遗留项带原因进入 pendingUserLeftovers，汇总与通知不凭空消失", async () => {
+    const { room, prompts, notices, orch } = mkOrch("leftover-overflow", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+    ]);
+    await orch.start(room, "实现功能");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现功能"}]}\n```');
+    await settle();
+    await orch.onPromptDone(
+      "a",
+      "实现完成。\n- TODO: 遗留项一：补充 README 示例\n- TODO: 遗留项二：补充边界用例\n- TODO: 遗留项三：补充性能基准\n- TODO: 遗留项四：补充迁移说明\n- TODO: 遗留项五：补充错误码表",
+    );
+    await settle();
+    await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"主目标达成"}\n```');
+    await settle();
+    const flow1 = orch.getFlow(room.roomId) as {
+      phase: string;
+      tasks: { id: string; task: string }[];
+      autoDigestedLeftovers?: string[];
+      pendingUserLeftovers?: string[];
+    };
+    assert.equal(flow1.phase, "working");
+    const leftover = flow1.tasks.find((t) => t.id === "leftover-1");
+    assert.ok(leftover, "上限内遗留项应自动派生");
+    assert.match(leftover!.task, /遗留项一/);
+    assert.match(leftover!.task, /遗留项三/);
+    assert.equal(leftover!.task.includes("遗留项四"), false, "每组最多 3 项");
+    assert.equal(flow1.autoDigestedLeftovers?.length, 3);
+    const pending = flow1.pendingUserLeftovers ?? [];
+    assert.equal(pending.length, 2, pending.join(" | "));
+    assert.ok(pending.some((i) => i.includes("遗留项四") && i.includes("超出自动收敛上限")));
+    assert.ok(pending.some((i) => i.includes("遗留项五") && i.includes("超出自动收敛上限")));
+
+    // 遗留任务完成后汇总：溢出项必须出现在汇总 prompt 与通知中（不得静默丢弃）
+    await orch.onPromptDone("a", "已补充遗留项一至三");
+    await settle();
+    await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"全部达标"}\n```');
+    await settle();
+    const sumPrompt = prompts.filter((p) => p.sessionId === "conductor").at(-1)!;
+    assert.match(sumPrompt.content, /仍需用户拍板\/处理的遗留项/);
+    assert.match(sumPrompt.content, /遗留项四.*超出自动收敛上限/);
+    assert.match(sumPrompt.content, /遗留项五.*超出自动收敛上限/);
+    assert.ok(
+      notices.some((m) => m.includes("遗留项处置") && m.includes("遗留项四") && m.includes("超出自动收敛上限")),
+      notices.join("\n"),
+    );
+  });
+
+  it("非验收通过路径触发遗留收敛使用中性措辞，不得谎称『验收已通过』", async () => {
+    const { room, notices, orch } = mkOrch("leftover-neutral", [
+      { sessionId: "conductor", name: "leader" },
+      { sessionId: "a", name: "a" },
+    ]);
+    await orch.start(room, "实现功能");
+    await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现功能"}]}\n```');
+    await settle();
+    await orch.onPromptDone("a", "实现完成。");
+    await settle();
+    // 验收决策无法解析（非 complete）→ 走汇总兜底路径，同时验收输出里带可解决遗留项
+    await orch.onPromptDone("conductor", "验收意见：暂时无法判定是否达标\n- TODO: 补充边界用例（非阻断）");
+    await settle();
+    const flow = orch.getFlow(room.roomId) as {
+      phase: string;
+      tasks: { id: string }[];
+    };
+    assert.equal(flow.phase, "working");
+    assert.ok(flow.tasks.some((t) => t.id === "leftover-1"), "可解决遗留仍自动派生收敛");
+    assert.ok(
+      notices.some((m) => m.includes("🧹 检测到 1 项可自行解决的遗留项") && m.includes("已自动在同一房间派生收敛任务")),
+      notices.join("\n"),
+    );
+    assert.equal(
+      notices.some((m) => m.includes("验收已通过")),
+      false,
+      "非验收通过路径不得使用『验收已通过』文案",
+    );
+  });
+
+  it("轮次预算用尽或成员不可用时优雅降级：不派发遗留任务，按原路径汇总并把遗留列为待用户处理", async () => {
+    for (const variant of ["budget", "unavailable"] as const) {
+      const { room, notices, orch } = mkOrch(
+        `leftover-degrade-${variant}`,
+        [
+          { sessionId: "conductor", name: "leader" },
+          { sessionId: "a", name: "a" },
+        ],
+        variant === "budget" ? { maxRounds: 1 } : {},
+      );
+      await orch.start(room, "实现功能");
+      await orch.onPromptDone("conductor", '```json\n{"tasks":[{"id":"t1","to":"a","task":"实现功能"}]}\n```');
+      await settle();
+      await orch.onPromptDone("a", "实现完成。\n- TODO: 补充缓存命中率文档（非阻断）");
+      await settle();
+      // 成员不可用降级：执行者已完成交付但已离开房间，无可用成员承接遗留收敛
+      if (variant === "unavailable") room.members = room.members.filter((m) => m.sessionId === "conductor");
+      await orch.onPromptDone("conductor", '```json\n{"decision":"complete","reason":"主目标达成"}\n```');
+      await settle();
+      const flow = orch.getFlow(room.roomId) as {
+        phase: string;
+        tasks: { id: string }[];
+        pendingUserLeftovers?: string[];
+      };
+      assert.equal(flow.phase, "summarizing", variant);
+      assert.equal(flow.tasks.some((t) => /^leftover-/.test(t.id)), false, variant);
+      assert.ok(flow.pendingUserLeftovers?.some((i) => i.includes("缓存命中率")), variant);
+      assert.ok(notices.some((m) => m.includes("遗留项处置") && m.includes("仍需用户拍板")), variant);
+    }
+  });
 });

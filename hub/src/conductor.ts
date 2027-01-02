@@ -16,9 +16,14 @@ import {
   conductorPlanningPrompt,
   conductorReviewPrompt,
   conductorSummarizePrompt,
+  collabRequestPrompt,
+  collabResumePrompt,
   describeAutomaticCheck,
   helpRequestPrompt,
   helpResumePrompt,
+  internalReplanGuidance,
+  leftoverFollowUpDescription,
+  peerFixTaskDescription,
   peerReviewTaskDescription,
   planExample,
   workerTaskPrompt,
@@ -59,8 +64,6 @@ export type VerificationEvidence = {
   stderr?: string;
   artifactRefs?: string[];
 };
-
-export type TaskVerificationEvidence = VerificationEvidence;
 
 type TaskResult = {
   text: string;
@@ -170,7 +173,10 @@ type PendingToolCall = {
   stderrHash?: string;
 };
 
-/** 任务执行中的定向求助交换：worker 提问 → 目标成员/用户回复 → 唤醒原 worker 继续 */
+/** 协作类型：普通求助 / 澄清 / 独立复核（后两者走协作总线预算与防环） */
+export type CollabKind = "clarify" | "review";
+
+/** 任务执行中的定向求助/协作交换：worker 提问 → 目标成员/用户回复 → 唤醒原 worker 继续 */
 type HelpExchange = {
   id: string;
   taskId: string;
@@ -184,7 +190,69 @@ type HelpExchange = {
   status: "pending" | "answered";
   /** 是否已向目标成员发出求助 prompt */
   dispatched: boolean;
+  /** 协作类型（缺省 help=普通定向求助，不受协作总线预算限制） */
+  kind?: "help" | CollabKind;
 };
+
+/** 协作总线预算：每任务最多协作轮次 / 每 flow 协作交换上限（防环与无限求助） */
+const COLLAB_MAX_ROUNDS_PER_TASK = 2;
+const COLLAB_MAX_PER_FLOW = 6;
+
+/** 失败类型（按失败原因分流：重试 / 能力不匹配 / 需求不明确 / 依赖失败） */
+export type TaskFailureKind = "retryable" | "capability" | "ambiguous" | "dependency";
+
+export function classifyTaskFailure(task: { failureMessage?: string | undefined; manualRetry?: boolean | undefined }): TaskFailureKind {
+  const msg = task.failureMessage ?? "";
+  if (/前置依赖任务失败/.test(msg)) return "dependency";
+  if (/(不明确|含糊|缺少.{0,6}(需求|信息|规格)|需求不清|需要澄清|ambiguous|unclear|clarif)/i.test(msg)) return "ambiguous";
+  if (/(会话已失效|已删除|不存在|能力|不支持|无法访问|没有权限|不匹配|capability|unsupported|permission)/i.test(msg)) return "capability";
+  return "retryable";
+}
+
+/** 遗留项识别：成员输出/报告里的遗留、待跟进、观察点、后续小项、TODO（可自行解决的候选） */
+const LEFTOVER_LINE =
+  /(遗留|待跟进|后续小项|后续可|后续优化|后续跟进|后续处理|非阻断|不阻断|不阻塞|观察点|观察指标|TODO|FIXME|待办|follow[-\s]?ups?|remaining\s+(?:items?|work|issues?|tasks?)|leftovers?)/i;
+/** 需用户拍板（决策/资源/权限/发版等）的遗留项：不自动处理，交还用户 */
+const USER_DECISION_LINE =
+  /(需要?用户|需用户|待用户|由用户|留给用户|用户(?:拍板|决定|确认|取舍|选择)|需要你(?:决定|拍板|确认)|是否(?:发版|提交|合并|上线)|发版|版本号|GitHub\s*Release|awaiting\s+user|user\s+decision)/i;
+/** 空遗留声明（如「遗留事项：无」「- 无」「none」）不算遗留项 */
+const NO_LEFTOVER_LINE = /^(?:[-*·\s]*)(?:无|没有|none|n\/a|nil)(?:[。.！!]|$)/i;
+
+function cleanLeftoverLine(line: string): string {
+  return line
+    .replace(/^\s*(?:[-*·•+]|\d+[.)、])\s+/, "")
+    .replace(/\*\*|`/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 从成员输出/报告文本中提取遗留/待跟进/观察点条目（确定性规则，不调 LLM） */
+export function extractLeftoverItems(text: string): string[] {
+  const items: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of text.split(/\r?\n/)) {
+    const line = cleanLeftoverLine(raw);
+    if (line.length < 6 || line.length > 400) continue;
+    if (NO_LEFTOVER_LINE.test(line) || /[:：]\s*(?:无|没有|none|n\/a|nil)[。.]?$/i.test(line)) continue;
+    if (/(?:无|没有|none|n\/a|nil)\s*(?:遗留|待跟进|待办|TODO|观察点|remaining|follow[-\s]?ups?|leftovers?)/i.test(line)) continue;
+    const decisionLike =
+      USER_DECISION_LINE.test(line) &&
+      /(遗留|待确认|待定|未完成|未提交|未解决|留给|是否|需要你|需要用户|由用户|待用户|需用户)/.test(line);
+    if (!LEFTOVER_LINE.test(line) && !decisionLike) continue;
+    const item = line.slice(0, 240);
+    const key = item.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    items.push(item);
+    if (items.length >= 8) break;
+  }
+  return items;
+}
+
+/** 该遗留项是否必须交还用户拍板（决策/资源/权限/发版等），还是 AI 可自行消化 */
+export function isUserDecisionLeftover(item: string): boolean {
+  return USER_DECISION_LINE.test(item);
+}
 
 type Supplement = { text: string; at: number };
 
@@ -218,6 +286,98 @@ type FlowTask = {
   autoRetried?: boolean;
   /** 重启自动重派后注入一次恢复提示（瞬时不持久化）：派发后即消费 */
   recoveryNote?: boolean;
+  /** 失败自动改派标记：每个任务最多改派一次，防循环 */
+  reassigned?: boolean;
+  /** 改派前原执行者 sessionId（派发时注入改派提示） */
+  reassignedFrom?: string;
+  /** 触发改派的失败原因（截断） */
+  reassignReason?: string;
+  /** 协作总线轮次（clarify/review，每任务上限 COLLAB_MAX_ROUNDS_PER_TASK） */
+  collabRounds?: number;
+  /** 已使用的协作对象对（from->to），同对/反向对不重复求助（防环） */
+  collabPairs?: string[];
+  /** 已通过协作总线移交过一次（防循环移交） */
+  handedOff?: boolean;
+  /** 失败类型（按类型分流改派/内部澄清/重规划） */
+  failureKind?: TaskFailureKind;
+  /** 独立复核任务标记（复核结论回注执行者用） */
+  peerReview?: boolean;
+};
+
+/** 结构化等待原因（flow 级，向后兼容旧字符串 waitingFor） */
+export type FlowWaitingKind =
+  | "user-clarification"
+  | "help-user"
+  | "peer-help"
+  | "member-busy"
+  | "user-retry"
+  | "budget"
+  | "conductor-busy";
+
+export type FlowWaiting = {
+  /** 稳定 key（客户端映射 i18n 文案） */
+  kind: FlowWaitingKind;
+  /** 等待发生时的 flow 相位 */
+  phase: string;
+  /** 进入等待的近似时刻（毫秒；由现有时间戳派生，不新增持久字段） */
+  since: number;
+  /** 向后兼容旧字符串语义：user=等用户；否则为成员展示名或 "budget" */
+  waitingFor: string;
+  /** 相关成员展示名（求助提问者 / 忙碌成员） */
+  member?: string;
+  /** 被等待成员展示名（peer-help / member-busy / conductor-busy） */
+  targetMember?: string;
+  /** 对应任务 id */
+  taskId?: string;
+  /** 等待中的问题或阻塞原因（≤300 字） */
+  question?: string;
+  /** 客户端可提供的下一步动作 key */
+  nextActions: string[];
+};
+
+/** 验收矩阵：acceptanceCriteria 与任务证据逐条确定性对照（不调 LLM，不伪造 satisfied） */
+export type AcceptanceEvidenceKind =
+  | "automatic_check"
+  | "verify_command"
+  | "peer_verification"
+  | "output"
+  | "artifact";
+
+export type AcceptanceEvidence = {
+  taskId: string;
+  kind: AcceptanceEvidenceKind;
+  summary: string;
+  by?: string;
+  exitCode?: number;
+  verdict?: string;
+};
+
+export type AcceptanceMatrixItem = {
+  index: number;
+  criterion: string;
+  status: "satisfied" | "unverified" | "blocked";
+  evidence: AcceptanceEvidence[];
+};
+
+export type AcceptanceMatrix = {
+  total: number;
+  satisfied: number;
+  unverified: number;
+  blocked: number;
+  items: AcceptanceMatrixItem[];
+};
+
+export type AcceptanceMatrixTask = {
+  id?: string | undefined;
+  task?: string | undefined;
+  status?: string | undefined;
+  output?: string | undefined;
+  failureMessage?: string | undefined;
+  verifyCommand?: string | undefined;
+  verifyExitCode?: number | undefined;
+  artifacts?: readonly { type?: string | undefined; path?: string | undefined; summary?: string | undefined }[] | undefined;
+  verifications?: readonly { by?: string | undefined; verdict?: string | undefined }[] | undefined;
+  automaticCheck?: { status?: string | undefined; exitCode?: number | undefined } | undefined;
 };
 
 type Flow = {
@@ -268,6 +428,18 @@ type Flow = {
   clarificationAnswer?: string;
   challengeScheduled?: boolean;
   challengeTaskId?: string;
+  /** 复核未通过后已回注修正任务（每 flow 一次） */
+  peerFixScheduled?: boolean;
+  /** 失败后已自动重规划次数（每 flow 上限 1，仍失败才找用户） */
+  autoReplans?: number;
+  /** 自动重规划时的 AI 内部澄清/重分工约束说明（瞬时不持久化） */
+  autoReplanNote?: string;
+  /** 遗留项自动收敛：已自动派生遗留任务的次数（每 flow 上限 1，防失控） */
+  leftoverRounds?: number;
+  /** 已自动消化的遗留项（供汇总/通知说明，避免再次交还用户确认） */
+  autoDigestedLeftovers?: string[];
+  /** 未能自动消化、仍需用户拍板/处理的遗留项 */
+  pendingUserLeftovers?: string[];
   planFormatRetries: number;
   /** 进入 done 终态的时刻；话题归档窗口（startedAt, finishedAt] 上界 */
   finishedAt?: number;
@@ -1142,6 +1314,100 @@ export class ConductorOrchestrator {
     return cur !== undefined && cur === snap;
   }
 
+  /** 结构化等待原因派生（纯读，不落盘）：说明 flow 停在哪一阶段、因何而停、牵涉哪个任务/成员 */
+  private flowWaiting(
+    flow: Flow,
+    room: Room | undefined,
+    budget: Record<string, unknown> | undefined,
+  ): FlowWaiting | undefined {
+    if (!room || flow.phase === "done") return undefined;
+    const nameOf = (sid: string) => this.rooms.displayNameForId(flow.roomId, sid);
+    const lastTouch = [...flow.tasks.values()]
+      .map((t) => t.finishedAt ?? t.dispatchedAt ?? 0)
+      .reduce((a, b) => Math.max(a, b), 0);
+    const since = Math.max(flow.startedAt, lastTouch || 0);
+    if ((budget as { stopped?: unknown } | undefined)?.stopped === true) {
+      return { kind: "budget", phase: flow.phase, since, waitingFor: "budget", nextActions: ["stop"] };
+    }
+    if (flow.phase === "awaiting-input" && flow.clarification) {
+      return {
+        kind: "user-clarification",
+        phase: flow.phase,
+        since,
+        waitingFor: "user",
+        question: flow.clarification.questions.join("；").slice(0, 300),
+        nextActions: ["answer", "stop"],
+      };
+    }
+    const help = [...flow.help.values()].find((e) => e.status === "pending");
+    if (help) {
+      const task = flow.tasks.get(help.taskId);
+      if (help.to === "user") {
+        return {
+          kind: "help-user",
+          phase: flow.phase,
+          since: task?.dispatchedAt ?? since,
+          waitingFor: "user",
+          member: nameOf(help.from),
+          taskId: help.taskId,
+          question: help.question.slice(0, 300),
+          nextActions: ["answer", "stop"],
+        };
+      }
+      return {
+        kind: "peer-help",
+        phase: flow.phase,
+        since: task?.dispatchedAt ?? since,
+        waitingFor: nameOf(help.to),
+        member: nameOf(help.from),
+        targetMember: nameOf(help.to),
+        taskId: help.taskId,
+        question: help.question.slice(0, 300),
+        nextActions: ["wait", "stop"],
+      };
+    }
+    if (flow.phase === "awaiting-retry") {
+      return {
+        kind: "user-retry",
+        phase: flow.phase,
+        since,
+        waitingFor: "user",
+        ...(flow.failureMessage ? { question: flow.failureMessage.slice(0, 300) } : {}),
+        nextActions: ["retry", "reassign", "stop"],
+      };
+    }
+    if (flow.phase === "planning" || flow.phase === "reviewing" || flow.phase === "summarizing") {
+      const conductor = room.conductorId;
+      return {
+        kind: "conductor-busy",
+        phase: flow.phase,
+        since,
+        waitingFor: conductor ? nameOf(conductor) : "conductor",
+        ...(conductor ? { targetMember: nameOf(conductor) } : {}),
+        nextActions: ["wait", "stop"],
+      };
+    }
+    if (flow.phase === "working") {
+      const values = [...flow.tasks.values()];
+      if (values.some((t) => t.status === "running")) return undefined;
+      const pendingTasks = values.filter((t) => t.status === "pending");
+      const busy = pendingTasks.find((t) => this.agent.isBusy(t.sessionId));
+      if (busy) {
+        return {
+          kind: "member-busy",
+          phase: flow.phase,
+          since,
+          waitingFor: nameOf(busy.sessionId),
+          member: nameOf(busy.sessionId),
+          targetMember: nameOf(busy.sessionId),
+          taskId: busy.id,
+          nextActions: ["wait", "stop"],
+        };
+      }
+    }
+    return undefined;
+  }
+
   getFlow(roomId: string): Record<string, unknown> | undefined {
     const flow = this.flows.get(roomId);
     if (!flow) return undefined;
@@ -1224,12 +1490,22 @@ export class ConductorOrchestrator {
         ...(result?.verifyStderr ? { verifyStderr: result.verifyStderr } : {}),
         ...(result?.verifyCheckId ? { verifyCheckId: result.verifyCheckId } : {}),
         ...(t.retries !== undefined && t.retries > 0 ? { retries: t.retries } : {}),
+        ...(t.reassigned ? { reassigned: true } : {}),
+        ...(t.reassigned ? { reassignReason: t.reassignReason } : {}),
       };
     });
     const done = tasks.filter((t) => t.status === "done").length;
     const running = tasks.filter((t) => t.status === "running").length;
     const pending = tasks.filter((t) => t.status === "pending").length;
     const failed = tasks.filter((t) => t.status === "failed").length;
+    const waiting = this.flowWaiting(flow, this.rooms.get(flow.roomId), budget);
+    const acceptanceMatrix =
+      flow.acceptanceCriteria.length > 0 && tasks.length > 0
+        ? buildAcceptanceMatrix(
+            flow.acceptanceCriteria,
+            tasks as unknown as AcceptanceMatrixTask[],
+          )
+        : undefined;
     return {
       roomId: flow.roomId,
       flowId: flow.id,
@@ -1246,6 +1522,8 @@ export class ConductorOrchestrator {
       rounds: flow.rounds,
       maxRounds: flow.maxRounds,
       ...(flow.phase === "awaiting-retry" ? { waitingFor: "user" } : {}),
+      ...(waiting ? { waiting } : {}),
+      ...(acceptanceMatrix ? { acceptanceMatrix } : {}),
       progress: { done, running, pending, failed, total: tasks.length },
       tasks,
       ...(budget ? { budget } : {}),
@@ -1258,6 +1536,8 @@ export class ConductorOrchestrator {
       ...(flow.supplements.length > 0
         ? { supplements: flow.supplements.map((s) => s.text) }
         : {}),
+      ...(flow.autoDigestedLeftovers?.length ? { autoDigestedLeftovers: flow.autoDigestedLeftovers } : {}),
+      ...(flow.pendingUserLeftovers?.length ? { pendingUserLeftovers: flow.pendingUserLeftovers } : {}),
     };
   }
 
@@ -1560,7 +1840,7 @@ export class ConductorOrchestrator {
             supplements: flow.supplements.map((s) => s.text),
           }
         : undefined;
-    const context = flow.replanning ? `\n保留原目标和验收项，仅修正未完成计划。已完成节点不得重复执行或覆盖；新任务可依赖这些节点。\n${JSON.stringify({
+    const context = flow.replanning ? `\n保留原目标和验收项，仅修正未完成计划。已完成节点不得重复执行或覆盖；新任务可依赖这些节点。${flow.autoReplanNote ? `\n${flow.autoReplanNote}` : ""}\n${JSON.stringify({
       goal: flow.goal, acceptanceCriteria: flow.acceptanceCriteria,
       completed: [...flow.tasks.values()].filter((t) => t.status === "done")
         .map((t) => ({ id: t.id, task: t.task, result: flow.results.get(t.id)?.text })),
@@ -1675,11 +1955,21 @@ export class ConductorOrchestrator {
         if (reply) {
           reply.status = "answered";
           reply.answer = output;
+          if (reply.kind === "review") {
+            const parsed = extractTaskResult(output);
+            const ownerTask = flow.tasks.get(reply.taskId);
+            if (ownerTask && parsed.verifications?.length) {
+              this.recordVerifications(flow, room, sessionId, ownerTask, parsed.verifications);
+            }
+          }
           const toName = this.rooms.displayNameForId(room.roomId, sessionId);
           const fromName = this.rooms.displayNameForId(room.roomId, reply.from);
           this.notice({
             roomId: flow.roomId,
-            message: `@${toName} 已回复 @${fromName} 的求助（任务 ${reply.taskId}），任务继续`,
+            message:
+              reply.kind === "review"
+                ? `@${toName} 已完成对 @${fromName} 的独立复核（任务 ${reply.taskId}），任务继续`
+                : `@${toName} 已回复 @${fromName} 的求助（任务 ${reply.taskId}），任务继续`,
           });
           this.repromptAsker(flow, room, reply);
           this.emitFlow?.(flow.roomId);
@@ -1720,6 +2010,7 @@ export class ConductorOrchestrator {
             roomId: flow.roomId,
             message: `@${name} 已完成子任务 ${running.id}（剩 ${pendingCount} 项）${extra}`,
           });
+          this.maybeSchedulePeerFixes(flow, room, running);
           await this.scheduleTasks(flow, room);
           return flow.roomId;
         }
@@ -1742,6 +2033,13 @@ export class ConductorOrchestrator {
         if (reply) {
           reply.status = "answered";
           reply.answer = output;
+          if (reply.kind === "review") {
+            const parsed = extractTaskResult(output);
+            const ownerTask = flow.tasks.get(reply.taskId);
+            if (ownerTask && parsed.verifications?.length) {
+              this.recordVerifications(flow, room, sessionId, ownerTask, parsed.verifications);
+            }
+          }
           this.emitFlow?.(flow.roomId);
           return flow.roomId;
         }
@@ -1884,15 +2182,14 @@ export class ConductorOrchestrator {
     return answered;
   }
 
-  /** worker 输出命中求助块：挂起任务并转达目标成员或用户；返回 false 表示按普通完成处理 */
+  /** worker 输出命中求助/协作块：挂起任务并转达目标成员或用户；返回 false 表示按普通完成处理 */
   private handleHelpRequest(
     flow: Flow,
     room: Room,
     task: FlowTask,
-    req: { to: string; question: string },
+    req: { to: string; question: string; kind?: "clarify" | "review" | "handoff"; context?: string },
     output: string,
   ): boolean {
-    const rounds = task.helpRounds ?? 0;
     const toRaw = req.to.trim();
     const toUser = toRaw === "" || /^(user|用户|我)$/i.test(toRaw);
     const target = toUser ? undefined : resolveMemberByString(room, toRaw);
@@ -1903,22 +2200,80 @@ export class ConductorOrchestrator {
       });
       return false;
     }
-    task.helpRounds = rounds + 1;
+    const fromName = this.rooms.displayNameForId(flow.roomId, task.sessionId);
+    const kind = req.kind;
+    // 移交：任务改派给目标成员接手（每任务一次，防循环移交），不挂起等待
+    if (kind === "handoff" && target) {
+      if (toUser || task.handedOff || target.sessionId === room.conductorId) {
+        this.notice({
+          roomId: flow.roomId,
+          message: `↪️ @${fromName} 请求移交任务 ${task.id} 未执行（目标不合适或已移交过），按当前输出继续`,
+        });
+        return false;
+      }
+      task.handedOff = true;
+      const toName = this.rooms.displayNameForId(flow.roomId, target.sessionId);
+      task.sessionId = target.sessionId;
+      task.status = "pending";
+      delete task.waitingForHelp;
+      delete task.finishedAt;
+      delete task.dispatchedAt;
+      task.task = `${task.task}\n\n[移交说明] 原执行者 @${fromName} 已完成部分：${(req.context ?? output).trim().slice(0, 500) || "（未提供）"}；移交原因：${req.question.slice(0, 200)}`;
+      this.taskSubs.add(flow.roomId, task.id, target.sessionId);
+      this.notice({
+        roomId: flow.roomId,
+        message: `↪️ 子任务 ${task.id} 由 @${fromName} 移交给 @${toName}：${req.question.slice(0, 120)}`,
+      });
+      this.emitFlow?.(flow.roomId);
+      if (flow.phase === "working") {
+        void this.scheduleTasks(flow, room).catch((e) => logError("conductor handoff schedule", e));
+      }
+      return true;
+    }
+    // 协作总线（clarify/review）：轮次上限 + 同对/反向对防环，超限拦回让执行者自行决策
+    const collabKind: CollabKind | undefined = kind === "clarify" || kind === "review" ? kind : undefined;
+    if (collabKind && target) {
+      const rounds = task.collabRounds ?? 0;
+      const pair = `${task.sessionId}->${target.sessionId}`;
+      const reverse = `${target.sessionId}->${task.sessionId}`;
+      const pairs = task.collabPairs ?? [];
+      const flowCollabs = [...flow.help.values()].filter((e) => e.kind === "clarify" || e.kind === "review").length;
+      if (
+        rounds >= COLLAB_MAX_ROUNDS_PER_TASK ||
+        pairs.includes(pair) ||
+        pairs.includes(reverse) ||
+        flowCollabs >= COLLAB_MAX_PER_FLOW
+      ) {
+        const why = pairs.includes(pair) || pairs.includes(reverse)
+          ? "已与该成员协作过（防环）"
+          : rounds >= COLLAB_MAX_ROUNDS_PER_TASK
+            ? `协作轮次已达上限（${COLLAB_MAX_ROUNDS_PER_TASK}）`
+            : "本轮协作次数已达上限";
+        this.notice({
+          roomId: flow.roomId,
+          message: `🛑 @${fromName} 任务 ${task.id} 的${collabKind === "review" ? "复核" : "澄清"}请求被拦回：${why}，请基于现有信息自行决策并继续`,
+        });
+        return false;
+      }
+      task.collabRounds = rounds + 1;
+      task.collabPairs = [...pairs, pair];
+    }
+    task.helpRounds = (task.helpRounds ?? 0) + 1;
     const exchange: HelpExchange = {
       id: randomUUID().slice(0, 8),
       taskId: task.id,
       from: task.sessionId,
       to: toUser ? "user" : target!.sessionId,
       question: req.question,
-      context: output.trim(),
+      context: req.context ?? output.trim(),
       status: "pending",
       dispatched: false,
+      ...(collabKind ? { kind: collabKind } : {}),
     };
     flow.help.set(exchange.id, exchange);
     if (exchange.to !== "user") this.taskSubs.add(flow.roomId, exchange.taskId, exchange.to);
     task.waitingForHelp = exchange.id;
     this.pendingToolCalls.delete(task.sessionId);
-    const fromName = this.rooms.displayNameForId(flow.roomId, task.sessionId);
     if (toUser) {
       this.notice({
         roomId: flow.roomId,
@@ -1929,7 +2284,12 @@ export class ConductorOrchestrator {
     }
     this.notice({
       roomId: flow.roomId,
-      message: `🆘 @${fromName} 在任务 ${task.id} 向 @${this.rooms.displayNameFor(target!)} 求助：${req.question.slice(0, 160)}`,
+      message:
+        collabKind === "review"
+          ? `🔎 @${fromName} 请 @${this.rooms.displayNameFor(target!)} 独立复核任务 ${task.id}：${req.question.slice(0, 160)}`
+          : collabKind === "clarify"
+            ? `🤝 @${fromName} 请 @${this.rooms.displayNameFor(target!)} 澄清（任务 ${task.id}）：${req.question.slice(0, 160)}`
+            : `🆘 @${fromName} 在任务 ${task.id} 向 @${this.rooms.displayNameFor(target!)} 求助：${req.question.slice(0, 160)}`,
     });
     this.dispatchPendingHelp(flow, room);
     this.ensureHelpDispatch(flow, room);
@@ -1961,13 +2321,24 @@ export class ConductorOrchestrator {
       e.dispatched = true;
       const fromName = this.rooms.displayNameForId(room.roomId, e.from);
       const toName = this.rooms.displayNameForId(room.roomId, e.to);
-      const body = helpRequestPrompt({
-        roomName: room.name,
-        fromName,
-        task: task.task,
-        question: e.question,
-        context: e.context,
-      });
+      const body =
+        e.kind === "clarify" || e.kind === "review"
+          ? collabRequestPrompt({
+              roomName: room.name,
+              fromName,
+              toName,
+              kind: e.kind,
+              task: task.task,
+              question: e.question,
+              context: e.context,
+            })
+          : helpRequestPrompt({
+              roomName: room.name,
+              fromName,
+              task: task.task,
+              question: e.question,
+              context: e.context,
+            });
       const prompt = this.rooms.buildPrompt(room.roomId, body, e.to, undefined, undefined, {
         taskId: e.taskId,
       }, { missionGuidance: "none" });
@@ -2009,14 +2380,24 @@ export class ConductorOrchestrator {
       e.to === "user"
         ? "用户"
         : `@${this.rooms.displayNameForId(room.roomId, e.to)}`;
-    const taskBody = helpResumePrompt({
-      taskId: task.id,
-      task: task.task,
-      fromLabel,
-      question: e.question,
-      answer: e.answer,
-      remaining: null,
-    });
+    const taskBody =
+      e.kind === "clarify" || e.kind === "review"
+        ? collabResumePrompt({
+            kind: e.kind,
+            fromLabel,
+            question: e.question,
+            answer: e.answer,
+            task: task.task,
+            remaining: Math.max(COLLAB_MAX_ROUNDS_PER_TASK - (task.collabRounds ?? 0), 0),
+          })
+        : helpResumePrompt({
+            taskId: task.id,
+            task: task.task,
+            fromLabel,
+            question: e.question,
+            answer: e.answer,
+            remaining: null,
+          });
     const prompt = this.rooms.buildPrompt(room.roomId, taskBody, task.sessionId, undefined, undefined, {
       taskId: task.id,
       dependsOn: task.dependsOn,
@@ -2213,6 +2594,7 @@ export class ConductorOrchestrator {
       flow.tasks = new Map(retained.map((t) => [t.id, t]));
       for (const id of flow.results.keys()) if (!flow.tasks.has(id)) flow.results.delete(id);
       delete flow.replanning;
+      delete flow.autoReplanNote;
     }
     delete flow.failureMessage;
     delete flow.blockedStage;
@@ -2323,6 +2705,96 @@ export class ConductorOrchestrator {
     return out;
   }
 
+  /**
+   * 失败任务自动改派（规则，不调 LLM）：每个任务最多改派一次，改派给房间内空闲、在线、
+   * 非主持人的其他成员；依赖失败/重启状态未知/用户主动中断（manualRetry）不改派。
+   * 无可用成员时不改派，保持原有"交还用户"路径。
+   */
+  private reassignFailedTasks(flow: Flow, room: Room): boolean {
+    let changed = false;
+    for (const t of flow.tasks.values()) {
+      if (t.status !== "failed") continue;
+      const kind = (t.failureKind ??= classifyTaskFailure(t));
+      if (t.reassigned || t.manualRetry) continue;
+      const reason = (t.failureMessage ?? "执行失败").slice(0, 120);
+      if (reason === "前置依赖任务失败" || reason.includes("重启时执行状态未知")) continue;
+      // 需求不明确：换执行者也大概率同样失败，交给 AI 内部澄清/自动重规划（tryInternalRecovery）
+      if (kind === "ambiguous") continue;
+      const candidate = room.members.find(
+        (m) =>
+          m.sessionId !== t.sessionId &&
+          m.sessionId !== room.conductorId &&
+          !this.agent.isBusy(m.sessionId) &&
+          (!this.agent.has || this.agent.has(m.sessionId)) &&
+          ![...flow.tasks.values()].some(
+            (o) =>
+              o !== t &&
+              o.sessionId === m.sessionId &&
+              (o.status === "running" || o.status === "pending"),
+          ),
+      );
+      if (!candidate) continue;
+      const from = t.sessionId;
+      const fromName = this.rooms.displayNameForId(flow.roomId, from);
+      const toName = this.rooms.displayNameForId(flow.roomId, candidate.sessionId);
+      t.reassigned = true;
+      t.reassignedFrom = from;
+      t.reassignReason = reason;
+      t.failureKind = kind;
+      t.sessionId = candidate.sessionId;
+      t.status = "pending";
+      delete t.failureMessage;
+      delete t.finishedAt;
+      delete t.dispatchedAt;
+      delete t.turnErrors;
+      delete t.manualRetry;
+      delete t.waitingForHelp;
+      this.taskSubs.add(flow.roomId, t.id, candidate.sessionId);
+      changed = true;
+      this.notice({
+        roomId: flow.roomId,
+        message: `♻️ 子任务 ${t.id} 原执行者 @${fromName} 失败（${reason}），已自动改派给 @${toName} 重试一次`,
+      });
+    }
+    if (changed) this.emitFlow?.(flow.roomId);
+    return changed;
+  }
+
+  /**
+   * 失败自动处理：全失败后先由 AI 内部澄清/自动重规划一次（不先问用户）。
+   * 单成员房 / 主持人不可用 / 用户主动中断 / 已自动重规划过 → 返回 false，保持原交给用户路径。
+   */
+  private tryInternalRecovery(flow: Flow, room: Room): boolean {
+    if ((flow.autoReplans ?? 0) >= 1) return false;
+    if (!room.conductorId) return false;
+    if (room.members.filter((m) => m.sessionId !== room.conductorId).length < 2) return false;
+    if (this.agent.isBusy(room.conductorId)) return false;
+    if (this.agent.has && !this.agent.has(room.conductorId)) return false;
+    const failed = [...flow.tasks.values()].filter((t) => t.status === "failed");
+    if (failed.length === 0) return false;
+    const active = failed.filter((t) => !t.manualRetry);
+    if (active.length === 0) return false;
+    const kinds = [...new Set(active.map((t) => (t.failureKind ??= classifyTaskFailure(t))))];
+    flow.autoReplans = (flow.autoReplans ?? 0) + 1;
+    this.clearFlowRetryTimers(flow);
+    this.stagePrompts.delete(flow);
+    flow.replanning = true;
+    flow.phase = "planning";
+    flow.planFormatRetries = 0;
+    flow.failureMessage = active
+      .map((t) => `${t.id}: ${(t.failureMessage ?? "执行失败").slice(0, 120)}`)
+      .join("；");
+    flow.autoReplanNote = internalReplanGuidance(kinds);
+    delete flow.blockedStage;
+    this.emitFlow?.(flow.roomId);
+    this.notice({
+      roomId: flow.roomId,
+      message: `🔄 子任务失败（${kinds.join("/")}），已自动重规划一次：先由成员内部澄清/重新分工，暂不打扰你`,
+    });
+    this.sendPlanningPrompt(flow, room);
+    return true;
+  }
+
   private async scheduleTasks(flow: Flow, room: Room): Promise<void> {
     if (this.flows.get(flow.roomId) !== flow || flow.phase !== "working") return;
     const issue = taskGraphIssue([...flow.tasks.values()]);
@@ -2354,6 +2826,9 @@ export class ConductorOrchestrator {
       }
       if (marked) this.emitFlow?.(flow.roomId);
     }
+
+    // 失败任务自动改派一次：同能力空闲成员接手（无可用成员则维持原依赖传播/交还用户路径）
+    this.reassignFailedTasks(flow, room);
 
     // 依赖失败传播：任何 failed task 的下游 pending task 标记为 failed
     const failedIds = new Set<string>();
@@ -2403,6 +2878,9 @@ export class ConductorOrchestrator {
         }
       } else {
         const failedTasks = values.filter((t) => t.status === "failed");
+        for (const t of failedTasks) t.failureKind ??= classifyTaskFailure(t);
+        // 失败自动处理（把"找用户"留作最后一档）：成员≥2 且主持人可用时先 AI 内部澄清/重规划一次
+        if (this.tryInternalRecovery(flow, room)) return;
         const names = failedTasks.map((t) => this.rooms.displayNameForId(room.roomId, t.sessionId));
         this.notice({
           roomId: flow.roomId,
@@ -2466,9 +2944,14 @@ export class ConductorOrchestrator {
         qaLines: this.clarificationQaLines(flow),
         supplements: flow.supplements.map((s) => s.text),
       });
+      // 自动改派提示：告知新执行者前任失败原因，避免重复已生效动作
+      const reassignNote =
+        t.reassigned && t.reassignedFrom
+          ? `[改派提示] 本任务此前由 @${this.rooms.displayNameForId(flow.roomId, t.reassignedFrom)} 执行失败（${t.reassignReason ?? "原因未知"}），已自动改派给你；开始前请先检查工作区现状，确认哪些已生效，不要重复已完成的外发动作。\n\n`
+          : "";
       // 重启自动重派的任务：注入恢复提示让 worker 自查已生效外发（dsh recovery note）。
       // 发送成功才消费——派发失败退 pending 后补派仍需携带提示（幂等：flag 未删则下次照旧注入）
-      const body = t.recoveryNote ? `${RECOVERY_NOTE}\n\n${taskBody}` : taskBody;
+      const body = `${reassignNote}${t.recoveryNote ? `${RECOVERY_NOTE}\n\n` : ""}${taskBody}`;
       const prompt = this.rooms.buildPrompt(
         room.roomId,
         body,
@@ -2609,6 +3092,7 @@ export class ConductorOrchestrator {
       dependsOn: doneIds,
       status: "pending",
       iteration: flow.iteration,
+      peerReview: true,
     });
     flow.challengeScheduled = true;
     flow.challengeTaskId = taskId;
@@ -2616,6 +3100,188 @@ export class ConductorOrchestrator {
     this.notice({
       roomId: flow.roomId,
       message: `新增独立复核任务 ${taskId}：@${this.rooms.displayNameFor(reviewer)} 对已完成交付做质疑性验证`,
+    });
+    return true;
+  }
+
+  /** 复核结论回注：独立复核任务给出非通过结论时，向原执行者追加一次修正任务（每 flow 一次） */
+  private maybeSchedulePeerFixes(flow: Flow, room: Room, task: FlowTask): void {
+    if (!task.peerReview || task.id !== flow.challengeTaskId || flow.peerFixScheduled) return;
+    const findings = new Map<string, string[]>();
+    for (const target of flow.tasks.values()) {
+      if (target.id === task.id) continue;
+      for (const v of target.verifications ?? []) {
+        if (v.by !== task.sessionId) continue;
+        const verdict = v.verdict.trim();
+        if (verdict.toLowerCase() === "pass" || verdict === "通过") continue;
+        const list = findings.get(target.id) ?? [];
+        list.push(`复核结论 ${verdict}：${summarizeEvidence(v.evidence).slice(0, 200)}`);
+        findings.set(target.id, list);
+      }
+    }
+    if (findings.size === 0) return;
+    let added = 0;
+    for (const [targetId, items] of findings) {
+      const target = flow.tasks.get(targetId);
+      if (!target || target.sessionId === task.sessionId) continue;
+      let fixId = `fix-${targetId}`;
+      while (flow.tasks.has(fixId)) fixId += "x";
+      flow.tasks.set(fixId, {
+        id: fixId,
+        sessionId: target.sessionId,
+        task: peerFixTaskDescription({ reviewTaskId: task.id, findings: items }),
+        dependsOn: [task.id],
+        status: "pending",
+        iteration: flow.iteration,
+        ...(target.files?.length ? { files: [...target.files] } : {}),
+      });
+      this.taskSubs.add(flow.roomId, fixId, target.sessionId);
+      added++;
+    }
+    if (added === 0) return;
+    flow.peerFixScheduled = true;
+    this.emitFlow?.(flow.roomId);
+    this.notice({
+      roomId: flow.roomId,
+      message: `🔧 独立复核未通过（${findings.size} 项），已将复核结论回注给原执行者修正`,
+    });
+  }
+
+  /** 收集已完成任务结果 + 指挥家输出中的遗留项：可自行消化（带来源） vs 需用户拍板 */
+  private collectLeftovers(
+    flow: Flow,
+    room: Room,
+    extraText?: string,
+  ): { actionable: { sessionId: string; taskId: string; item: string }[]; userDecision: string[] } {
+    const sources: { sessionId: string; taskId: string; text: string }[] = [];
+    for (const t of flow.tasks.values()) {
+      if (t.status !== "done") continue;
+      const r = flow.results.get(t.id);
+      const text = [r?.text ?? "", ...(r?.artifacts ?? []).map((a) => a.summary ?? "")]
+        .filter((x) => x.trim().length > 0)
+        .join("\n");
+      if (text) sources.push({ sessionId: t.sessionId, taskId: t.id, text });
+    }
+    if (extraText && extraText.trim()) sources.push({ sessionId: room.conductorId ?? "", taskId: "", text: extraText });
+    const actionable: { sessionId: string; taskId: string; item: string }[] = [];
+    const userDecision: string[] = [];
+    const seen = new Set<string>();
+    for (const s of sources) {
+      for (const item of extractLeftoverItems(s.text)) {
+        const key = item.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (isUserDecisionLeftover(item)) userDecision.push(item);
+        else actionable.push({ sessionId: s.sessionId, taskId: s.taskId, item });
+      }
+    }
+    return { actionable, userDecision };
+  }
+
+  /**
+   * 群聊内自动收敛遗留项：验收通过后若任务/复核输出里还有可自行解决的遗留/待跟进/观察点，
+   * 在 Hub 侧自动于同一房间派生 follow-up 任务让 AI 直接消化（每 flow 一次，受既有轮次/迭代预算约束），
+   * 只有真正需要用户拍板的事项才丢给用户；成员不足/预算用尽时优雅降级为原行为。
+   */
+  private maybeConsumeLeftovers(flow: Flow, room: Room, extraText: string, approved = false): boolean {
+    if ((flow.leftoverRounds ?? 0) >= 1) return false;
+    const allDone = [...flow.tasks.values()].every((t) => t.status === "done");
+    const { actionable, userDecision } = this.collectLeftovers(flow, room, extraText);
+    const LEFTOVER_LIST_CAP = 12;
+    const remember = (items: string[]) => {
+      if (items.length === 0) return;
+      const merged = [...new Set([...(flow.pendingUserLeftovers ?? []), ...items])];
+      const capped = merged.slice(0, LEFTOVER_LIST_CAP);
+      const dropped = merged.length - capped.length;
+      flow.pendingUserLeftovers =
+        dropped > 0
+          ? [...capped.slice(0, LEFTOVER_LIST_CAP - 1), `另有 ${dropped} 项遗留项未列出（超出呈现上限）`]
+          : capped;
+    };
+    remember(userDecision);
+    if (actionable.length === 0) return false;
+    if (!allDone) {
+      remember(actionable.map((a) => a.item));
+      return false;
+    }
+    const workers = room.members.filter(
+      (m) => m.sessionId !== room.conductorId && (!this.agent.has || this.agent.has(m.sessionId)),
+    );
+    if (workers.length === 0) {
+      remember(actionable.map((a) => a.item));
+      return false;
+    }
+    const roundsExhausted =
+      (flow.maxRounds !== null && flow.rounds >= flow.maxRounds) ||
+      (flow.maxIterations !== null && flow.iteration >= flow.maxIterations);
+    if (roundsExhausted) {
+      remember(actionable.map((a) => a.item));
+      return false;
+    }
+    // 按归属执行者分组（最多 2 组、每组 ≤3 项）；来源成员不可用时改派给首个可用成员
+    const assigneeOf = (c: { sessionId: string; taskId: string }): string => {
+      const owner = (c.taskId ? flow.tasks.get(c.taskId)?.sessionId : undefined) ?? c.sessionId;
+      if (owner !== room.conductorId && workers.some((m) => m.sessionId === owner)) return owner;
+      return workers[0]!.sessionId;
+    };
+    const groups = new Map<string, { taskIds: Set<string>; items: string[] }>();
+    const overflow: string[] = [];
+    const overflowItem = (item: string) => `${item}（超出自动收敛上限，未自动派发）`;
+    for (const c of actionable) {
+      const sid = assigneeOf(c);
+      let g = groups.get(sid);
+      if (!g) {
+        if (groups.size >= 2) {
+          overflow.push(overflowItem(c.item));
+          continue;
+        }
+        g = { taskIds: new Set<string>(), items: [] };
+        groups.set(sid, g);
+      }
+      if (g.items.length >= 3) {
+        overflow.push(overflowItem(c.item));
+        continue;
+      }
+      g.items.push(c.item);
+      if (c.taskId && flow.tasks.has(c.taskId)) g.taskIds.add(c.taskId);
+    }
+    // 超出分组/条数上限被跳过的遗留项不得静默丢弃：带原因进入待用户处理清单，汇总与通知可见
+    remember(overflow);
+    const digested: string[] = [];
+    for (const [sid, g] of groups) {
+      if (g.items.length === 0) continue;
+      let seq = 1;
+      while (flow.tasks.has(`leftover-${seq}`)) seq++;
+      const taskId = `leftover-${seq}`;
+      flow.tasks.set(taskId, {
+        id: taskId,
+        sessionId: sid,
+        task: leftoverFollowUpDescription(g.items),
+        dependsOn: [...g.taskIds],
+        status: "pending",
+        iteration: flow.iteration,
+      });
+      this.taskSubs.add(flow.roomId, taskId, sid);
+      digested.push(...g.items);
+    }
+    if (digested.length === 0) return false;
+    flow.leftoverRounds = (flow.leftoverRounds ?? 0) + 1;
+    flow.autoDigestedLeftovers = digested.slice(0, 6);
+    flow.rounds += 1;
+    flow.iteration += 1;
+    flow.reviewReason ??= approved ? "验收通过后自动消化可解决遗留项" : "自动消化可解决遗留项";
+    flow.phase = "working";
+    this.emitFlow?.(flow.roomId);
+    // 仅验收决策明确通过（complete）时才说「验收已通过」；其他收尾路径（验收未确认/达迭代上限等）用中性措辞
+    const lead = approved
+      ? `验收已通过，检测到 ${digested.length} 项可自行解决的遗留项`
+      : `检测到 ${digested.length} 项可自行解决的遗留项`;
+    this.notice({
+      roomId: flow.roomId,
+      message: `🧹 ${lead}，已自动在同一房间派生收敛任务（无需你确认）：${digested
+        .slice(0, 3)
+        .map((i) => `· ${i.slice(0, 80)}`)
+        .join(" ")}`,
     });
     return true;
   }
@@ -2694,7 +3360,7 @@ export class ConductorOrchestrator {
       delete flow.failureMessage;
       delete flow.blockedStage;
       flow.reviewReason = decision.reason;
-      await this.summarize(flow, room);
+      await this.summarize(flow, room, output, true);
       return;
     }
     if (decision?.decision === "continue" && decision.tasks.length > 0) {
@@ -2750,7 +3416,7 @@ export class ConductorOrchestrator {
         ? `达到迭代上限（${flow.maxIterations} 轮），指挥家汇总当前成果`
         : "验收决策无法执行，指挥家汇总当前成果",
     });
-    await this.summarize(flow, room);
+    await this.summarize(flow, room, output);
   }
 
   private resultLines(flow: Flow, room: Room): string[] {
@@ -2792,7 +3458,7 @@ export class ConductorOrchestrator {
     return lines;
   }
 
-  private async summarize(flow: Flow, room: Room): Promise<void> {
+  private async summarize(flow: Flow, room: Room, reviewOutput = "", approved = false): Promise<void> {
     if (this.flows.get(flow.roomId) !== flow) return;
     if (flow.phase !== "working" && flow.phase !== "reviewing" && flow.phase !== "summarizing") return;
     if (this.conductorGone(flow, room)) return;
@@ -2802,6 +3468,11 @@ export class ConductorOrchestrator {
       this.handbackFlowToUser(flow, "仍有未完成任务，未进入最终汇总", "working");
       return;
     }
+    // 收尾阶段自动检查并消化可解决的遗留项（同一房间派生 follow-up 任务，每 flow 一次）
+    if (this.maybeConsumeLeftovers(flow, room, reviewOutput, approved)) {
+      await this.scheduleTasks(flow, room);
+      return;
+    }
     flow.phase = "summarizing";
     this.emitFlow?.(flow.roomId);
     const failedTasks = [...flow.tasks.values()].filter((t) => t.status === "failed");
@@ -2809,6 +3480,13 @@ export class ConductorOrchestrator {
     const lines = this.resultLines(flow, room);
     const hasChecks = [...flow.tasks.values()].some((t) => t.automaticCheck);
     const unverifiedDone = this.unverifiedDoneIds(flow);
+    const leftoverLines: string[] = [];
+    if (flow.autoDigestedLeftovers?.length) {
+      leftoverLines.push(`已自动消化的遗留项：${flow.autoDigestedLeftovers.join("；")}`);
+    }
+    if (flow.pendingUserLeftovers?.length) {
+      leftoverLines.push(`仍需用户拍板/处理的遗留项：${flow.pendingUserLeftovers.join("；")}`);
+    }
     const prompt = conductorSummarizePrompt({
       roomName: room.name,
       goal: flow.goal,
@@ -2824,7 +3502,14 @@ export class ConductorOrchestrator {
         .map((t) => this.rooms.displayNameForId(room.roomId, t.sessionId))
         .join("、"),
       openTopics: this.openTopicsFor(room),
+      ...(leftoverLines.length > 0 ? { leftoverLines } : {}),
     });
+    if (leftoverLines.length > 0) {
+      this.notice({
+        roomId: flow.roomId,
+        message: `🧹 遗留项处置：${leftoverLines.join("；")}`,
+      });
+    }
     this.notice({
       roomId: flow.roomId,
       message: hasFailures ? "子任务部分完成，指挥家降级汇总中…" : "子任务全部完成，指挥家汇总中…",
@@ -3002,6 +3687,14 @@ export class ConductorOrchestrator {
         ...(t.automaticCheck !== undefined ? { automaticCheck: t.automaticCheck } : {}),
         ...(t.autoRetried ? { autoRetried: true } : {}),
         ...(t.recoveryNote ? { recoveryNote: true } : {}),
+        ...(t.reassigned ? { reassigned: true } : {}),
+        ...(t.reassignedFrom !== undefined ? { reassignedFrom: t.reassignedFrom } : {}),
+        ...(t.reassignReason !== undefined ? { reassignReason: t.reassignReason } : {}),
+        ...(t.collabRounds !== undefined ? { collabRounds: t.collabRounds } : {}),
+        ...(t.collabPairs?.length ? { collabPairs: t.collabPairs } : {}),
+        ...(t.handedOff ? { handedOff: true } : {}),
+        ...(t.failureKind !== undefined ? { failureKind: t.failureKind } : {}),
+        ...(t.peerReview ? { peerReview: true } : {}),
       })),
       supplements: flow.supplements,
       help: [...flow.help.values()],
@@ -3012,6 +3705,11 @@ export class ConductorOrchestrator {
         : {}),
       ...(flow.challengeScheduled ? { challengeScheduled: true } : {}),
       ...(flow.challengeTaskId ? { challengeTaskId: flow.challengeTaskId } : {}),
+      ...(flow.peerFixScheduled ? { peerFixScheduled: true } : {}),
+      ...(flow.autoReplans !== undefined ? { autoReplans: flow.autoReplans } : {}),
+      ...(flow.leftoverRounds !== undefined ? { leftoverRounds: flow.leftoverRounds } : {}),
+      ...(flow.autoDigestedLeftovers?.length ? { autoDigestedLeftovers: flow.autoDigestedLeftovers } : {}),
+      ...(flow.pendingUserLeftovers?.length ? { pendingUserLeftovers: flow.pendingUserLeftovers } : {}),
       planFormatRetries: flow.planFormatRetries,
       results: Object.fromEntries(
         [...flow.results.entries()].map(([id, r]) => [
@@ -3109,6 +3807,19 @@ export class ConductorOrchestrator {
         ...(typeof f.challengeTaskId === "string" && f.challengeTaskId
           ? { challengeTaskId: f.challengeTaskId }
           : {}),
+        ...(f.peerFixScheduled === true ? { peerFixScheduled: true } : {}),
+        ...(typeof f.autoReplans === "number" && Number.isFinite(f.autoReplans)
+          ? { autoReplans: f.autoReplans }
+          : {}),
+        ...(typeof f.leftoverRounds === "number" && Number.isFinite(f.leftoverRounds) && f.leftoverRounds > 0
+          ? { leftoverRounds: f.leftoverRounds }
+          : {}),
+        ...(Array.isArray(f.autoDigestedLeftovers)
+          ? { autoDigestedLeftovers: f.autoDigestedLeftovers.filter((x): x is string => typeof x === "string").slice(0, 6) }
+          : {}),
+        ...(Array.isArray(f.pendingUserLeftovers)
+          ? { pendingUserLeftovers: f.pendingUserLeftovers.filter((x): x is string => typeof x === "string").slice(0, 8) }
+          : {}),
         ...(typeof f.finishedAt === "number" && f.finishedAt > 0
           ? { finishedAt: f.finishedAt }
           : {}),
@@ -3171,6 +3882,25 @@ export class ConductorOrchestrator {
           ...(o.manualRetry === true ? { manualRetry: true } : {}),
           ...(o.autoRetried === true ? { autoRetried: true } : {}),
           ...(o.recoveryNote === true ? { recoveryNote: true } : {}),
+          ...(o.reassigned === true ? { reassigned: true } : {}),
+          ...(typeof o.reassignedFrom === "string" && o.reassignedFrom
+            ? { reassignedFrom: o.reassignedFrom }
+            : {}),
+          ...(typeof o.reassignReason === "string" && o.reassignReason
+            ? { reassignReason: o.reassignReason.slice(0, 200) }
+            : {}),
+          ...(typeof o.collabRounds === "number" && Number.isFinite(o.collabRounds)
+            ? { collabRounds: o.collabRounds }
+            : {}),
+          ...(Array.isArray(o.collabPairs)
+            ? { collabPairs: o.collabPairs.map((s) => String(s)).filter(Boolean).slice(0, 12) }
+            : {}),
+          ...(o.handedOff === true ? { handedOff: true } : {}),
+          ...(o.failureKind === "retryable" || o.failureKind === "capability" ||
+              o.failureKind === "ambiguous" || o.failureKind === "dependency"
+            ? { failureKind: o.failureKind }
+            : {}),
+          ...(o.peerReview === true ? { peerReview: true } : {}),
           ...(typeof o.helpRounds === "number" ? { helpRounds: o.helpRounds } : {}),
           ...(Array.isArray(o.verifications)
             ? {
@@ -3242,6 +3972,7 @@ export class ConductorOrchestrator {
           question,
           ...(typeof h.context === "string" ? { context: h.context } : {}),
           ...(typeof h.answer === "string" ? { answer: h.answer } : {}),
+          ...(h.kind === "clarify" || h.kind === "review" ? { kind: h.kind } : {}),
           status,
           dispatched: false,
         });
@@ -3665,6 +4396,202 @@ function parseTasks(output: string, room: Room): ParsedTask[] | null {
   return parsePlan(output, room)?.tasks ?? null;
 }
 
+const MATRIX_EVIDENCE_MAX = 5;
+const MATRIX_SUMMARY_MAX = 160;
+const MATRIX_MATCH_THRESHOLD = 0.5;
+const MATRIX_TEXT_SCAN_MAX = 2000;
+
+/** 验收标准/文本切词：英文数字词（≥2 字符）+ 中日韩双字片；无词时退化为去空白整串 */
+function matrixTokens(text: string): string[] {
+  const lower = text.toLowerCase();
+  const out = new Set<string>();
+  for (const m of lower.matchAll(/[a-z0-9_]{2,}/g)) out.add(m[0]);
+  const cjk = lower.replace(/[^\u4e00-\u9fff]/g, "");
+  for (let i = 0; i < cjk.length - 1; i++) out.add(cjk.slice(i, i + 2));
+  if (cjk.length === 1) out.add(cjk);
+  if (out.size === 0) {
+    const compact = lower.replace(/[\s\p{P}\p{S}]+/gu, "");
+    if (compact) out.add(compact);
+  }
+  return [...out];
+}
+
+function matrixCompact(text: string): string {
+  return text.toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, "");
+}
+
+/** 验收标准与任务文本的确定性相关度：标准 token 命中率，或去标点整串互为子串 */
+function criterionMatchesTask(criterion: string, taskText: string): boolean {
+  if (!taskText.trim()) return false;
+  const a = matrixTokens(criterion);
+  if (a.length > 0) {
+    const b = new Set(matrixTokens(taskText));
+    if (b.size > 0) {
+      let hit = 0;
+      for (const t of a) if (b.has(t)) hit++;
+      if (hit / a.length >= MATRIX_MATCH_THRESHOLD) return true;
+    }
+  }
+  const ca = matrixCompact(criterion);
+  const cb = matrixCompact(taskText);
+  return ca.length >= 4 && (cb.includes(ca) || (cb.length >= 4 && ca.includes(cb)));
+}
+
+function matrixClip(text: string, max = MATRIX_SUMMARY_MAX): string {
+  const t = text.trim().replace(/\s+/g, " ");
+  return t.length > max ? `${t.slice(0, max)}…` : t;
+}
+
+type TaskEvidenceBuckets = {
+  satisfying: AcceptanceEvidence[];
+  failing: AcceptanceEvidence[];
+  weak: AcceptanceEvidence[];
+};
+
+function taskEvidenceBuckets(t: AcceptanceMatrixTask): TaskEvidenceBuckets {
+  const taskId = t.id ?? "";
+  const b: TaskEvidenceBuckets = { satisfying: [], failing: [], weak: [] };
+  if (t.status === "failed") {
+    b.weak.push({
+      taskId,
+      kind: "output",
+      summary: matrixClip(`任务 ${taskId} 失败${t.failureMessage ? `：${t.failureMessage}` : ""}`),
+    });
+    return b;
+  }
+  const ac = t.automaticCheck;
+  if (ac && typeof ac.status === "string") {
+    if (ac.status === "exited_zero") {
+      b.satisfying.push({
+        taskId,
+        kind: "automatic_check",
+        summary: matrixClip(`隔离检查通过（exit=${ac.exitCode ?? 0}）`),
+        ...(typeof ac.exitCode === "number" ? { exitCode: ac.exitCode } : {}),
+      });
+    } else if (ac.status === "exited_nonzero" || ac.status === "timed_out") {
+      b.failing.push({
+        taskId,
+        kind: "automatic_check",
+        summary: matrixClip(`隔离检查失败：${ac.status}${typeof ac.exitCode === "number" ? `（exit=${ac.exitCode}）` : ""}`),
+        ...(typeof ac.exitCode === "number" ? { exitCode: ac.exitCode } : {}),
+      });
+    }
+  }
+  const cmd = t.verifyCommand?.trim();
+  if (cmd) {
+    if (typeof t.verifyExitCode === "number") {
+      const item: AcceptanceEvidence = {
+        taskId,
+        kind: "verify_command",
+        summary: matrixClip(`运行 \`${cmd}\` 退出码 ${t.verifyExitCode}`),
+        exitCode: t.verifyExitCode,
+      };
+      (t.verifyExitCode === 0 ? b.satisfying : b.failing).push(item);
+    } else {
+      b.weak.push({
+        taskId,
+        kind: "verify_command",
+        summary: matrixClip(`自报运行 \`${cmd}\`（未提供退出码）`),
+      });
+    }
+  }
+  for (const v of t.verifications ?? []) {
+    const verdict = (v.verdict ?? "").trim();
+    const norm = verdict.toLowerCase();
+    if (!verdict) continue;
+    if (norm === "pass" || verdict === "通过") {
+      b.satisfying.push({
+        taskId,
+        kind: "peer_verification",
+        summary: matrixClip(`独立复核通过${v.by ? `（${v.by}）` : ""}`),
+        ...(v.by ? { by: v.by } : {}),
+        verdict,
+      });
+    } else if (norm === "fail" || norm === "failed" || verdict === "不通过" || verdict === "未通过") {
+      b.failing.push({
+        taskId,
+        kind: "peer_verification",
+        summary: matrixClip(`独立复核未通过（${v.by ?? "复核者"}）：${verdict}`),
+        ...(v.by ? { by: v.by } : {}),
+        verdict,
+      });
+    } else {
+      b.weak.push({
+        taskId,
+        kind: "peer_verification",
+        summary: matrixClip(`独立复核结论：${verdict}${v.by ? `（${v.by}）` : ""}`),
+        ...(v.by ? { by: v.by } : {}),
+        verdict,
+      });
+    }
+  }
+  if (t.output?.trim()) {
+    b.weak.push({ taskId, kind: "output", summary: matrixClip(`任务输出：${t.output}`, 120) });
+  }
+  for (const a of (t.artifacts ?? []).slice(0, 2)) {
+    const parts = [a.type ? `[${a.type}]` : "", a.path ?? "", a.summary ?? ""].filter(Boolean).join(" ");
+    if (parts) b.weak.push({ taskId, kind: "artifact", summary: matrixClip(`产物：${parts}`, 120) });
+  }
+  return b;
+}
+
+/**
+ * 确定性验收矩阵：每条 acceptanceCriteria 对照任务证据给出 satisfied / unverified / blocked。
+ * - satisfied 仅当存在结构化证据（隔离检查退出码 0 / 自报验证命令退出码 0 / 独立复核 pass）；
+ * - 有失败证据（命令非零 / 复核未通过 / 关联任务 failed）→ blocked；
+ * - 其余一律 unverified，绝不伪造满足；
+ * - 通用默认验收项（opts.defaultCriteria）按全 flow 任务对照；其余按文本相关度匹配任务。
+ */
+export function buildAcceptanceMatrix(
+  criteria: readonly string[],
+  tasks: readonly AcceptanceMatrixTask[],
+  opts?: { defaultCriteria?: readonly string[] },
+): AcceptanceMatrix {
+  const defaultSet = new Set(
+    (opts?.defaultCriteria ?? DEFAULT_ACCEPTANCE_CRITERIA).map((c) => matrixCompact(c)),
+  );
+  const bucketsByTask = new Map<AcceptanceMatrixTask, TaskEvidenceBuckets>();
+  for (const t of tasks) bucketsByTask.set(t, taskEvidenceBuckets(t));
+  const items: AcceptanceMatrixItem[] = criteria.map((criterion, index) => {
+    const generic = defaultSet.has(matrixCompact(criterion));
+    const matched = generic
+      ? [...tasks]
+      : tasks.filter((t) => criterionMatchesTask(criterion, `${t.task ?? ""}\n${(t.output ?? "").slice(0, MATRIX_TEXT_SCAN_MAX)}`));
+    if (matched.length === 0) {
+      return { index, criterion, status: "unverified", evidence: [] };
+    }
+    const satisfying: AcceptanceEvidence[] = [];
+    const failing: AcceptanceEvidence[] = [];
+    const weak: AcceptanceEvidence[] = [];
+    let anyFailed = false;
+    for (const t of matched) {
+      const b = bucketsByTask.get(t)!;
+      if (t.status === "failed") anyFailed = true;
+      satisfying.push(...b.satisfying);
+      failing.push(...b.failing);
+      weak.push(...b.weak);
+    }
+    const status: AcceptanceMatrixItem["status"] =
+      anyFailed || failing.length > 0 ? "blocked" : satisfying.length > 0 ? "satisfied" : "unverified";
+    const ordered =
+      status === "satisfied"
+        ? [...satisfying, ...weak]
+        : status === "blocked"
+          ? [...failing, ...satisfying, ...weak]
+          : [...satisfying, ...weak];
+    return { index, criterion, status, evidence: ordered.slice(0, MATRIX_EVIDENCE_MAX) };
+  });
+  const satisfied = items.filter((i) => i.status === "satisfied").length;
+  const blocked = items.filter((i) => i.status === "blocked").length;
+  return {
+    total: items.length,
+    satisfied,
+    blocked,
+    unverified: items.length - satisfied - blocked,
+    items,
+  };
+}
+
 export function resolveMemberByString(
   room: Room,
   raw: string,
@@ -3695,13 +4622,28 @@ export function resolveMemberByString(
   return base !== to ? room.members.find((m) => m.name === base) : undefined;
 }
 
-/** 从 worker 输出中提取定向求助块：{"help":{"to":"成员|user","question":"..."}} */
+/** 从 worker 输出中提取定向求助/协作块：{"help":{...}} 或 {"collab":{"type":"clarify|review|handoff",...}} */
 export function extractHelpRequest(
   output: string,
-): { to: string; question: string } | undefined {
-  for (const raw of jsonCandidates(output, '"help"')) {
+): { to: string; question: string; kind?: "clarify" | "review" | "handoff"; context?: string } | undefined {
+  const candidates = [...new Set([...jsonCandidates(output, '"help"'), ...jsonCandidates(output, '"collab"')])];
+  for (const raw of candidates) {
     try {
       const obj = JSON.parse(raw) as Record<string, unknown>;
+      const collab =
+        typeof obj.collab === "object" && obj.collab !== null && !Array.isArray(obj.collab)
+          ? (obj.collab as Record<string, unknown>)
+          : undefined;
+      if (collab) {
+        const to = String(collab.to ?? "").trim();
+        if (!to) continue;
+        const question = String(collab.question ?? collab.ask ?? collab.request ?? collab.summary ?? "").trim();
+        const rawKind = String(collab.type ?? collab.kind ?? "clarify").trim().toLowerCase();
+        const kind = rawKind === "review" || rawKind === "handoff" || rawKind === "clarify" ? rawKind : "clarify";
+        const context = typeof collab.context === "string" ? collab.context : undefined;
+        if (!question && kind !== "handoff") continue;
+        return { to, question: question || "移交任务", kind, ...(context ? { context } : {}) };
+      }
       const help =
         typeof obj.help === "object" && obj.help !== null
           ? (obj.help as Record<string, unknown>)

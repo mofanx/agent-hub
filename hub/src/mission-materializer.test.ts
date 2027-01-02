@@ -144,3 +144,72 @@ describe("materializeEntry（房路径）", () => {
     assert.equal(f.systemNotes.length, 1);
   });
 });
+
+describe("materializeEntry（意图分级：显式直达 / 非显式落 draft）", () => {
+  it("用户显式要求暂缓（explicitIntent=false）：合法块落 draft 不启动 + 可见 system 提示；之后可手动启动", async () => {
+    const f = fixture();
+    await materializeEntry(
+      { ...f.deps, explicitIntent: false } as never,
+      "room",
+      f.room.roomId,
+      50,
+      `行动\n${VALID("g-draft")}`,
+    );
+    const list = f.mission.list(f.room.roomId);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.status, "draft", "非显式意图不得创建即启动");
+    assert.equal(list[0]!.sourceId, "history:50:0");
+    assert.equal(f.systemNotes.length, 1);
+    assert.match(f.systemNotes[0]!, /工单草稿/);
+    assert.match(f.systemNotes[0]!, /暂未启动/);
+    const started = await f.mission.start(list[0]!.id);
+    assert.equal(started.status, "active", "用户确认后 mission.start 正常启动");
+  });
+  it("默认（未传 explicitIntent）：自然语言输出块即创建并启动，零确认门槛", async () => {
+    const f = fixture();
+    await materializeEntry(f.deps as never, "room", f.room.roomId, 49, VALID("g-default-auto"));
+    const list = f.mission.list(f.room.roomId);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.status, "active", "默认行为必须是自动推进而非落 draft 等确认");
+    assert.equal(f.systemNotes.length, 0, "默认路径不落草稿提示噪音");
+  });
+  it("显式意图：保持创建即启动且无草稿提示", async () => {
+    const f = fixture();
+    await materializeEntry(
+      { ...f.deps, explicitIntent: true } as never,
+      "room",
+      f.room.roomId,
+      51,
+      VALID("g-direct"),
+    );
+    const list = f.mission.list(f.room.roomId);
+    assert.equal(list.length, 1);
+    assert.equal(list[0]!.status, "active");
+    assert.equal(f.systemNotes.length, 0);
+  });
+  it("非显式意图：草稿不占用 active 名额，后续任务仍可创建", async () => {
+    const f = fixture();
+    await materializeEntry({ ...f.deps, explicitIntent: false } as never, "room", f.room.roomId, 52, VALID("g-draft-a"));
+    assert.equal(f.mission.list(f.room.roomId)[0]!.status, "draft");
+    await materializeEntry({ ...f.deps, explicitIntent: false } as never, "room", f.room.roomId, 53, VALID("g-draft-b"));
+    assert.equal(f.mission.list(f.room.roomId).length, 2, "draft 不触发 occupied 拦截");
+    assert.ok(f.mission.list(f.room.roomId).every((m) => m.status === "draft"));
+  });
+  it("会话路径：非显式意图 promote 传 start:false 且落草稿提示；显式意图不传", async () => {
+    const f = fixture();
+    const promoted: Record<string, unknown>[] = [];
+    const promote = async (_sid: string, input: Record<string, unknown>) => {
+      promoted.push(input);
+    };
+    await materializeEntry({ ...f.deps, explicitIntent: false, promote } as never, "session", "s1", 60, VALID("g-session"));
+    assert.equal(promoted.length, 1);
+    assert.equal(promoted[0]!.start, false);
+    assert.match(f.systemNotes.at(-1) ?? "", /暂未启动/);
+    promoted.length = 0;
+    const before = f.systemNotes.length;
+    await materializeEntry({ ...f.deps, explicitIntent: true, promote } as never, "session", "s1", 61, VALID("g-session-direct"));
+    assert.equal(promoted.length, 1);
+    assert.equal("start" in promoted[0]!, false, "显式意图保持直达启动（不传 start:false）");
+    assert.equal(f.systemNotes.length, before, "显式意图无草稿提示");
+  });
+});

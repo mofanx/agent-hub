@@ -187,9 +187,10 @@ class HubClient(
                 val obj = try { json.parseToJsonElement(text).jsonObject } catch (e: Exception) { return }
                 actor {
                     if (webSocket != ws || gen != attemptGen) return@actor
-                    onEvent?.invoke(obj)
                     val id = (obj["id"] as? JsonPrimitive)?.intOrNull
                     if (id != null && pending.containsKey(id)) { pending.remove(id)?.complete(obj); return@actor }
+                    // RPC 响应先于事件回调分流：响应不投递 onEvent（大 payload 如 session.list 免走一遍事件分发）
+                    onEvent?.invoke(obj)
                     // 无 collect 订阅者（service 后台链路仅走 onEvent）时不入 flow——
                     // 否则 buffer 满后 emitTail 协程链无限泄漏，接管瞬间还会灌入陈旧事件
                     if (_events.subscriptionCount.value <= 0) return@actor

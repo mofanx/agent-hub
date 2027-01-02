@@ -76,6 +76,9 @@ export interface MaterializeDeps {
   /** 单会话 promote 路径（可选）：注入则由 index.ts 复用 mission.promote 同构逻辑 */
   promote?: (sessionId: string, input: Record<string, unknown>) => Promise<void>;
   log?: (msg: string) => void;
+  /** 默认自然语言输出 mission 块即自动创建并启动（零额外点击）；
+   *  仅当用户显式要求先看/暂缓（false）时落 draft，不把确认动作变成用户门槛 */
+  explicitIntent?: boolean;
 }
 
 function goalSnippet(goal: string): string {
@@ -130,6 +133,7 @@ export async function materializeEntry(
         } else if (typeof input.ownerSessionId === "string" && input.ownerSessionId.trim()) {
           ownerSessionId = input.ownerSessionId.trim();
         }
+        const explicit = deps.explicitIntent !== false;
         const created = await deps.mission.createAuto({
           roomId: scopeId,
           goal: input.goal,
@@ -139,9 +143,13 @@ export async function materializeEntry(
           ownerSessionId,
           maxAutoRetries: input.maxAutoRetries,
           sourceId,
-        });
+        }, { start: explicit });
         if ((created as { alreadyExists?: boolean }).alreadyExists !== true) {
           deps.log?.(`materialized mission from history:${rowId}:${block.index} in room ${scopeId}`);
+          if ((created as { status?: string }).status === "draft") {
+            deps.emitSystem(scope, scopeId,
+              `📝 已生成工单草稿（暂未启动）：目标「${goalSnippet(input.goal)}」——可在工单卡随时启动或取消`);
+          }
         }
       } else {
         if (!deps.promote) continue;
@@ -152,7 +160,12 @@ export async function materializeEntry(
           constraints: input.constraints,
           maxAutoRetries: input.maxAutoRetries,
           sourceId,
+          ...(deps.explicitIntent === false ? { start: false } : {}),
         });
+        if (deps.explicitIntent === false) {
+          deps.emitSystem(scope, scopeId,
+            `📝 已生成工单草稿（暂未启动）：目标「${goalSnippet(input.goal)}」——可在工单卡随时启动或取消`);
+        }
       }
     } catch (e) {
       deps.emitSystem(scope, scopeId, `⚠️ mission 草稿未执行：${String(e).slice(0, 160)}`);

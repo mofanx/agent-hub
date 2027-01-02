@@ -652,6 +652,44 @@ data class FlowBudget(
     val reason: String? = null,
 )
 
+/** 结构化等待原因（flow 级，向后兼容旧字符串 waitingFor）；未知 kind 由 UI 回退 */
+data class FlowWaiting(
+    val kind: String,
+    val phase: String = "",
+    val since: Long = 0,
+    val waitingFor: String = "",
+    val member: String? = null,
+    val targetMember: String? = null,
+    val taskId: String? = null,
+    val question: String? = null,
+    val nextActions: List<String> = emptyList(),
+)
+
+data class AcceptanceEvidence(
+    val taskId: String = "",
+    val kind: String = "",
+    val summary: String = "",
+    val by: String? = null,
+    val exitCode: Int? = null,
+    val verdict: String? = null,
+)
+
+data class AcceptanceMatrixItem(
+    val index: Int = 0,
+    val criterion: String = "",
+    /** satisfied | blocked（失败/阻塞）| unverified；未知值按 unverified 渲染 */
+    val status: String = "unverified",
+    val evidence: List<AcceptanceEvidence> = emptyList(),
+)
+
+data class AcceptanceMatrix(
+    val total: Int = 0,
+    val satisfied: Int = 0,
+    val unverified: Int = 0,
+    val blocked: Int = 0,
+    val items: List<AcceptanceMatrixItem> = emptyList(),
+)
+
 data class FlowInfo(
     val roomId: String,
     val phase: String,
@@ -671,6 +709,9 @@ data class FlowInfo(
     val missionId: String? = null,
     val failureMessage: String? = null,
     val budget: FlowBudget? = null,
+    val waitingFor: String? = null,
+    val waiting: FlowWaiting? = null,
+    val acceptanceMatrix: AcceptanceMatrix? = null,
 )
 
 
@@ -1047,6 +1088,75 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         prefs.edit().putString("commands", customCommands.joinToString("\u0001")).apply()
     }
 
+    // 轻量历史回溯 + 常用输入（零后端改动）：候选来自当前 scope 已加载的 ChatItem.User，按 composerKey 隔离持久化常用项
+    private val pinnedInputsState = mutableStateMapOf<String, List<String>>().apply {
+        runCatching {
+            val raw = prefs.getString(PINNED_INPUTS_PREFS_KEY, null) ?: ""
+            if (raw.isNotBlank()) {
+                val obj = Json.parseToJsonElement(raw) as? JsonObject ?: return@runCatching
+                for ((k, v) in obj) {
+                    val list = (v as? JsonArray)?.mapNotNull { el ->
+                        (el as? JsonPrimitive)?.takeIf { it.isString }?.content?.trim()?.takeIf { s -> s.isNotEmpty() }
+                    }.orEmpty().distinct().take(PINNED_INPUT_LIMIT)
+                    if (list.isNotEmpty()) put(k, list)
+                }
+            }
+        }
+    }
+
+    private fun persistPinnedInputs() {
+        val obj = buildJsonObject {
+            for ((k, v) in pinnedInputsState) {
+                if (v.isEmpty()) continue
+                put(k, buildJsonArray { v.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        prefs.edit().putString(PINNED_INPUTS_PREFS_KEY, obj.toString()).apply()
+    }
+
+    /** 当前 scope 的常用输入（按 composerKey 隔离，最新收藏在前） */
+    fun pinnedInputs(): List<String> = pinnedInputsState[composerKey()].orEmpty()
+
+    fun addPinnedInput(text: String) {
+        val t = text.trim().take(PINNED_INPUT_CHAR_LIMIT)
+        if (t.isEmpty()) return
+        val key = composerKey()
+        val cur = pinnedInputsState[key].orEmpty()
+        val next = (listOf(t) + cur.filter { it != t }).take(PINNED_INPUT_LIMIT)
+        pinnedInputsState[key] = next
+        persistPinnedInputs()
+    }
+
+    fun removePinnedInput(text: String) {
+        val key = composerKey()
+        val cur = pinnedInputsState[key].orEmpty()
+        if (!cur.contains(text)) return
+        val next = cur - text
+        if (next.isEmpty()) pinnedInputsState.remove(key) else pinnedInputsState[key] = next
+        persistPinnedInputs()
+    }
+
+    /**
+     * 历史召回候选（最新在前，≤50 条）：当前 scope 已加载的 ChatItem.User，仅取真实用户发送——
+     * 排除工单派发（missionId）、定时任务/非“我”作者、未成功发送状态，剥离引用前缀，排除 '/' 开头的指令文本。
+     */
+    fun recallHistory(): List<String> {
+        val key = scopeKey() ?: return emptyList()
+        val seen = HashSet<String>()
+        val out = ArrayList<String>()
+        for (item in historyReadItems(key).asReversed()) {
+            val u = item as? ChatItem.User ?: continue
+            if (u.author != "我" || u.missionId != null) continue
+            if (u.sendStatus != null && u.sendStatus != "sent") continue
+            val text = u.text.replace(QUOTE_PREFIX_RE, "").trim()
+            if (text.isEmpty() || text.startsWith("/")) continue
+            if (!seen.add(text)) continue
+            out.add(text)
+            if (out.size >= HISTORY_RECALL_LIMIT) break
+        }
+        return out
+    }
+
     val defaultCommands
         get() = stringsFor(lang).let { listOf(it.cmdContinue, it.cmdSummarize, it.cmdRunTests) }
 
@@ -1058,6 +1168,11 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         @Volatile
         var debugInstance: ChatViewModel? = null
         const val LOST_REPLY_PLACEHOLDER = "[Hub 重启导致上条回复未完整保存]"
+        const val HISTORY_RECALL_LIMIT = 50
+        const val PINNED_INPUT_LIMIT = 30
+        const val PINNED_INPUT_CHAR_LIMIT = 2000
+        private const val PINNED_INPUTS_PREFS_KEY = "pinned_inputs_v1"
+        private val QUOTE_PREFIX_RE = Regex("^（引用[^）]*）\\s*")
 
         fun missionTaskNavMatch(
             target: MissionExecutionTarget?,
@@ -3481,6 +3596,7 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         var roomsReady = false
         var tasksReady = false
         var missionsReady = false
+        var decisionsReady = false
         val jobs = listOf(
         async {
             try {
@@ -3590,10 +3706,12 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
         async {
             missionsReady = valid() && syncRefreshMissions()
         },
+        async {
+            decisionsReady = valid() && syncRefreshDecisions()
+        },
         )
         jobs.awaitAll()
         PerfTrace.mark("sync.lists", "sessions=$sessionsReady rooms=$roomsReady")
-        val decisionsReady = valid() && syncRefreshDecisions()
         val done = valid() && sessionsReady && roomsReady && tasksReady && missionsReady && decisionsReady
         if (done) PerfTrace.mark("sync.decisions", "ok=$decisionsReady")
         done
@@ -5420,6 +5538,9 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                 ?.map { it.jsonPrimitive.content } ?: emptyList(),
             missionId = obj["missionId"]?.jsonPrimitive?.contentOrNull,
             failureMessage = obj["failureMessage"]?.jsonPrimitive?.contentOrNull,
+            waitingFor = jsonStrOrNull(obj["waitingFor"]),
+            waiting = (obj["waiting"] as? JsonObject)?.let { parseFlowWaiting(it) },
+            acceptanceMatrix = (obj["acceptanceMatrix"] as? JsonObject)?.let { parseAcceptanceMatrix(it) },
             budget = (obj["budget"] as? JsonObject)?.let { b ->
                 FlowBudget(
                     usedCalls = b["usedCalls"]?.jsonPrimitive?.longOrNull ?: 0,
@@ -5430,6 +5551,63 @@ class ChatViewModel(app: Application) : AndroidViewModel(app) {
                     reason = b["reason"]?.jsonPrimitive?.contentOrNull,
                 )
             },
+        )
+    }
+
+    /** 容错取字符串：非 primitive（对象/数组/JsonNull）一律 null，旧 Hub 缺字段不崩 */
+    private fun jsonStrOrNull(el: JsonElement?): String? =
+        el?.let { runCatching { it.jsonPrimitive.contentOrNull }.getOrNull() }?.takeIf { it.isNotBlank() }
+
+    private fun parseFlowWaiting(obj: JsonObject): FlowWaiting? {
+        val kind = jsonStrOrNull(obj["kind"]) ?: return null
+        val nextActions = (obj["nextActions"] as? JsonArray)?.mapNotNull { jsonStrOrNull(it) } ?: emptyList()
+        return FlowWaiting(
+            kind = kind,
+            phase = jsonStrOrNull(obj["phase"]) ?: "",
+            since = jsonStrOrNull(obj["since"])?.toLongOrNull() ?: 0,
+            waitingFor = jsonStrOrNull(obj["waitingFor"]) ?: "",
+            member = jsonStrOrNull(obj["member"]),
+            targetMember = jsonStrOrNull(obj["targetMember"]),
+            taskId = jsonStrOrNull(obj["taskId"]),
+            question = jsonStrOrNull(obj["question"]),
+            nextActions = nextActions,
+        )
+    }
+
+    private fun parseAcceptanceEvidence(obj: JsonObject): AcceptanceEvidence? {
+        val summary = jsonStrOrNull(obj["summary"]) ?: ""
+        val kind = jsonStrOrNull(obj["kind"]) ?: ""
+        if (summary.isBlank() && kind.isBlank()) return null
+        return AcceptanceEvidence(
+            taskId = jsonStrOrNull(obj["taskId"]) ?: "",
+            kind = kind,
+            summary = summary,
+            by = jsonStrOrNull(obj["by"]),
+            exitCode = jsonStrOrNull(obj["exitCode"])?.toIntOrNull(),
+            verdict = jsonStrOrNull(obj["verdict"]),
+        )
+    }
+
+    private fun parseAcceptanceMatrix(obj: JsonObject): AcceptanceMatrix? {
+        val rawItems = obj["items"] as? JsonArray ?: return null
+        val items = rawItems.mapNotNull { el ->
+            val it = el as? JsonObject ?: return@mapNotNull null
+            val criterion = jsonStrOrNull(it["criterion"]) ?: return@mapNotNull null
+            AcceptanceMatrixItem(
+                index = jsonStrOrNull(it["index"])?.toIntOrNull() ?: 0,
+                criterion = criterion,
+                status = jsonStrOrNull(it["status"]) ?: "unverified",
+                evidence = (it["evidence"] as? JsonArray)?.mapNotNull { e ->
+                    (e as? JsonObject)?.let { parseAcceptanceEvidence(it) }
+                } ?: emptyList(),
+            )
+        }
+        return AcceptanceMatrix(
+            total = jsonStrOrNull(obj["total"])?.toIntOrNull() ?: items.size,
+            satisfied = jsonStrOrNull(obj["satisfied"])?.toIntOrNull() ?: 0,
+            unverified = jsonStrOrNull(obj["unverified"])?.toIntOrNull() ?: 0,
+            blocked = jsonStrOrNull(obj["blocked"])?.toIntOrNull() ?: 0,
+            items = items,
         )
     }
 

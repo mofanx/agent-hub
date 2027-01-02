@@ -22,9 +22,11 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.Arrangement
@@ -42,6 +44,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.agenthub.ChatViewModel
 import com.agenthub.ChatItem
+import com.agenthub.FlowInfo
 import com.agenthub.Mission
 import com.agenthub.RoomInfo
 import kotlinx.serialization.json.JsonElement
@@ -105,6 +108,173 @@ private fun missionColor(status: String): androidx.compose.ui.graphics.Color = w
     "review" -> MaterialTheme.colorScheme.tertiary
     "closed" -> MaterialTheme.colorScheme.secondary
     else -> MaterialTheme.colorScheme.onSurfaceVariant
+}
+
+private fun flowWaitingKindLabel(kind: String, S: Strings): String? = when (kind) {
+    "user-clarification" -> S.flowWaitingKindUserClarification
+    "help-user" -> S.flowWaitingKindHelpUser
+    "peer-help" -> S.flowWaitingKindPeerHelp
+    "member-busy" -> S.flowWaitingKindMemberBusy
+    "user-retry" -> S.flowWaitingKindUserRetry
+    "budget" -> S.flowWaitingKindBudget
+    "conductor-busy" -> S.flowWaitingKindConductorBusy
+    else -> null
+}
+
+private fun flowWaitingActionLabel(action: String, S: Strings): String? = when (action) {
+    "answer" -> S.flowWaitingActionAnswer
+    "wait" -> S.flowWaitingActionWait
+    "stop" -> S.flowWaitingActionStop
+    "retry" -> S.flowWaitingActionRetry
+    "reassign" -> S.flowWaitingActionReassign
+    else -> null
+}
+
+data class FlowWaitingView(
+    val title: String,
+    val waitingUser: Boolean,
+    val question: String? = null,
+    val member: String? = null,
+    val targetMember: String? = null,
+    val actions: List<String> = emptyList(),
+)
+
+/** 结构化 waiting 优先；缺失或未知 kind 回退旧字符串 waitingFor / tasks.waitingFor */
+fun flowWaitingView(flow: FlowInfo, S: Strings): FlowWaitingView? {
+    val w = flow.waiting
+    if (w != null && w.kind.isNotBlank()) {
+        val title = flowWaitingKindLabel(w.kind, S) ?: run {
+            val legacy = w.waitingFor
+            when {
+                legacy == "user" -> S.flowWaitingUser
+                legacy.isNotBlank() -> S.flowWaitingWaitForFmt.format(legacy)
+                else -> S.flowWaitingWaitForFmt.format(w.kind)
+            }
+        }
+        return FlowWaitingView(
+            title = title,
+            waitingUser = w.waitingFor == "user" || w.kind in setOf("user-clarification", "help-user", "user-retry"),
+            question = w.question?.takeIf { it.isNotBlank() },
+            member = w.member?.takeIf { it.isNotBlank() },
+            targetMember = w.targetMember?.takeIf { it.isNotBlank() },
+            actions = w.nextActions.mapNotNull { flowWaitingActionLabel(it, S) },
+        )
+    }
+    val legacy = flow.waitingFor?.takeIf { it.isNotBlank() }
+        ?: (if (flow.tasks.any { it.waitingFor == "user" }) "user" else null)
+        ?: return null
+    return FlowWaitingView(
+        title = if (legacy == "user") S.flowWaitingUser else S.flowWaitingWaitForFmt.format(legacy),
+        waitingUser = legacy == "user",
+    )
+}
+
+/** flow 卡片/工单锚卡共用的等待提示（正在等什么 + 原因 + 相关成员 + 下一步可选） */
+@Composable
+fun FlowWaitingNotice(flow: FlowInfo, S: Strings) {
+    val w = flowWaitingView(flow, S) ?: return
+    Surface(
+        color = if (w.waitingUser) MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.45f)
+        else MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.45f),
+        shape = RoundedCornerShape(6.dp),
+        modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+    ) {
+        Column(Modifier.padding(horizontal = 8.dp, vertical = 6.dp)) {
+            Text(
+                "⏳ ${S.flowWaitingTitle} · ${w.title}",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+            )
+            w.question?.let {
+                Text(
+                    "${S.flowWaitingQuestionLabel}: $it",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            val meta = buildList {
+                w.member?.let { add(S.flowWaitingRequesterFmt.format(it)) }
+                w.targetMember?.let { add(S.flowWaitingTargetFmt.format(it)) }
+            }
+            if (meta.isNotEmpty()) {
+                Text(
+                    meta.joinToString(" · "),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (w.actions.isNotEmpty()) {
+                Text(
+                    "${S.flowWaitingNextActionsLabel}: ${w.actions.joinToString(" · ")}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** 验收矩阵逐条对照：satisfied / failed(blocked) / unverified + 证据摘要 */
+@Composable
+fun AcceptanceMatrixBlock(flow: FlowInfo, S: Strings) {
+    val m = flow.acceptanceMatrix ?: return
+    if (m.items.isEmpty()) return
+    Column(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+        Text(S.flowMatrixTitle, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold)
+        Text(
+            S.flowMatrixSummaryFmt.format(m.total.takeIf { it > 0 } ?: m.items.size, m.satisfied, m.blocked, m.unverified),
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        m.items.forEachIndexed { i, item ->
+            val st = when (item.status) {
+                "satisfied" -> "satisfied"
+                "blocked", "failed" -> "failed"
+                else -> "unverified"
+            }
+            val label = when (st) {
+                "satisfied" -> S.flowMatrixSatisfied
+                "failed" -> S.flowMatrixFailed
+                else -> S.flowMatrixUnverified
+            }
+            val tone = when (st) {
+                "satisfied" -> MaterialTheme.colorScheme.primary
+                "failed" -> MaterialTheme.colorScheme.error
+                else -> MaterialTheme.colorScheme.onSurfaceVariant
+            }
+            Column(Modifier.padding(vertical = 2.dp)) {
+                Text(
+                    "${i + 1}. [$label] ${item.criterion}",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tone,
+                )
+                if (item.evidence.isEmpty()) {
+                    if (st != "satisfied") {
+                        Text(
+                            "   ${S.flowMatrixNoEvidence}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                } else {
+                    item.evidence.forEach { e ->
+                        val parts = buildList {
+                            if (e.summary.isNotBlank()) add(e.summary)
+                            e.exitCode?.let { add(S.flowMatrixExitFmt.format(it)) }
+                            e.by?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            e.verdict?.takeIf { it.isNotBlank() }?.let { add(it) }
+                            if (isEmpty() && e.kind.isNotBlank()) add(e.kind)
+                        }
+                        Text(
+                            "   · ${parts.joinToString(" · ")}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
@@ -372,7 +542,7 @@ private fun MissionDraftCard(draft: kotlinx.serialization.json.JsonObject, vm: C
     } else null
     val visibleMission = sourceMission ?: occupied
     val statusText = when {
-        sourceMission != null -> if (sourceMission.status == "draft") S.missionAutoFailed else S.missionAutoStarted
+        sourceMission != null -> if (sourceMission.status == "draft") S.missionDraftPending else S.missionAutoStarted
         sourceId == null -> S.missionAutoCreating
         occupied != null -> S.missionDraftRoomActive
         else -> S.missionAutoFailed
@@ -567,6 +737,8 @@ fun MissionAnchorCard(item: ChatItem.Mission, vm: ChatViewModel, S: Strings) {
                 flow.failureMessage?.takeIf { it.isNotBlank() }?.let {
                     Text(it, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error, maxLines = 3, overflow = TextOverflow.Ellipsis)
                 }
+                FlowWaitingNotice(flow, S)
+                AcceptanceMatrixBlock(flow, S)
                 if (flowShown) {
                     val flowKey = flow.flowId.ifEmpty { item.missionId }
                     val navT = vm.missionExecutionTarget

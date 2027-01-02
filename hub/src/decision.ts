@@ -47,13 +47,6 @@ export type DecisionRequestParams = {
   autoOptionId?: string;
 };
 
-export type DecisionResolveParams = {
-  requestId: string;
-  outcome: "answered" | "expired" | "revoked";
-  optionId?: string;
-  action?: string;
-};
-
 type Tracked = {
   meta: DecisionMeta;
   rowId: number;

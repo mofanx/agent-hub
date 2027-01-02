@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createDraftStore, DRAFT_STORAGE_KEY, DRAFT_TEXT_LIMIT } from "../../desktop/src/hub/drafts.js";
+import { HISTORY_RECALL_LIMIT, recallableTexts } from "../../desktop/src/hub/history-recall.js";
+import type { ChatItem } from "../../desktop/src/hub/types.js";
 
 const A = "session:same";
 const B = "room:same";
@@ -202,4 +204,37 @@ test("quota failure leaves the last durable snapshot and rolls back staged LRU e
   assert.equal(active.read(A), undefined);
   assert.deepEqual(createDraftStore({ storage }).read(C), draft("new draft", 2));
   unsubscribe();
+});
+
+const userItem = (text: string, extra: Partial<Extract<ChatItem, { kind: "user" }>> = {}): ChatItem => ({
+  kind: "user", at: 1, text, author: "我", ...extra,
+});
+
+test("方向键历史回溯候选：只取用户亲手发送且已送达的文本，剥离引用前缀、排除斜杠并去重", () => {
+  const items: ChatItem[] = [
+    userItem("第一条"),
+    userItem("第二条", { sendStatus: "sent" }),
+    userItem("/mode conductor"),
+    userItem("（引用 小王: 原话）修正后的请求"),
+    userItem("工单自动派发文本", { missionId: "m1" }),
+    userItem("失败的消息", { sendStatus: "failed" }),
+    userItem("排队中的消息", { sendStatus: "pending" }),
+    { kind: "user", at: 2, text: "定时任务内容", author: "定时任务" },
+    { kind: "assistant", at: 3, text: "助手回复", author: "a", id: 1 },
+    userItem("   "),
+    userItem("第一条"),
+    userItem("第三条"),
+  ];
+  assert.deepEqual(recallableTexts(items), ["第二条", "修正后的请求", "第一条", "第三条"]);
+  assert.deepEqual(recallableTexts([]), []);
+  assert.deepEqual(recallableTexts([userItem("只有失败", { sendStatus: "failed" })]), []);
+});
+
+test("方向键历史回溯候选：按最近发送截断上限，返回时间升序便于方向上键逐条回翻", () => {
+  const items = Array.from({ length: HISTORY_RECALL_LIMIT + 10 }, (_, i) => userItem(`消息 ${i + 1}`));
+  const list = recallableTexts(items);
+  assert.equal(list.length, HISTORY_RECALL_LIMIT);
+  assert.equal(list[0], "消息 11");
+  assert.equal(list.at(-1), `消息 ${HISTORY_RECALL_LIMIT + 10}`);
+  assert.deepEqual(recallableTexts(items, 3), ["消息 58", "消息 59", "消息 60"]);
 });

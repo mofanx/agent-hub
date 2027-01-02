@@ -279,7 +279,7 @@ function sessionLostReplyNote(sessionId: string): string | undefined {
   const baseName = meta?.name ?? sessionId;
   const origin = originFor(meta);
   const displayName = origin ? `${baseName} (${origin})` : baseName;
-  const entries = store.read("session", sessionId);
+  const entries = store.read("session", sessionId, 1);
   const action = lostReplyAction(entries[entries.length - 1], LOST_REPLY_PLACEHOLDER, agentOps.isBusy(sessionId), HUB_STARTED_AT);
   if (action === "append") {
     broadcastEntry("session", sessionId, store.append("session", sessionId, {
@@ -297,7 +297,7 @@ function sessionLostReplyNote(sessionId: string): string | undefined {
 function roomLostReplyNote(roomId: string): string | undefined {
   const room = rooms.get(roomId);
   if (!room) return undefined;
-  const entries = store.read("room", roomId);
+  const entries = store.read("room", roomId, 1);
   const action = lostReplyAction(
     entries[entries.length - 1],
     LOST_REPLY_PLACEHOLDER,
@@ -323,7 +323,7 @@ function repairHistoryAtStartup(): void {
   );
   for (const [sessionId, meta] of sessionMetas) {
     if (interrupted.has(`session:${sessionId}`)) continue;
-    const entries = store.read("session", sessionId);
+    const entries = store.read("session", sessionId, 1);
     const last = entries[entries.length - 1];
     if (last && last.kind === "user") {
       const baseName = meta.name ?? sessionId;
@@ -350,7 +350,7 @@ function repairHistoryAtStartup(): void {
   for (const room of rooms.list()) {
     if (liveFlowRooms.has(room.roomId)) continue;
     if (interrupted.has(`room:${room.roomId}`)) continue;
-    const entries = store.read("room", room.roomId);
+    const entries = store.read("room", room.roomId, 1);
     const last = entries[entries.length - 1];
     if (last && last.kind === "user") {
       store.append("room", room.roomId, {
@@ -379,6 +379,63 @@ function parseSinceParams(
   const sinceAt =
     typeof atRaw === "number" && Number.isFinite(atRaw) && atRaw > 0 ? atRaw : undefined;
   return { sinceId: raw, sinceAt };
+}
+
+/** session.history / room.history 共用的读参数分派：entryIds / 双键水位 / afterId / 锚点分页 */
+function readHistoryScope(
+  scope: "session" | "room",
+  scopeId: string,
+  params: Record<string, unknown> | undefined,
+) {
+  const entryIds = params?.entryIds;
+  if (entryIds !== undefined) {
+    if (
+      !Array.isArray(entryIds) || entryIds.length > 200 ||
+      entryIds.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)
+    ) {
+      throw new Error("invalid_history_ids");
+    }
+    return { entries: store.readEntries(scope, scopeId, [...new Set(entryIds)]), hasMore: false };
+  }
+  const limit = Number(params?.limit ?? 200);
+  const since = parseSinceParams(params);
+  if (since) {
+    const inc = store.readSinceId(scope, scopeId, since.sinceId, since.sinceAt, limit);
+    return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
+  }
+  const afterId = params?.afterId;
+  const afterIdNum =
+    typeof afterId === "number" && Number.isFinite(afterId) ? afterId : undefined;
+  if (afterIdNum !== undefined) {
+    const inc = store.readAfterId(scope, scopeId, afterIdNum, limit);
+    // 满页=可能还有后续增量，客户端应以最后一条 id 继续翻页
+    return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
+  }
+  const anchorAt = params?.anchorAt;
+  const beforeAt = params?.before;
+  const afterAt = params?.after;
+  const beforeId = params?.beforeId;
+  const boundaryId =
+    typeof beforeId === "number" && Number.isFinite(beforeId) ? beforeId : undefined;
+  const afterBound = typeof afterAt === "number" && Number.isFinite(afterAt) ? afterAt : undefined;
+  let entries;
+  if (typeof beforeAt === "number" && Number.isFinite(beforeAt)) {
+    entries = store.readBefore(scope, scopeId, beforeAt, limit, boundaryId);
+  } else if (typeof anchorAt === "number" && Number.isFinite(anchorAt)) {
+    entries = store.readAround(scope, scopeId, anchorAt, limit);
+  } else if (afterBound !== undefined) {
+    entries = store.readAfter(scope, scopeId, afterBound, limit);
+  } else {
+    entries = store.read(scope, scopeId, limit);
+  }
+  if (afterBound !== undefined && entries.length > 0 && entries[0]!.at < afterBound) {
+    entries = entries.filter((e) => e.at >= afterBound);
+  }
+  const hasMore =
+    entries.length > 0
+      ? store.hasMoreBefore(scope, scopeId, entries[0]!.at, entries[0]!.id)
+      : false;
+  return { entries, hasMore };
 }
 
 function parseEventAction(raw: unknown): EventAction {
@@ -790,7 +847,7 @@ async function resumeSessionById(sessionId: string) {
   let ok = await agent.resumeSession(meta.sessionId, meta.cwd, meta.name);
 
   if (!ok) {
-    const hasHistory = store.read("session", sessionId).length > 0;
+    const hasHistory = store.hasHistory("session", sessionId);
     // 无论是否有历史，agent 已无法恢复该 session，直接用同名/cwd 重建
     const s = await agent.createSession(meta.cwd, meta.name);
 
@@ -2492,6 +2549,21 @@ async function promoteMissionForSession(sessionId: string, p: Record<string, unk
   return { mission, roomId: room.roomId };
 }
 
+/** 显式暂缓意图：用户明确要求「先看看/别启动/暂缓/只出草稿」→ 物化落 draft 不自动执行。
+ *  默认（未显式暂缓）自然语言输出 mission 块即自动推进、零额外点击——不把确认动作推给用户。 */
+const DRAFT_HOLD_INTENT =
+  /(?:先看看|先别|别启动|别开始|别执行|不要启动|不要开始|不要执行|先不启动|先不开始|暂不启动|暂缓|先记着|只(?:出|生成|要|写|留)(?:个|一份|一版)?草稿|写成草稿|草稿(?:即可|就行)|hold\s+off|don'?t\s+start|draft\s+only)/i;
+
+function userRequestedDraft(scope: "room" | "session", scopeId: string): boolean {
+  // 取最近 30 条已提交条目反查用户消息（避免长回合过程条目把触发消息挤出窗口）
+  const recent = store.read(scope, scopeId, 30);
+  const users = recent.filter((e) => e.kind === "user" && !e.draft);
+  const current = users.at(-1)?.text ?? "";
+  if (!current) return false;
+  if (/(?:不用|不要|不需要|别用)(?:草稿|草案)/.test(current)) return false;
+  return DRAFT_HOLD_INTENT.test(current);
+}
+
 /** h1 hub canonical materializer 接线：定稿条目（kind=assistant）物化 mission 块。
  *  fire-and-forget——块级错误已在 materializeEntry 内转 system 可见条目，外层 catch 仅兜底日志 */
 function kickMissionMaterialize(scope: "room" | "session", scopeId: string, rowId: number): void {
@@ -2508,6 +2580,7 @@ function kickMissionMaterialize(scope: "room" | "session", scopeId: string, rowI
       },
       promote: async (sid, input) => { await promoteMissionForSession(sid, input); },
       log: (msg) => logWarn("materialize", msg),
+      explicitIntent: !userRequestedDraft(scope, scopeId),
     },
     scope,
     scopeId,
@@ -2529,6 +2602,18 @@ const MISSION_RPC: Record<string, (p: Record<string, unknown>) => unknown | Prom
     };
     const mission = await missionManager.createAuto(input, { start: p.start !== false });
     if ((mission as { alreadyExists?: boolean }).alreadyExists === true) return { mission, alreadyExists: true };
+    return { mission };
+  },
+  // 显式草稿创建入口（仅用户明确要求先看/暂缓时使用）：只落 draft 不启动；
+  // 默认自然语言路径由 mission.create/materializer 自动创建并启动，无需确认门槛
+  "mission.draft": (p) => {
+    const mission = missionManager.create({
+      roomId: p.roomId, goal: p.goal, acceptanceCriteria: p.acceptanceCriteria,
+      scope: p.scope, constraints: p.constraints,
+      ownerSessionId: p.ownerSessionId, maxAutoRetries: p.maxAutoRetries,
+      boundSessionId: p.boundSessionId,
+      sourceId: p.sourceId,
+    });
     return { mission };
   },
   "mission.list": (p) => {
@@ -3189,100 +3274,13 @@ async function handleRequest(req: RequestMessage, relayed = false, conn?: object
     case "room.export": {
       return handleRoomExport(exportDeps, req.params, conn);
     }
-    case "session.history": {
-      const sessionId = String(req.params?.sessionId ?? "");
-      const entryIds = req.params?.entryIds;
-      if (entryIds !== undefined) {
-        if (!Array.isArray(entryIds) || entryIds.length > 200 ||
-            entryIds.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)) {
-          throw new Error("invalid_history_ids");
-        }
-        return { entries: store.readEntries("session", sessionId, [...new Set(entryIds)]), hasMore: false };
-      }
-      const limit = Number(req.params?.limit ?? 200);
-      const since = parseSinceParams(req.params);
-      if (since) {
-        const inc = store.readSinceId("session", sessionId, since.sinceId, since.sinceAt, limit);
-        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
-      }
-      const afterId = req.params?.afterId;
-      const afterIdNum =
-        typeof afterId === "number" && Number.isFinite(afterId) ? afterId : undefined;
-      if (afterIdNum !== undefined) {
-        const inc = store.readAfterId("session", sessionId, afterIdNum, limit);
-        // 满页=可能还有后续增量，客户端应以最后一条 id 继续翻页
-        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
-      }
-      const anchorAt = req.params?.anchorAt;
-      const beforeAt = req.params?.before;
-      const afterAt = req.params?.after;
-      const beforeId = req.params?.beforeId;
-      const boundaryId =
-        typeof beforeId === "number" && Number.isFinite(beforeId) ? beforeId : undefined;
-      const afterBound = typeof afterAt === "number" && Number.isFinite(afterAt) ? afterAt : undefined;
-      let entries;
-      if (typeof beforeAt === "number" && Number.isFinite(beforeAt)) {
-        entries = store.readBefore("session", sessionId, beforeAt, limit, boundaryId);
-      } else if (typeof anchorAt === "number" && Number.isFinite(anchorAt)) {
-        entries = store.readAround("session", sessionId, anchorAt, limit);
-      } else if (afterBound !== undefined) {
-        entries = store.readAfter("session", sessionId, afterBound, limit);
-      } else {
-        entries = store.read("session", sessionId, limit);
-      }
-      if (afterBound !== undefined && entries.length > 0 && entries[0]!.at < afterBound) {
-        entries = entries.filter((e) => e.at >= afterBound);
-      }
-      const hasMore = entries.length > 0 ? store.hasMoreBefore("session", sessionId, entries[0]!.at, entries[0]!.id) : false;
-      return { entries, hasMore };
-    }
+    case "session.history":
+      return readHistoryScope("session", String(req.params?.sessionId ?? ""), req.params);
     case "room.history": {
       const roomId = String(req.params?.roomId ?? "");
       // IFC：private 房历史拉取须授权标记或白名单请求房
       ifcCheckRoomRead(store.ifcGet(roomId) as IfcRule, roomId, req.params);
-      const entryIds = req.params?.entryIds;
-      if (entryIds !== undefined) {
-        if (!Array.isArray(entryIds) || entryIds.length > 200 ||
-            entryIds.some((id) => typeof id !== "number" || !Number.isSafeInteger(id) || id <= 0)) {
-          throw new Error("invalid_history_ids");
-        }
-        return { entries: store.readEntries("room", roomId, [...new Set(entryIds)]), hasMore: false };
-      }
-      const limit = Number(req.params?.limit ?? 200);
-      const since = parseSinceParams(req.params);
-      if (since) {
-        const inc = store.readSinceId("room", roomId, since.sinceId, since.sinceAt, limit);
-        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
-      }
-      const afterId = req.params?.afterId;
-      const afterIdNum =
-        typeof afterId === "number" && Number.isFinite(afterId) ? afterId : undefined;
-      if (afterIdNum !== undefined) {
-        const inc = store.readAfterId("room", roomId, afterIdNum, limit);
-        return { entries: inc.entries, hasMore: inc.entries.length === limit, truncated: inc.truncated };
-      }
-      const anchorAt = req.params?.anchorAt;
-      const beforeAt = req.params?.before;
-      const afterAt = req.params?.after;
-      const beforeId = req.params?.beforeId;
-      const boundaryId =
-        typeof beforeId === "number" && Number.isFinite(beforeId) ? beforeId : undefined;
-      const afterBound = typeof afterAt === "number" && Number.isFinite(afterAt) ? afterAt : undefined;
-      let entries;
-      if (typeof beforeAt === "number" && Number.isFinite(beforeAt)) {
-        entries = store.readBefore("room", roomId, beforeAt, limit, boundaryId);
-      } else if (typeof anchorAt === "number" && Number.isFinite(anchorAt)) {
-        entries = store.readAround("room", roomId, anchorAt, limit);
-      } else if (afterBound !== undefined) {
-        entries = store.readAfter("room", roomId, afterBound, limit);
-      } else {
-        entries = store.read("room", roomId, limit);
-      }
-      if (afterBound !== undefined && entries.length > 0 && entries[0]!.at < afterBound) {
-        entries = entries.filter((e) => e.at >= afterBound);
-      }
-      const hasMore = entries.length > 0 ? store.hasMoreBefore("room", roomId, entries[0]!.at, entries[0]!.id) : false;
-      return { entries, hasMore };
+      return readHistoryScope("room", roomId, req.params);
     }
     case "room.history.search": {
       // 检索式调取旧记录：关键词/作者/时间窗过滤+id 游标分页，IFC 读门控同 room.history

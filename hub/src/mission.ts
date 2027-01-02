@@ -2,8 +2,10 @@ import { randomUUID } from "node:crypto";
 import { logError, logWarn } from "./logger.js";
 import {
   asFlowView,
+  buildAcceptanceMatrix,
   flowOwnedBy,
   flowOwnerOf,
+  type AcceptanceMatrixTask,
   type FlowTaskView,
   type FlowView,
 } from "./conductor.js";
@@ -957,7 +959,17 @@ export class MissionManager {
       m.supplements.filter((sp) => (sp as { replayed?: boolean }).replayed !== true).length,
     ]);
     if (this.flowSigs.get(m.id) === sigOf(fv)) return;
-    m.flow = fv;
+    // 交付摘要卡数据：上游 getFlow 已带 acceptanceMatrix 时直用；缺失时由契约+任务证据确定性派生
+    const criteria = Array.isArray(fv.acceptanceCriteria)
+      ? (fv.acceptanceCriteria as unknown[]).filter((c): c is string => typeof c === "string" && !!c.trim())
+      : [];
+    m.flow =
+      fv.acceptanceMatrix === undefined && criteria.length > 0 && fv.tasks.length > 0
+        ? {
+            ...fv,
+            acceptanceMatrix: buildAcceptanceMatrix(criteria, fv.tasks as unknown as AcceptanceMatrixTask[]),
+          }
+        : fv;
     this.applyFlowPhase(m, fv);
     const room = this.deps.getRoom(roomId);
     if (room && this.deps.hasActiveFlow(roomId)) this.replayPendingSupplements(m, room);
@@ -1309,6 +1321,21 @@ function summarizeFlow(flow: FlowView): string {
     const out = t.output ? ` ${t.output}` : "";
     return `${name} [${status}]${out}`;
   });
+  // 验收对照（确定性）：按 acceptanceCriteria 逐条给 satisfied/unverified/blocked 与证据摘要
+  const criteria = Array.isArray(flow.acceptanceCriteria)
+    ? (flow.acceptanceCriteria as unknown[]).filter((c): c is string => typeof c === "string" && !!c.trim())
+    : [];
+  if (criteria.length > 0 && flow.tasks.length > 0) {
+    const matrix = buildAcceptanceMatrix(criteria, flow.tasks as unknown as AcceptanceMatrixTask[]);
+    lines.push("", "验收对照：");
+    for (const item of matrix.items) {
+      const mark = item.status === "satisfied" ? "✓" : item.status === "blocked" ? "✗" : "?";
+      const ev = item.evidence.length > 0
+        ? ` — 证据：${item.evidence.slice(0, 3).map((e) => e.summary).join("；")}`
+        : " — 未验证";
+      lines.push(`${mark} ${item.index + 1}. ${item.criterion}${ev}`);
+    }
+  }
   return lines.join("\n").trim();
 }
 

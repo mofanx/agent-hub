@@ -116,6 +116,32 @@ interface Strings {
     val flowAwaitingInput: String
     val flowAcceptanceTitle: String
     val flowAcceptanceCaution: String
+    val flowWaitingUser: String
+    val flowWaitingTitle: String
+    val flowWaitingQuestionLabel: String
+    val flowWaitingWaitForFmt: String
+    val flowWaitingRequesterFmt: String
+    val flowWaitingTargetFmt: String
+    val flowWaitingNextActionsLabel: String
+    val flowWaitingKindUserClarification: String
+    val flowWaitingKindHelpUser: String
+    val flowWaitingKindPeerHelp: String
+    val flowWaitingKindMemberBusy: String
+    val flowWaitingKindUserRetry: String
+    val flowWaitingKindBudget: String
+    val flowWaitingKindConductorBusy: String
+    val flowWaitingActionAnswer: String
+    val flowWaitingActionWait: String
+    val flowWaitingActionStop: String
+    val flowWaitingActionRetry: String
+    val flowWaitingActionReassign: String
+    val flowMatrixTitle: String
+    val flowMatrixSummaryFmt: String
+    val flowMatrixSatisfied: String
+    val flowMatrixFailed: String
+    val flowMatrixUnverified: String
+    val flowMatrixNoEvidence: String
+    val flowMatrixExitFmt: String
     val clarificationPending: String
     val clarificationReplying: String
     val send: String
@@ -238,6 +264,11 @@ interface Strings {
     val statusArchived: String
     val quickCommands: String
     val saveCommand: String
+    val pinnedInputsTitle: String
+    val pinnedInputsEmpty: String
+    val pinCurrentInput: String
+    val pinLastSent: String
+    val unpinInput: String
     val bypassEnabled: String
     val bypassDisabled: String
     val bypassSection: String
@@ -698,6 +729,8 @@ interface Strings {
     val missionReworkChipMissing: String
     val missionReworkChipOfftrack: String
     val missionEditContract: String
+    val missionDraftPending: String
+    val missionDraftGuideFmt: String
     val missionAutoRetries: String
     val missionAutoRetriesHint: String
     val missionRetry: String
@@ -869,6 +902,32 @@ object ZhStrings : Strings {
     override val flowAwaitingInput = "待确认"
     override val flowAcceptanceTitle = "验收标准"
     override val flowAcceptanceCaution = "任务完成数不代表验收通过；请核对下方证据。"
+    override val flowWaitingUser = "等待你"
+    override val flowWaitingTitle = "正在等待"
+    override val flowWaitingQuestionLabel = "等待原因"
+    override val flowWaitingWaitForFmt = "等待 %s"
+    override val flowWaitingRequesterFmt = "求助人：%s"
+    override val flowWaitingTargetFmt = "等待对象：%s"
+    override val flowWaitingNextActionsLabel = "下一步可选"
+    override val flowWaitingKindUserClarification = "等待你澄清需求细节"
+    override val flowWaitingKindHelpUser = "成员向你求助"
+    override val flowWaitingKindPeerHelp = "等待成员互助回复"
+    override val flowWaitingKindMemberBusy = "等待成员空闲"
+    override val flowWaitingKindUserRetry = "等待你决定是否重试"
+    override val flowWaitingKindBudget = "已触达预算上限，等待你处理"
+    override val flowWaitingKindConductorBusy = "等待指挥家推进"
+    override val flowWaitingActionAnswer = "回复澄清"
+    override val flowWaitingActionWait = "等待推进"
+    override val flowWaitingActionStop = "停止流程"
+    override val flowWaitingActionRetry = "重试失败任务"
+    override val flowWaitingActionReassign = "改派失败任务"
+    override val flowMatrixTitle = "验收对照"
+    override val flowMatrixSummaryFmt = "共 %s 条 · 满足 %s · 未通过 %s · 待验证 %s"
+    override val flowMatrixSatisfied = "满足"
+    override val flowMatrixFailed = "未通过"
+    override val flowMatrixUnverified = "待验证"
+    override val flowMatrixNoEvidence = "暂无可核对证据"
+    override val flowMatrixExitFmt = "退出码 %s"
     override val clarificationPending = "指挥家需要你确认以下问题后再派工，点「答复」可自由填写其他方案"
     override val clarificationReplying = "答复指挥家的确认问题"
     override val send = "发送"
@@ -1013,6 +1072,11 @@ object ZhStrings : Strings {
     override val statusArchived = "归档"
     override val quickCommands = "快捷指令"
     override val saveCommand = "保存当前输入为指令"
+    override val pinnedInputsTitle = "常用输入"
+    override val pinnedInputsEmpty = "暂无常用输入，可在下方收藏当前输入或上一条发送"
+    override val pinCurrentInput = "收藏当前输入"
+    override val pinLastSent = "收藏上一条发送"
+    override val unpinInput = "取消收藏"
     override val bypassEnabled = "已开启工具审批自动通过"
     override val bypassDisabled = "已关闭工具审批自动通过"
     override val bypassSection = "权限绕过"
@@ -1481,6 +1545,8 @@ object ZhStrings : Strings {
     override val missionReworkChipOfftrack = "方向偏"
     override val missionSupplementHint = "补充已记录，当前在途执行不保证采纳；需要时停止后返工。"
     override val missionEditContract = "编辑契约"
+    override val missionDraftPending = "工单草稿（未自动启动，可随时启动）"
+    override val missionDraftGuideFmt = "已生成工单草稿（暂未启动）：目标「%s」——需要时可在工单卡启动或取消。"
     override val missionAutoRetries = "失败自动重试"
     override val missionAutoRetriesHint = "额外的失败重试轮次（0-3），不包含编排引擎已有重试；默认关闭。"
     override val missionRetry = "重试失败任务"
@@ -1652,6 +1718,32 @@ object EnStrings : Strings {
     override val flowAwaitingInput = "Awaiting input"
     override val flowAcceptanceTitle = "Acceptance criteria"
     override val flowAcceptanceCaution = "Completed tasks do not mean these criteria passed; review the evidence below."
+    override val flowWaitingUser = "Waiting for you"
+    override val flowWaitingTitle = "Waiting"
+    override val flowWaitingQuestionLabel = "Waiting on"
+    override val flowWaitingWaitForFmt = "Waiting for %s"
+    override val flowWaitingRequesterFmt = "From: %s"
+    override val flowWaitingTargetFmt = "Waiting on: %s"
+    override val flowWaitingNextActionsLabel = "Next steps"
+    override val flowWaitingKindUserClarification = "Waiting for your clarification"
+    override val flowWaitingKindHelpUser = "A member needs your help"
+    override val flowWaitingKindPeerHelp = "Waiting for a peer reply"
+    override val flowWaitingKindMemberBusy = "Waiting for a busy member"
+    override val flowWaitingKindUserRetry = "Waiting for your retry decision"
+    override val flowWaitingKindBudget = "Budget limit reached — waiting for you"
+    override val flowWaitingKindConductorBusy = "Waiting for the conductor"
+    override val flowWaitingActionAnswer = "Reply / clarify"
+    override val flowWaitingActionWait = "Wait"
+    override val flowWaitingActionStop = "Stop flow"
+    override val flowWaitingActionRetry = "Retry failed tasks"
+    override val flowWaitingActionReassign = "Reassign failed tasks"
+    override val flowMatrixTitle = "Acceptance check"
+    override val flowMatrixSummaryFmt = "%s total · %s satisfied · %s failed · %s unverified"
+    override val flowMatrixSatisfied = "Satisfied"
+    override val flowMatrixFailed = "Failed"
+    override val flowMatrixUnverified = "Unverified"
+    override val flowMatrixNoEvidence = "No evidence to check yet"
+    override val flowMatrixExitFmt = "exit %s"
     override val clarificationPending = "The conductor needs your answers before dispatching — tap Answer to write any custom plan"
     override val clarificationReplying = "Answering the conductor's questions"
     override val send = "Send"
@@ -1796,6 +1888,11 @@ object EnStrings : Strings {
     override val statusArchived = "Archived"
     override val quickCommands = "Quick commands"
     override val saveCommand = "Save current input as command"
+    override val pinnedInputsTitle = "Pinned inputs"
+    override val pinnedInputsEmpty = "No pinned inputs yet — pin current input or last sent below"
+    override val pinCurrentInput = "Pin current input"
+    override val pinLastSent = "Pin last sent"
+    override val unpinInput = "Remove pinned"
     override val bypassEnabled = "Tool approval auto-allow enabled"
     override val bypassDisabled = "Tool approval auto-allow disabled"
     override val bypassSection = "Permission bypass"
@@ -2264,6 +2361,8 @@ object EnStrings : Strings {
     override val missionReworkChipOfftrack = "Off track"
     override val missionSupplementHint = "Supplement recorded; in-flight execution is not guaranteed to adopt it — stop and rework if needed."
     override val missionEditContract = "Edit contract"
+    override val missionDraftPending = "Draft mission (not started automatically — start anytime)"
+    override val missionDraftGuideFmt = "Draft mission created (not started): \"%s\" — start or cancel it on the mission card whenever you need."
     override val missionAutoRetries = "Auto retry on failure"
     override val missionAutoRetriesHint = "Extra failure retry rounds (0-3), on top of the orchestrator's own retries. Off by default."
     override val missionRetry = "Retry failed tasks"

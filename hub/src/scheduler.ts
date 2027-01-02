@@ -1,8 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Store } from "./store.js";
 
-export type ScheduleMode = "simple" | "cron";
-
 export type SimpleSchedule = {
   mode: "simple";
   // daily: 每天固定时间 "HH:MM"
@@ -32,8 +30,6 @@ export const EVENT_WAKE_KINDS = [
   // 任务自身产出（assistant/定时任务条目）不会回灌，天然防自激。
   "room.message",
 ] as const;
-
-export type EventWakeKind = (typeof EVENT_WAKE_KINDS)[number];
 
 export type EventTrigger = {
   events: string[];

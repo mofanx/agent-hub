@@ -320,6 +320,76 @@ describe("mission-integration", () => {
     assert.equal(bad.budget, undefined, "类型非法的 budget 应整体省略");
   });
 
+  it("flow-card 快照透出 waiting 与 acceptanceMatrix：白名单裁剪、非白名单字段剔除", () => {
+    const card = toCardSnapshot(
+      {
+        flowId: "f-wait",
+        phase: "awaiting-retry",
+        goal: "g",
+        startedAt: 1,
+        waitingFor: "user",
+        waiting: {
+          kind: "user-retry",
+          phase: "awaiting-retry",
+          since: 123,
+          waitingFor: "user",
+          member: "coder",
+          taskId: "t1",
+          question: "x".repeat(600),
+          nextActions: ["retry", "stop"],
+          internal: "drop-me",
+        },
+        acceptanceCriteria: ["列表支持关键词搜索"],
+        acceptanceMatrix: {
+          total: 1,
+          satisfied: 1,
+          unverified: 0,
+          blocked: 0,
+          items: [
+            {
+              index: 0,
+              criterion: "列表支持关键词搜索",
+              status: "satisfied",
+              evidence: [
+                { taskId: "t1", kind: "verify_command", summary: "运行 npm test 退出码 0", exitCode: 0, raw: "drop-me" },
+              ],
+            },
+          ],
+          noise: "drop-me",
+        },
+        tasks: [],
+      },
+      "conductor",
+    );
+    const w = card.waiting as Record<string, unknown>;
+    assert.equal(w.kind, "user-retry");
+    assert.equal(w.phase, "awaiting-retry");
+    assert.equal(w.since, 123);
+    assert.equal(w.waitingFor, "user");
+    assert.equal(w.taskId, "t1");
+    assert.equal(String(w.question).length, 300, "question 截断 300");
+    assert.deepEqual(w.nextActions, ["retry", "stop"]);
+    assert.equal(w.internal, undefined, "非白名单字段不得透传");
+    const m = card.acceptanceMatrix as {
+      total: number;
+      satisfied: number;
+      items: { criterion: string; status: string; evidence: Record<string, unknown>[] }[];
+    };
+    assert.equal(m.total, 1);
+    assert.equal(m.items[0]!.status, "satisfied");
+    assert.equal(m.items[0]!.evidence[0]!.kind, "verify_command");
+    assert.equal(m.items[0]!.evidence[0]!.exitCode, 0);
+    assert.equal(m.items[0]!.evidence[0]!.raw, undefined, "证据非白名单字段剔除");
+    assert.equal((card.acceptanceMatrix as Record<string, unknown>).noise, undefined);
+    // 非法形状整体省略，不影响其它字段
+    const bad = toCardSnapshot(
+      { flowId: "f-bad", phase: "working", goal: "g", startedAt: 1, waiting: "not-object", acceptanceMatrix: { items: "x" }, tasks: [] },
+      "conductor",
+    );
+    assert.equal(bad.waiting, undefined);
+    assert.equal(bad.acceptanceMatrix, undefined);
+  });
+
   it("g1①僵尸 flow：无活跃成员的残余 flow 被清理，mission start 正常派发", async () => {
     const fx = makeFixture("parallel");
     await fx.roomModes.handle(fx.room, "旧并行任务", {});

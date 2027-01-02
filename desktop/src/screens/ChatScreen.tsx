@@ -40,7 +40,7 @@ import {
 import { useHubStore, isLiveRoomControl } from "../hub/store";
 import { OutboxPanel } from "../components/OutboxPanel";
 import { stringsFor, toolStatusLabel, planEntryLabel, flowMessageHint, missionStatusLabel, missionGoalLabel, missionGoalFor, type Strings } from "../hub/strings";
-import type { ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
+import type { AcceptanceMatrix, ArtifactInfo, Attachment, BlackboardInfo, ChatItem, DecisionMeta, ElicitationField, ElicitationValue, EventInfo, FileTreeNode, FileTreeRoot, FlowArtifact, FlowTask, FlowWaiting, TokenUsage, ContextUsage, ModelInfo, SessionConfigOption } from "../hub/types";
 import { FileTreePanel } from "./FileTreePanel";
 import { renderMarkdown } from "../hub/markdown";
 import { isExternalUrl, openExternal } from "../hub/commands";
@@ -49,6 +49,7 @@ import {
   attachmentBytes, attachmentSendBudget, drafts, encodeAttachmentImage, filesFromClipboard, hasTransparentPixels, isNativeDropInZone, readAttachmentBatch, readNativePasteFile, selectAttachmentFiles,
   shouldReadNativePaste, type Draft,
 } from "../hub/drafts";
+import { recallableTexts } from "../hub/history-recall";
 import { MissionDraftCards } from "./MissionPanel";
 import { Avatar, agentColorClass } from "../components/Avatar";
 import { FilePicker } from "../components/FilePicker";
@@ -60,6 +61,75 @@ import { SessionConfigControl } from "../components/SessionConfigControl";
 import { modeLabel } from "./session-shared";
 
 type SidePanelKind = "files" | "flow" | "blackboard" | "artifact" | "event" | null;
+
+const DRAFT_GUIDE_PREFIX = "📝 已生成工单草稿";
+/** hub 物化暂缓草稿后发出的 system 提示 → 本地化信息呈现（无需用户操作）；不匹配（旧 Hub/未知文本）原样回退 */
+function draftGuidanceText(text: string, S: Strings): string {
+  if (!text.startsWith(DRAFT_GUIDE_PREFIX)) return text;
+  const goal = text.match(/目标「([\s\S]*?)」/)?.[1]?.trim();
+  return goal ? S.missionDraftGuideFmt.replace("%s", goal) : text;
+}
+
+const FLOW_WAITING_KIND_KEYS = (S: Strings): Record<string, string> => ({
+  "user-clarification": S.flowWaitingKindUserClarification,
+  "help-user": S.flowWaitingKindHelpUser,
+  "peer-help": S.flowWaitingKindPeerHelp,
+  "member-busy": S.flowWaitingKindMemberBusy,
+  "user-retry": S.flowWaitingKindUserRetry,
+  budget: S.flowWaitingKindBudget,
+  "conductor-busy": S.flowWaitingKindConductorBusy,
+});
+
+const FLOW_WAITING_ACTION_KEYS = (S: Strings): Record<string, string> => ({
+  answer: S.flowWaitingActionAnswer,
+  wait: S.flowWaitingActionWait,
+  stop: S.flowWaitingActionStop,
+  retry: S.flowWaitingActionRetry,
+  reassign: S.flowWaitingActionReassign,
+});
+
+type FlowWaitingView = {
+  title: string;
+  waitingUser: boolean;
+  question?: string;
+  meta: string[];
+  actions: string[];
+};
+
+/** 结构化 waiting 优先；缺失或未知 kind 回退旧字符串 waitingFor/tasks.waitingFor */
+function flowWaitingView(flow: FlowView, S: Strings): FlowWaitingView | null {
+  const w = flow.waiting;
+  if (w && typeof w.kind === "string" && w.kind) {
+    const legacy = typeof w.waitingFor === "string" ? w.waitingFor : "";
+    const title = FLOW_WAITING_KIND_KEYS(S)[w.kind]
+      ?? (legacy === "user"
+        ? S.flowWaitingUser
+        : legacy
+          ? S.flowWaitingWaitForFmt.replace("%s", legacy)
+          : S.flowWaitingWaitForFmt.replace("%s", w.kind));
+    const meta: string[] = [];
+    if (w.member) meta.push(S.flowWaitingRequesterFmt.replace("%s", w.member));
+    if (w.targetMember) meta.push(S.flowWaitingTargetFmt.replace("%s", w.targetMember));
+    const actions = (Array.isArray(w.nextActions) ? w.nextActions : [])
+      .map((a) => FLOW_WAITING_ACTION_KEYS(S)[a])
+      .filter((x): x is string => !!x);
+    return {
+      title,
+      waitingUser: legacy === "user" || w.kind === "user-clarification" || w.kind === "help-user" || w.kind === "user-retry",
+      question: w.question?.trim() || undefined,
+      meta,
+      actions,
+    };
+  }
+  const legacy = flow.waitingFor?.trim() || (flow.tasks.some((t) => t.waitingFor === "user") ? "user" : "");
+  if (!legacy) return null;
+  return {
+    title: legacy === "user" ? S.flowWaitingUser : S.flowWaitingWaitForFmt.replace("%s", legacy),
+    waitingUser: legacy === "user",
+    meta: [],
+    actions: [],
+  };
+}
 
 function formatNumber(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
@@ -219,7 +289,61 @@ interface ComposerActions {
 }
 
 export function ChatScreen() {
-  const store = useHubStore();
+  // 仅订阅本屏实际读取的字段：避免 agentStatus/roles/skills 等无关 state 变更触发整屏重渲染
+  const store = useHubStore(useShallow((s) => ({
+    currentProfile: s.currentProfile,
+    currentRoom: s.currentRoom,
+    currentSession: s.currentSession,
+    chatItems: s.chatItems,
+    flow: s.flow,
+    quote: s.quote,
+    lang: s.lang,
+    client: s.client,
+    sessions: s.sessions,
+    missions: s.missions,
+    busyIds: s.busyIds,
+    roomMemberModels: s.roomMemberModels,
+    memberQuotas: s.memberQuotas,
+    backendQuota: s.backendQuota,
+    sessionUsage: s.sessionUsage,
+    sessionGoals: s.sessionGoals,
+    sessionCompactions: s.sessionCompactions,
+    pendingDecisions: s.pendingDecisions,
+    currentArtifacts: s.currentArtifacts,
+    currentEvents: s.currentEvents,
+    blackboard: s.blackboard,
+    newCounts: s.newCounts,
+    clearNewCounts: s.clearNewCounts,
+    historyLoading: s.historyLoading,
+    historyHasMore: s.historyHasMore,
+    loadMoreHistory: s.loadMoreHistory,
+    outboxError: s.outboxError,
+    outboxPending: s.outboxPending,
+    linkDown: s.linkDown,
+    deliveryReady: s.deliveryReady,
+    connectError: s.connectError,
+    reconnectRecovery: s.reconnectRecovery,
+    refreshAll: s.refreshAll,
+    refreshBusy: s.refreshBusy,
+    jumpToAt: s.jumpToAt,
+    jumpQuery: s.jumpQuery,
+    clearJumpToAt: s.clearJumpToAt,
+    missionFocusId: s.missionFocusId,
+    missionExecutionTarget: s.missionExecutionTarget,
+    openMission: s.openMission,
+    openMissionClear: s.openMissionClear,
+    retryMissionLocation: s.retryMissionLocation,
+    backToList: s.backToList,
+    openEditRoomDialog: s.openEditRoomDialog,
+    showModelPicker: s.showModelPicker,
+    showModelPickerDialog: s.showModelPickerDialog,
+    modelCurrent: s.modelCurrent,
+    sessionName: s.sessionName,
+    displayName: s.displayName,
+    connTag: s.connTag,
+    isGenerating: s.isGenerating,
+    flushFollowUp: s.flushFollowUp,
+  })));
   const S = stringsFor(store.lang);
   const [showThought, setShowThought] = useState<Record<string, boolean>>({});
   const toggleThought = useCallback((k: string) => {
@@ -1249,6 +1373,8 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   const [helpOpen, setHelpOpen] = useState<Set<string>>(new Set());
   const [initialDraft] = useState(() => drafts.read(scope) ?? EMPTY_DRAFT);
   const currentDraft = useRef(initialDraft);
+  /** 历史回溯浏览态：进入时暂存原草稿，浏览期只改内存输入不写 drafts 持久化 */
+  const historyNav = useRef<{ list: string[]; index: number; active: boolean; saved: Draft } | null>(null);
   const [input, setText] = useState(initialDraft.text);
   const [attachments, setAttachments] = useState(initialDraft.attachments);
   const [readingFiles, setReadingFiles] = useState(0);
@@ -1317,6 +1443,7 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   }, [scope]);
 
   const setInput = useCallback((value: string | ((prev: string) => string), selection?: [number, number]) => {
+    historyNav.current = null;
     const prev = currentDraft.current;
     const text = (typeof value === "string" ? value : value(prev.text)).slice(0, DRAFT_TEXT_LIMIT);
     const [start, end] = selection ?? [text.length, text.length];
@@ -1326,11 +1453,40 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
   }, [writeDraft]);
 
   const rememberCaret = (e: React.SyntheticEvent<HTMLTextAreaElement>) => {
+    // 浏览历史期间不回写草稿（否则会把召回的旧消息覆盖进持久化草稿）
+    if (historyNav.current?.active) return;
     const prev = currentDraft.current;
     const { value, selectionStart: start, selectionEnd: end } = e.currentTarget;
     if (value === prev.text && (start !== prev.start || end !== prev.end)) {
       writeDraft({ ...prev, start, end });
     }
+  };
+
+  /** 历史回溯候选：一次性取 store 快照（不订阅 chatItems，避免流式重渲染）；搜索上下文用 historyCache 重建 key */
+  const recallCandidates = () => {
+    const st = useHubStore.getState();
+    const key = st.currentRoom
+      ? `room:${st.currentRoom.roomId}`
+      : st.currentSession
+        ? `session:${st.currentSession.sessionId}`
+        : "";
+    const items = st.historySearchContext ? (key ? st.historyCache[key] ?? [] : []) : st.chatItems;
+    return recallableTexts(items);
+  };
+
+  /** 浏览历史时只替换内存中的输入文本，不写 drafts 持久化（光标由既有 useLayoutEffect 对齐） */
+  const applyRecallText = (text: string) => {
+    const prev = currentDraft.current;
+    currentDraft.current = { ...prev, text, start: text.length, end: text.length };
+    setText(text);
+    if (prev.text === text) inputRef.current?.setSelectionRange(text.length, text.length);
+  };
+
+  const exitHistoryNav = (saved: Draft) => {
+    historyNav.current = null;
+    currentDraft.current = saved;
+    setText(saved.text);
+    drafts.write(scope, saved);
   };
 
   const changeAttachments = (next: Attachment[]) => {
@@ -1537,6 +1693,7 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
       }
     });
     if (!accepted) return;
+    historyNav.current = null;
     currentDraft.current = EMPTY_DRAFT;
     setText("");
     setAttachments(EMPTY_DRAFT.attachments);
@@ -1821,6 +1978,35 @@ const Composer = memo(function Composer({ scope, actionsRef, onImageClick }: {
             return;
           }
         }
+      }
+    }
+    // 方向上键回溯已发送消息（纯键盘行为）：必须在补全弹窗分支之后、Enter 发送分支之前
+    if (!replyHelp && !e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey) {
+      const nav = historyNav.current;
+      if (e.key === "ArrowUp" && (input === "" || nav?.active)) {
+        if (nav?.active) {
+          e.preventDefault();
+          nav.index = Math.max(0, nav.index - 1);
+          applyRecallText(nav.list[nav.index]!);
+          return;
+        }
+        const list = recallCandidates();
+        if (list.length > 0) {
+          e.preventDefault();
+          historyNav.current = { list, index: list.length - 1, active: true, saved: { ...currentDraft.current } };
+          applyRecallText(list[list.length - 1]!);
+          return;
+        }
+      } else if (e.key === "ArrowDown" && nav?.active) {
+        e.preventDefault();
+        const next = nav.index + 1;
+        if (next >= nav.list.length) {
+          exitHistoryNav(nav.saved);
+          return;
+        }
+        nav.index = next;
+        applyRecallText(nav.list[next]!);
+        return;
       }
     }
     const { sendKey } = useHubStore.getState();
@@ -2623,9 +2809,10 @@ const ChatMessage = memo(function ChatMessage({
                     : item.text.startsWith("[session.goal:updated|")
                       ? S.goalNoticeUpdated + item.text.slice("[session.goal:updated|".length)
                       : budgetText;
+      const systemText = draftGuidanceText(slashText, S);
       return (
         <div className={`message system ${currentMatchClass}`} onContextMenu={onContextMenu}>
-          <div className="text">{highlight ? highlightText(slashText, highlight) : slashText}</div>
+          <div className="text">{highlight ? highlightText(systemText, highlight) : systemText}</div>
           {menuEl}
           {selectModal}
         </div>
@@ -3385,6 +3572,9 @@ type FlowView = {
   startedAt?: number;
   finishedAt?: number;
   acceptanceCriteria?: string[];
+  waitingFor?: string;
+  waiting?: FlowWaiting;
+  acceptanceMatrix?: AcceptanceMatrix;
   progress: { done: number; running: number; pending: number; failed: number; total: number };
   tasks: FlowTask[];
   supplements?: string[];
@@ -3708,6 +3898,11 @@ function MissionCard({ item }: { item: ChatItem & { kind: "mission" } }) {
           {live.error && <div className="decision-context mission-error">{live.error}</div>}
         </>
       )}
+      {status === "draft" && (
+        <div className="decision-context">
+          <div className="nav-sub">{S.missionDraftPending}</div>
+        </div>
+      )}
       <div className="decision-options">
         {(status === "review" || status === "closed") && (
           <button className="secondary tiny" disabled={!canAct} onClick={() => setShowRework((v) => !v)}>
@@ -3855,7 +4050,8 @@ function FlowStrip({ flow, onLocate }: { flow: FlowView; onLocate: () => boolean
   const S = stringsFor(store.lang);
   const [expanded, setExpanded] = useState(false);
   const { progress, tasks, phase } = flow;
-  const waitingUser = tasks.some((t) => t.waitingFor === "user");
+  const waitView = flowWaitingView(flow, S);
+  const waitingUser = waitView?.waitingUser ?? false;
   const pct = progress.total > 0 ? Math.round((progress.done / progress.total) * 100) : 0;
   const running = tasks.filter((t) => t.status === "running");
   const current = running[0];
@@ -3878,7 +4074,7 @@ function FlowStrip({ flow, onLocate }: { flow: FlowView; onLocate: () => boolean
               @{current.name} {current.task}
             </span>
           )}
-          {waitingUser && <span className="flow-strip-waiting">{S.flowWaitingUser}</span>}
+          {waitView && <span className="flow-strip-waiting">{waitView.title}</span>}
         </button>
         <button
           className="flow-strip-toggle icon-btn"
@@ -3920,8 +4116,66 @@ function FlowCardBody({ flow, showRetry, targetTaskId }: { flow: FlowView; showR
   const S = stringsFor(useHubStore((s) => s.lang));
   const { progress, tasks, phase } = flow;
   const [shownTasks, setShownTasks] = useState(20);
+  const waiting = (() => {
+    const w = flow.waiting;
+    if (w && typeof w.kind === "string" && w.kind) {
+      const kindLabel =
+        w.kind === "user-clarification" ? S.flowWaitingKindUserClarification
+        : w.kind === "help-user" ? S.flowWaitingKindHelpUser
+        : w.kind === "peer-help" ? S.flowWaitingKindPeerHelp
+        : w.kind === "member-busy" ? S.flowWaitingKindMemberBusy
+        : w.kind === "user-retry" ? S.flowWaitingKindUserRetry
+        : w.kind === "budget" ? S.flowWaitingKindBudget
+        : w.kind === "conductor-busy" ? S.flowWaitingKindConductorBusy
+        : "";
+      const legacy = typeof w.waitingFor === "string" ? w.waitingFor : "";
+      const title = kindLabel || (legacy === "user" ? S.flowWaitingUser : S.flowWaitingWaitForFmt.replace("%s", legacy || w.kind));
+      const meta: string[] = [];
+      if (w.member) meta.push(S.flowWaitingRequesterFmt.replace("%s", w.member));
+      if (w.targetMember) meta.push(S.flowWaitingTargetFmt.replace("%s", w.targetMember));
+      const actions = (Array.isArray(w.nextActions) ? w.nextActions : [])
+        .map((a) =>
+          a === "answer" ? S.flowWaitingActionAnswer
+          : a === "wait" ? S.flowWaitingActionWait
+          : a === "stop" ? S.flowWaitingActionStop
+          : a === "retry" ? S.flowWaitingActionRetry
+          : a === "reassign" ? S.flowWaitingActionReassign
+          : "")
+        .filter((x) => !!x);
+      return {
+        title,
+        waitingUser: legacy === "user" || w.kind === "user-clarification" || w.kind === "help-user" || w.kind === "user-retry",
+        question: w.question?.trim() || "",
+        meta,
+        actions,
+      };
+    }
+    const legacy = flow.waitingFor?.trim() || (flow.tasks.some((t) => t.waitingFor === "user") ? "user" : "");
+    if (!legacy) return null;
+    return {
+      title: legacy === "user" ? S.flowWaitingUser : S.flowWaitingWaitForFmt.replace("%s", legacy),
+      waitingUser: legacy === "user",
+      question: "",
+      meta: [] as string[],
+      actions: [] as string[],
+    };
+  })();
+  const matrix = flow.acceptanceMatrix;
+  const matrixItems = matrix && Array.isArray(matrix.items) ? matrix.items : [];
   return (
     <>
+      {waiting && (
+        <div className={`flow-waiting-notice${waiting.waitingUser ? " waiting-user" : ""}`}>
+          <div className="flow-waiting-title">⏳ {S.flowWaitingTitle} · {waiting.title}</div>
+          {waiting.question && <div className="flow-waiting-detail">{S.flowWaitingQuestionLabel}: {waiting.question}</div>}
+          {waiting.meta.map((m, i) => (
+            <div key={i} className="flow-waiting-meta">{m}</div>
+          ))}
+          {waiting.actions.length > 0 && (
+            <div className="flow-waiting-actions">{S.flowWaitingNextActionsLabel}: {waiting.actions.join(" · ")}</div>
+          )}
+        </div>
+      )}
       {flow.acceptanceCriteria && flow.acceptanceCriteria.length > 0 && (
         <div className="flow-acceptance">
           <div className="flow-acceptance-title">{S.flowAcceptanceTitle}</div>
@@ -3930,6 +4184,49 @@ function FlowCardBody({ flow, showRetry, targetTaskId }: { flow: FlowView; showR
             {flow.acceptanceCriteria.map((c, i) => (
               <li key={i}>{c}</li>
             ))}
+          </ol>
+        </div>
+      )}
+      {matrix && matrixItems.length > 0 && (
+        <div className="flow-matrix">
+          <div className="flow-acceptance-title">{S.flowMatrixTitle}</div>
+          <div className="flow-acceptance-caution">
+            {S.flowMatrixSummaryFmt
+              .replace("%s", String(typeof matrix.total === "number" && matrix.total > 0 ? matrix.total : matrixItems.length))
+              .replace("%s", String(matrix.satisfied ?? 0))
+              .replace("%s", String(matrix.blocked ?? 0))
+              .replace("%s", String(matrix.unverified ?? 0))}
+          </div>
+          <ol className="flow-matrix-list">
+            {matrixItems.map((it, i) => {
+              const known = it.status === "satisfied" || it.status === "blocked" || it.status === "failed" || it.status === "unverified";
+              const st = known ? it.status : "unverified";
+              const label = st === "satisfied" ? S.flowMatrixSatisfied : st === "blocked" || st === "failed" ? S.flowMatrixFailed : S.flowMatrixUnverified;
+              const evidence = Array.isArray(it.evidence) ? it.evidence : [];
+              return (
+                <li key={i} className={`flow-matrix-item matrix-${st}`}>
+                  <div className="flow-matrix-criterion">
+                    <span className="flow-matrix-badge">{label}</span> {it.criterion}
+                  </div>
+                  {evidence.length === 0
+                    ? (st !== "satisfied" && <div className="flow-matrix-evidence nav-sub">{S.flowMatrixNoEvidence}</div>)
+                    : (
+                      <div className="flow-matrix-evidence">
+                        {evidence.map((e, j) => {
+                          const parts: string[] = [];
+                          const summary = typeof e.summary === "string" ? e.summary.trim() : "";
+                          if (summary) parts.push(summary);
+                          if (typeof e.exitCode === "number") parts.push(S.flowMatrixExitFmt.replace("%s", String(e.exitCode)));
+                          if (e.by) parts.push(e.by);
+                          if (e.verdict) parts.push(e.verdict);
+                          if (parts.length === 0 && e.kind) parts.push(e.kind);
+                          return <div key={j} className="nav-sub">· {parts.join(" · ")}</div>;
+                        })}
+                      </div>
+                    )}
+                </li>
+              );
+            })}
           </ol>
         </div>
       )}

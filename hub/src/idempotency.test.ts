@@ -154,7 +154,7 @@ function extractIndexFunction(name: string): string {
 
 function compileIndexCase(body: string, sandbox: Record<string, unknown>): IndexCaseRunner {
   const fn = tsAst.transpileModule(
-    `${extractIndexFunction("parseSinceParams")}\nmodule.exports = async (req) => ${body};`,
+    `${extractIndexFunction("parseSinceParams")}\n${extractIndexFunction("readHistoryScope")}\nmodule.exports = async (req) => ${body};`,
     { compilerOptions: { target: tsAst.ScriptTarget.ES2020, module: tsAst.ModuleKind.CommonJS } },
   ).outputText;
   const box: Record<string, unknown> = { module: { exports: null }, console, Date, Promise, Error, String, Array, Number, Object, JSON, Set, Map, RegExp, clientMessageFlowState, process,

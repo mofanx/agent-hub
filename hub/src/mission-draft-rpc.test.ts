@@ -83,3 +83,32 @@ for (const status of ["stopped", "failed", "accepted"]) {
     assert.deepEqual(f.creates, []);
   });
 }
+
+test("mission.draft：显式草稿入口只落 draft（create 不 start），默认自然语言路径不经过它", async () => {
+  const f = fixture();
+  const result = await f.rpc["mission.draft"]({
+    roomId: "r1",
+    goal: "给列表加搜索",
+    acceptanceCriteria: ["能按标题搜索"],
+    scope: "仅前端",
+    constraints: ["不要外发"],
+    start: true,
+  });
+  assert.equal(result.mission.status, "draft");
+  assert.deepEqual(f.starts, [], "mission.draft 绝不自动启动（即便请求带 start:true）");
+  assert.equal(f.creates.length, 1);
+  assert.equal(f.creates[0]?.goal, "给列表加搜索");
+  assert.equal(f.creates[0]?.roomId, "r1");
+});
+
+
+test("materializer 默认自动推进：仅用户显式要求先看/暂缓时才落 draft（不把确认动作推给用户）", () => {
+  const indexSrc = fs.readFileSync(new URL("./index.ts", import.meta.url), "utf8");
+  assert.match(indexSrc, /explicitIntent: !userRequestedDraft\(scope, scopeId\)/, "默认 explicitIntent=true → 创建即启动");
+  assert.match(indexSrc, /function userRequestedDraft\(/, "显式暂缓意图判定存在");
+  for (const keyword of ["先看看", "别启动", "暂缓", "草稿", "hold\\s+off", "draft\\s+only"]) {
+    assert.ok(indexSrc.includes(keyword), `暂缓意图关键词覆盖 ${keyword}`);
+  }
+  assert.match(indexSrc, /不用\|不要\|不需要\|别用\)\(\?:草稿/, "否定草稿（不用草稿直接做）不得误判为暂缓");
+  assert.doesNotMatch(indexSrc, /explicitMissionIntent/, "旧「非显式意图落 draft」路径已移除");
+});

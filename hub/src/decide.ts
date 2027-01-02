@@ -42,6 +42,8 @@ const MULTI_SIGNAL = new RegExp(
 const FAST_MAX_LEN = 120;
 // 快通道只接真平凡短输入（<10字）：中长度无信号文本一律交 LLM——词表只负责确定性扇出，不再承担防误吞兜底（三次词表漏词实证教训）
 const FAST_TRIVIAL_MAX_LEN = 10;
+// 疑问句需结合上下文/成员状态判断，不按简单需求直出 self（交由主持人决策）
+const QUESTION_LIKE = /[？?]|为什么|为啥|怎么|如何|什么|哪里|哪个|是否|能不能|可不可以|要不要|有没有|吗\s*$/;
 // 显式拉群讨论：群词（群友/大家/全员/所有人/拉上/一起/群策）+ 讨论类动词，或含「群友」即算；
 // auto 房用户说"讨论"即拉群讨论（用户已多次实证此期望），裸「讨论」也算
 const DISCUSSION_INTENT = /parallel|讨论|交叉.{0,4}(验|审|查|核)|群友|拉上.{0,8}(商量|评估)|大家.{0,8}(商量|评审|审查|一起|分别|分头|各)|各位.{0,8}(分别|分头|各)|全员.{0,8}(商量|评估|分别|分头)|所有人.{0,8}(商量|分别)|一起.{0,6}商量|群策群力|开个会/i;
@@ -53,6 +55,72 @@ const CONDUCTOR_INTENT = /conductor|指挥家|拆[成分解出]?[^。]{0,10}(任
 const PIPELINE_INTENT = /pipeline|流水线|依次|逐个|按顺序|串行|先.{0,12}(再|然后|后).{0,12}(审查|检查|验证|测试|复核|交给)/i;
 const DEBATE_INTENT = /debate|辩论|正反|对垒|交锋|红蓝|pros?\s*and\s*cons?/i;
 const ROUNDROBIN_INTENT = /round[-\s]?robin|轮流|每人.{0,4}(说|答|一句|一段|一评)|圆桌|接力/i;
+
+// 落地方式评估（复杂度 + 可拆分性）：简单需求单人独立完成，复杂/可拆分需求自动选协作形式
+const WORK_DOMAINS =
+  /(前端|界面|\bUI\b|后端|服务端|接口|\bAPI\b|数据库|表结构|文档|\bREADME\b|测试|单测|用例|部署|脚本|样式|\bCSS\b|重构|迁移|搜索|登录|支付|导出|导入|权限|通知)/gi;
+const CONJUNCTION = /(并且|同时|另外|还要|以及|接着|然后|最后|分别|各自|多模块|多文件|多端)/;
+const SEQUENTIAL_INTENT =
+  /(先.{0,12}(?:再|然后|后).{0,12}(?:实现|编写|改|测试|验证|复核|审查|检查|文档)|流水线|按顺序|依次)/;
+const OPINION_INTENT = /(方案|对比|优缺点|评估|调研|备选|思路|看法|选型)/;
+
+export type LandingComplexity = "simple" | "moderate" | "complex";
+export type LandingAssessment = {
+  complexity: LandingComplexity;
+  splittable: boolean;
+  route: "solo" | "collaborate" | "undecided";
+  mode?: DecideMode | undefined;
+  confidence: number;
+  reason: string;
+};
+
+function workAreas(text: string): Set<string> {
+  const set = new Set<string>();
+  for (const m of text.matchAll(WORK_DOMAINS)) set.add(m[1]!.toLowerCase());
+  return set;
+}
+
+/** 按需求复杂度与可拆分性评估落地方式：简单→单人；复杂/可拆分→多人协作并给出形式与理由 */
+export function assessLanding(input: DecideInput): LandingAssessment {
+  const text = input.text.trim();
+  const areas = workAreas(text);
+  const seq = SEQUENTIAL_INTENT.test(text);
+  const splittable = areas.size >= 2 || seq || (areas.size >= 1 && CONJUNCTION.test(text));
+  const complex = splittable && (text.length >= 24 || areas.size >= 2 || seq);
+  const complexity: LandingComplexity =
+    complex ? "complex" : splittable ? "moderate" : text.length <= 24 ? "simple" : "moderate";
+  if (input.members.length <= 2) {
+    return { complexity, splittable, route: "solo", mode: "self", confidence: 1, reason: "成员仅主持人+1，协作无增量，单人独立完成" };
+  }
+  if (complexity === "simple" && !MULTI_SIGNAL.test(text)) {
+    return { complexity, splittable, route: "solo", mode: "self", confidence: 0.8, reason: "需求简短且不可拆分，单人独立完成，不引入额外成员成本" };
+  }
+  if (complexity === "complex") {
+    const mode: DecideMode = seq ? "pipeline" : OPINION_INTENT.test(text) ? "parallel" : "conductor";
+    const form = mode === "pipeline" ? "流水线（先后依赖）" : mode === "parallel" ? "并行（多视角/方案对比）" : "编排（拆解派工）";
+    return {
+      complexity,
+      splittable,
+      route: "collaborate",
+      mode,
+      confidence: 0.75,
+      reason: `需求复杂且可拆分（覆盖 ${[...areas].slice(0, 4).join("/") || "多个环节"}${seq ? "，存在先后依赖" : ""}），自动选择${form}`,
+    };
+  }
+  return { complexity, splittable, route: "undecided", confidence: 0.3, reason: "复杂度中等，交主持人结合上下文判断" };
+}
+
+/** 注入 auto 决策 prompt 的落地方式预判行（只作参考，最终由主持人决定） */
+export function landingHint(input: DecideInput): string {
+  const a = assessLanding(input);
+  const suggestion =
+    a.route === "collaborate"
+      ? `多人协作·${a.mode}`
+      : a.route === "solo"
+        ? "单人独立完成（self）"
+        : "由你结合上下文判断";
+  return `系统预判（供参考）：复杂度=${a.complexity}；可拆分性=${a.splittable ? "可拆分" : "不可拆分"}；建议落地方式=${suggestion}；理由：${a.reason}`;
+}
 
 const PROVIDERS: Record<string, { baseUrl: string; keyEnv: string }> = {
   deepseek: { baseUrl: "https://api.deepseek.com/v1", keyEnv: "DEEPSEEK_API_KEY" },
@@ -123,7 +191,23 @@ export class ModeDecider {
     if (this.opts.fastPath === false || awaiting) return undefined;
     const text = input.text.trim();
     const solo = input.members.length <= 2;
-    if (!solo && (text.length > FAST_MAX_LEN || text.length < 4 || text.length >= FAST_TRIVIAL_MAX_LEN || MULTI_SIGNAL.test(text))) return undefined;
+    if (!solo) {
+      if (text.length > FAST_MAX_LEN || text.length < 4 || MULTI_SIGNAL.test(text) || NO_DISPATCH_GUARD.test(text)) return undefined;
+      if (text.length >= FAST_TRIVIAL_MAX_LEN) {
+        // 简单需求与复杂需求统一走 landing: 规则直出（简单→solo/self），疑问句/不可拆分的简单指令不再等主持人决策
+        const land = assessLanding(input);
+        if (
+          land.route !== "solo" || land.mode !== "self" || land.complexity !== "simple" ||
+          land.confidence < DECIDE_CONFIDENCE_MIN || QUESTION_LIKE.test(text)
+        ) return undefined;
+        const lv: DecideVerdict = {
+          tier: "explicit", mode: "self", confidence: land.confidence, action: "direct", via: "rule",
+          reason: `landing:${land.complexity}:${land.reason}`, ms: 0,
+        };
+        this.opts.log?.({ kind: "fast", ...inputSummary(input), verdict: lv });
+        return lv;
+      }
+    }
     const v: DecideVerdict = {
       tier: "explicit", mode: "self", confidence: 1, action: "direct", via: "rule",
       reason: solo ? "fast:solo" : "fast:no-multi-signal", ms: 0,
@@ -179,6 +263,14 @@ export class ModeDecider {
       return {
         tier: "explicit", mode, confidence: 1,
         action: "direct", via: "rule", reason: "intent:parallel", ms: 0,
+      };
+    }
+    // 智能落地方式（无需用户指定模式）：复杂且可拆分的需求直接选出协作形式并注明理由
+    const land = assessLanding(input);
+    if (land.route === "collaborate" && land.mode !== undefined && land.confidence >= DECIDE_CONFIDENCE_MIN) {
+      return {
+        tier: "explicit", mode: land.mode, confidence: 1,
+        action: "direct", via: "rule", reason: `landing:${land.complexity}:${land.reason}`, ms: 0,
       };
     }
     if (text.length < 4) {

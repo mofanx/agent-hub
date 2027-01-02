@@ -34,6 +34,11 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.ClipEntry
 import androidx.compose.ui.platform.LocalClipboard
 import androidx.compose.ui.platform.LocalContext
@@ -504,12 +509,51 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     val S = LocalStrings.current
     val sessionKey = vm.composerKey()
     var input by remember(sessionKey) { mutableStateOf(vm.draftFor(sessionKey)) }
+    // 历史回溯游标（-1 = 未浏览）：浏览/召回期间旁路草稿持久化，避免覆盖用户原草稿
+    var histIndex by remember(sessionKey) { mutableStateOf(-1) }
+    var savedDraft by remember(sessionKey) { mutableStateOf("") }
+    var skipDraftFor by remember(sessionKey) { mutableStateOf<String?>(null) }
+    fun applyRecalled(text: String) {
+        if (text != input) {
+            skipDraftFor = text
+            input = text
+        }
+    }
+    fun stepHistory(older: Boolean) {
+        val list = vm.recallHistory()
+        if (older) {
+            if (histIndex < 0) {
+                if (list.isEmpty()) return
+                savedDraft = input
+                histIndex = 0
+                applyRecalled(list[0])
+            } else if (histIndex + 1 <= list.lastIndex) {
+                histIndex += 1
+                applyRecalled(list[histIndex])
+            }
+        } else if (histIndex >= 0) {
+            val next = histIndex - 1
+            if (next < 0) {
+                histIndex = -1
+                applyRecalled(savedDraft)
+            } else if (next <= list.lastIndex) {
+                histIndex = next
+                applyRecalled(list[next])
+            }
+        }
+    }
     // 建议菜单（@/#//）被点击空白处收起时记录当时的输入文本，输入变化后允许再次弹出
     var suggestDismissedInput by remember(sessionKey) { mutableStateOf<String?>(null) }
     fun submitInput(queued: Boolean) {
         val before = input
         val key = sessionKey
-        val accepted: () -> Unit = { if (vm.composerKey() == key && input == before) input = "" }
+        val accepted: () -> Unit = {
+            if (vm.composerKey() == key && input == before) {
+                input = ""
+                histIndex = -1
+                savedDraft = ""
+            }
+        }
         if (queued) vm.enqueueMessage(key, before.trim(), accepted)
         else if (vm.currentRoom != null) vm.sendRoomMessage(before.trim(), onAccepted = accepted)
         else vm.sendPrompt(before.trim(), onAccepted = accepted)
@@ -718,7 +762,12 @@ fun ChatScreen(vm: ChatViewModel, onMenuClick: () -> Unit = {}) {
     }
 
     LaunchedEffect(input, sessionKey) {
-        vm.setDraft(sessionKey, input)
+        if (skipDraftFor == input) {
+            skipDraftFor = null
+        } else {
+            histIndex = -1
+            vm.setDraft(sessionKey, input)
+        }
     }
 
     LaunchedEffect(vm.generating, sessionKey) {
@@ -1771,6 +1820,76 @@ pendingClarification?.let { clarFlow ->
                                 }
                             },
                         )
+                        HorizontalDivider()
+                        Text(
+                            S.pinnedInputsTitle,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                        )
+                        val pinned = vm.pinnedInputs()
+                        if (pinned.isEmpty()) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        S.pinnedInputsEmpty,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                },
+                                onClick = {},
+                                enabled = false,
+                            )
+                        }
+                        pinned.forEach { pin ->
+                            DropdownMenuItem(
+                                text = {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        Text(pin, Modifier.weight(1f), maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                        IconButton(onClick = { vm.removePinnedInput(pin) }) {
+                                            Icon(
+                                                Icons.Filled.Delete,
+                                                contentDescription = S.unpinInput,
+                                                modifier = Modifier.size(16.dp),
+                                            )
+                                        }
+                                    }
+                                },
+                                onClick = {
+                                    input = pin
+                                    cmdMenu = false
+                                },
+                            )
+                        }
+                        if (input.isNotBlank()) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "＋ ${S.pinCurrentInput}",
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                },
+                                onClick = {
+                                    vm.addPinnedInput(input)
+                                    cmdMenu = false
+                                },
+                            )
+                        }
+                        val lastSent = vm.recallHistory().firstOrNull()
+                        if (lastSent != null) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        "＋ ${S.pinLastSent}",
+                                        color = MaterialTheme.colorScheme.primary,
+                                    )
+                                },
+                                onClick = {
+                                    vm.addPinnedInput(lastSent)
+                                    cmdMenu = false
+                                },
+                            )
+                        }
                     }
                 }
                 Box(Modifier.weight(1f)) {
@@ -1796,7 +1915,22 @@ pendingClarification?.let { clarFlow ->
                     BasicTextField(
                         value = input,
                         onValueChange = { input = it },
-                        modifier = Modifier.fillMaxWidth(),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onPreviewKeyEvent { e ->
+                                if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                                when (e.key) {
+                                    Key.DirectionUp -> if (input.isEmpty() || histIndex >= 0) {
+                                        stepHistory(true)
+                                        true
+                                    } else false
+                                    Key.DirectionDown -> if (histIndex >= 0) {
+                                        stepHistory(false)
+                                        true
+                                    } else false
+                                    else -> false
+                                }
+                            },
                         textStyle = MaterialTheme.typography.bodyLarge.copy(
                             color = MaterialTheme.colorScheme.onSurface,
                         ),
@@ -3014,6 +3148,10 @@ private fun RawChatBubble(
     when (item) {
         is ChatItem.System -> {
             val sysText = when {
+                item.text.startsWith("📝 已生成工单草稿") ->
+                    Regex("目标「([\\s\\S]*?)」").find(item.text)?.groupValues?.getOrNull(1)
+                        ?.trim()?.takeIf { it.isNotEmpty() }
+                        ?.let { S.missionDraftGuideFmt.format(it) } ?: item.text
                 item.text == "[room.budget:call-limit]" -> S.budgetNoticeCallLimit
                 item.text == "[room.budget:deadline]" -> S.budgetNoticeDeadline
                 item.text == "[room.slash:needs-mention]" -> S.slashNoticeNeedsMention
@@ -3655,7 +3793,8 @@ private fun FlowCardBlock(
     val showRetry = isLive && flow.phase == "awaiting-retry"
     val canCancel = isLive &&
         flow.phase !in setOf("done", "summarizing", "reviewing", "cancelled")
-    val waitingOnUser = flow.tasks.any { it.waitingFor == "user" }
+    val waitView = flowWaitingView(flow, S)
+    val waitingOnUser = waitView?.waitingUser ?: false
     val bgColor = when {
         flash -> MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)
         isCurrentMatch -> MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.4f)
@@ -3694,16 +3833,20 @@ private fun FlowCardBlock(
                         )
                     }
                 }
-                if (waitingOnUser) {
+                if (waitView != null) {
                     Spacer(Modifier.width(6.dp))
                     Surface(
-                        color = MaterialTheme.colorScheme.errorContainer,
+                        color = if (waitingOnUser) MaterialTheme.colorScheme.errorContainer
+                        else MaterialTheme.colorScheme.secondaryContainer,
                         shape = RoundedCornerShape(4.dp),
                     ) {
                         Text(
-                            S.helpWanted,
+                            waitView.title,
                             style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onErrorContainer,
+                            color = if (waitingOnUser) MaterialTheme.colorScheme.onErrorContainer
+                            else MaterialTheme.colorScheme.onSecondaryContainer,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                         )
                     }
@@ -3837,6 +3980,7 @@ private fun FlowCardBlock(
                 }
             }
             if (!collapsed) {
+                FlowWaitingNotice(flow, S)
                 flow.goal?.takeIf { it.isNotBlank() }?.let { goal ->
                     Spacer(Modifier.height(4.dp))
                     Text(
@@ -3867,6 +4011,7 @@ private fun FlowCardBlock(
                     }
                     Spacer(Modifier.height(4.dp))
                 }
+                AcceptanceMatrixBlock(flow, S)
                 if (flow.phase == "done") {
                     HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp), color = MaterialTheme.colorScheme.outlineVariant)
                     Column(Modifier.fillMaxWidth()) {
@@ -5088,7 +5233,8 @@ private fun FlowProgressStrip(
     val scope = rememberCoroutineScope()
     var tasksExpanded by remember { mutableStateOf(false) }
     val progress = flow.progress
-    val waitingOnUser = flow.tasks.any { it.waitingFor == "user" }
+    val waitView = flowWaitingView(flow, S)
+    val waitingOnUser = waitView?.waitingUser ?: false
     val runningTask = flow.tasks.firstOrNull { it.status == "running" }
     val cardFlowId = flow.flowId.ifEmpty { "__live" }
     val phaseLabel = when (flow.phase) {
@@ -5169,16 +5315,20 @@ private fun FlowProgressStrip(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (waitingOnUser) {
+                    if (waitView != null) {
                         Spacer(Modifier.width(6.dp))
                         Surface(
-                            color = MaterialTheme.colorScheme.errorContainer,
+                            color = if (waitingOnUser) MaterialTheme.colorScheme.errorContainer
+                            else MaterialTheme.colorScheme.secondaryContainer,
                             shape = RoundedCornerShape(4.dp),
                         ) {
                             Text(
-                                S.helpWanted,
+                                waitView.title,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onErrorContainer,
+                                color = if (waitingOnUser) MaterialTheme.colorScheme.onErrorContainer
+                                else MaterialTheme.colorScheme.onSecondaryContainer,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                                 modifier = Modifier.padding(horizontal = 4.dp, vertical = 1.dp),
                             )
                         }

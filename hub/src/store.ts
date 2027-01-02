@@ -235,6 +235,9 @@ export class Store {
       );
       CREATE INDEX IF NOT EXISTS idx_history_scope
         ON history(scope, scope_id, at);
+      -- id 键索引：(scope,scope_id,id) 让 id 游标增量读、lastUserEntryId/hasHistory 免扫描排序
+      CREATE INDEX IF NOT EXISTS idx_history_scope_id
+        ON history(scope, scope_id, id);
       CREATE TABLE IF NOT EXISTS connections (
         id TEXT PRIMARY KEY,
         name TEXT NOT NULL,
@@ -337,40 +340,54 @@ export class Store {
   private prune(): void {
     try {
       this.db.transaction(() => {
-        const h = this.prep(
-            `DELETE FROM history WHERE id IN (
-              SELECT id FROM (
-                SELECT id, ROW_NUMBER() OVER (PARTITION BY scope, scope_id ORDER BY at DESC, id DESC) AS rn
-                FROM history
-                WHERE COALESCE(draft, 0) <> 1
-                  AND NOT CASE
-                    WHEN kind = 'flow' AND json_valid(text) THEN
-                      CASE WHEN json_type(text) = 'object'
-                        THEN COALESCE(json_extract(text, '$.phase'), '') NOT IN ('done', 'cancelled')
-                        ELSE 0 END
-                    WHEN kind = 'decision' AND json_valid(text) THEN
-                      CASE WHEN json_type(text) = 'object'
-                        THEN COALESCE(json_extract(text, '$.status'), '') = 'pending'
-                        ELSE 0 END
-                    WHEN kind = 'process' AND json_valid(text) THEN
-                      CASE WHEN json_type(text) = 'object'
-                        THEN COALESCE(json_extract(text, '$.status'), '') = 'running'
-                        ELSE 0 END
-                    ELSE 0
-                  END
-              ) WHERE rn > ?)`,
-          )
-          .run(HISTORY_PRUNE_KEEP);
-        const e = this.prep(
-            `DELETE FROM room_events WHERE id IN (
-              SELECT id FROM (
-                SELECT id, ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY id DESC) AS rn
-                FROM room_events
-              ) WHERE rn > ?)`,
-          )
-          .run(ROOM_EVENTS_PRUNE_KEEP);
-        if (h.changes > 0 || e.changes > 0) {
-          console.log(`[store] pruned ${h.changes} history, ${e.changes} room_events rows`);
+        // 快路径：无分组超限时跳过窗口函数全表排序（索引分组计数；非超限零删除）
+        const hOver = this.prep(
+          "SELECT 1 AS x FROM history GROUP BY scope, scope_id HAVING COUNT(*) > ? LIMIT 1",
+        ).get(HISTORY_PRUNE_KEEP);
+        const eOver = this.prep(
+          "SELECT 1 AS x FROM room_events GROUP BY room_id HAVING COUNT(*) > ? LIMIT 1",
+        ).get(ROOM_EVENTS_PRUNE_KEEP);
+        if (!hOver && !eOver) return;
+        let hChanges = 0;
+        let eChanges = 0;
+        if (hOver) {
+          hChanges = this.prep(
+              `DELETE FROM history WHERE id IN (
+                SELECT id FROM (
+                  SELECT id, ROW_NUMBER() OVER (PARTITION BY scope, scope_id ORDER BY at DESC, id DESC) AS rn
+                  FROM history
+                  WHERE COALESCE(draft, 0) <> 1
+                    AND NOT CASE
+                      WHEN kind = 'flow' AND json_valid(text) THEN
+                        CASE WHEN json_type(text) = 'object'
+                          THEN COALESCE(json_extract(text, '$.phase'), '') NOT IN ('done', 'cancelled')
+                          ELSE 0 END
+                      WHEN kind = 'decision' AND json_valid(text) THEN
+                        CASE WHEN json_type(text) = 'object'
+                          THEN COALESCE(json_extract(text, '$.status'), '') = 'pending'
+                          ELSE 0 END
+                      WHEN kind = 'process' AND json_valid(text) THEN
+                        CASE WHEN json_type(text) = 'object'
+                          THEN COALESCE(json_extract(text, '$.status'), '') = 'running'
+                          ELSE 0 END
+                      ELSE 0
+                    END
+                ) WHERE rn > ?)`,
+            )
+            .run(HISTORY_PRUNE_KEEP).changes;
+        }
+        if (eOver) {
+          eChanges = this.prep(
+              `DELETE FROM room_events WHERE id IN (
+                SELECT id FROM (
+                  SELECT id, ROW_NUMBER() OVER (PARTITION BY room_id ORDER BY id DESC) AS rn
+                  FROM room_events
+                ) WHERE rn > ?)`,
+            )
+            .run(ROOM_EVENTS_PRUNE_KEEP).changes;
+        }
+        if (hChanges > 0 || eChanges > 0) {
+          console.log(`[store] pruned ${hChanges} history, ${eChanges} room_events rows`);
         }
       })();
     } catch (err) {
@@ -1224,6 +1241,13 @@ export class Store {
            SELECT key FROM client_msgs ORDER BY at DESC, rowid DESC LIMIT ?)`,
       )
       .run(cap);
+  }
+
+  hasHistory(scope: "session" | "room", id: string): boolean {
+    return (
+      this.prep("SELECT 1 FROM history WHERE scope = ? AND scope_id = ? LIMIT 1").get(scope, id) !==
+      undefined
+    );
   }
 
   /** scope 内最后一条已提交（非草稿）历史条目；不存在返回 undefined */

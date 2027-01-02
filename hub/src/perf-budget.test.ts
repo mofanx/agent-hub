@@ -52,6 +52,35 @@ describe("perf budget baseline", () => {
     }
   });
 
+  it("会话热路径索引：id 键索引存在，hasHistory/lastUserEntryId 走索引不扫全量", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-idx-"));
+    const store = new Store(dir);
+    try {
+      const db = (store as unknown as { db: { prepare: (s: string) => { all: () => { name: string }[] } } }).db;
+      const idx = db.prepare("SELECT name FROM sqlite_master WHERE type='index' AND tbl_name='history'").all();
+      assert.ok(idx.some((r) => r.name === "idx_history_scope_id"), "idx_history_scope_id missing");
+      assert.equal(store.hasHistory("session", "s1"), false);
+      for (let i = 0; i < 50; i++) {
+        store.append("session", "s1", { at: 1000 + i, kind: i % 2 ? "assistant" : "user", author: "a", text: `t${i}` });
+      }
+      assert.equal(store.hasHistory("session", "s1"), true);
+      assert.equal(store.hasHistory("room", "s1"), false);
+      // 末尾连续 assistant 时仍能定位到最近一条 user（索引倒序，不依赖尾部扫描）
+      store.append("session", "s1", { at: 2000, kind: "assistant", author: "a", text: "tail" });
+      const lastUser = store.lastUserEntryId("session", "s1");
+      assert.ok(lastUser > 0);
+      assert.equal(store.entry(lastUser)?.kind, "user");
+      const plan = (store as unknown as { db: { prepare: (s: string) => { all: () => { detail: string }[] } } })
+        .db.prepare("EXPLAIN QUERY PLAN SELECT id FROM history WHERE scope='session' AND scope_id='s1' AND kind='user' ORDER BY id DESC LIMIT 1")
+        .all().map((r) => r.detail).join(" | ");
+      assert.ok(plan.includes("idx_history_scope_id"), `unexpected plan: ${plan}`);
+      assert.ok(!plan.includes("TEMP B-TREE"), `unexpected sort: ${plan}`);
+    } finally {
+      store.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("eventSeq 水位：import 不重复回放、旧快照只补增量", () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pb-wm-"));
     const store = new Store(dir);

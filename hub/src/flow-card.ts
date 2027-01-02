@@ -34,6 +34,70 @@ const strList = (v: unknown, max = GENERIC_MAX): string[] | undefined =>
     ? v.map((s) => String(s).slice(0, max)).filter(Boolean)
     : undefined;
 
+/** 结构化等待原因白名单（对应 conductor getFlow 的 waiting 对象） */
+const cardWaiting = (v: unknown): Record<string, unknown> | undefined => {
+  if (typeof v !== "object" || v === null) return undefined;
+  const w = v as Record<string, unknown>;
+  if (typeof w.kind !== "string" || !w.kind) return undefined;
+  const num = (k: string) => (typeof w[k] === "number" && Number.isFinite(w[k]) ? (w[k] as number) : undefined);
+  return {
+    kind: w.kind.slice(0, 48),
+    ...(clip(w.phase, 32) ? { phase: clip(w.phase, 32) } : {}),
+    ...(num("since") !== undefined ? { since: num("since") } : {}),
+    waitingFor: String(w.waitingFor ?? "").slice(0, 64),
+    ...(clip(w.member, 64) ? { member: clip(w.member, 64) } : {}),
+    ...(clip(w.targetMember, 64) ? { targetMember: clip(w.targetMember, 64) } : {}),
+    ...(clip(w.taskId, 64) ? { taskId: clip(w.taskId, 64) } : {}),
+    ...(clip(w.question) ? { question: clip(w.question) } : {}),
+    nextActions: strList(w.nextActions, 24) ?? [],
+  };
+};
+
+/** 验收矩阵白名单（对照项 + 证据摘要截断，剔大字段） */
+const cardAcceptanceMatrix = (v: unknown): Record<string, unknown> | undefined => {
+  if (typeof v !== "object" || v === null) return undefined;
+  const m = v as Record<string, unknown>;
+  if (!Array.isArray(m.items)) return undefined;
+  const items = m.items
+    .map((it): Record<string, unknown> | undefined => {
+      if (typeof it !== "object" || it === null) return undefined;
+      const o = it as Record<string, unknown>;
+      if (typeof o.criterion !== "string") return undefined;
+      const evidence = Array.isArray(o.evidence)
+        ? o.evidence
+            .map((e): Record<string, unknown> | undefined => {
+              if (typeof e !== "object" || e === null) return undefined;
+              const ev = e as Record<string, unknown>;
+              return {
+                taskId: String(ev.taskId ?? "").slice(0, 64),
+                kind: String(ev.kind ?? "").slice(0, 32),
+                summary: String(ev.summary ?? "").slice(0, 160),
+                ...(typeof ev.by === "string" && ev.by ? { by: ev.by.slice(0, 64) } : {}),
+                ...(typeof ev.exitCode === "number" ? { exitCode: ev.exitCode } : {}),
+                ...(typeof ev.verdict === "string" && ev.verdict ? { verdict: ev.verdict.slice(0, 32) } : {}),
+              };
+            })
+            .filter((e): e is Record<string, unknown> => e !== undefined)
+            .slice(0, 5)
+        : [];
+      return {
+        index: typeof o.index === "number" ? o.index : 0,
+        criterion: o.criterion.slice(0, 200),
+        status: String(o.status ?? "unverified").slice(0, 16),
+        evidence,
+      };
+    })
+    .filter((it): it is Record<string, unknown> => it !== undefined)
+    .slice(0, 12);
+  return {
+    total: typeof m.total === "number" ? m.total : items.length,
+    satisfied: typeof m.satisfied === "number" ? m.satisfied : 0,
+    unverified: typeof m.unverified === "number" ? m.unverified : 0,
+    blocked: typeof m.blocked === "number" ? m.blocked : 0,
+    items,
+  };
+};
+
 /**
  * 编排卡快照：从 getFlow 视图提取白名单字段并截断，剔除
  * baseline/diff/reproSteps/verifyStdout/verifyStderr/backendRuns 等大体积字段。
@@ -71,6 +135,7 @@ export function toCardSnapshot(
           ...(typeof o.retries === "number" && o.retries > 0
             ? { retries: o.retries }
             : {}),
+          ...(o.reassigned === true ? { reassigned: true } : {}),
           ...(clip(o.verificationStatus, 32)
             ? { verificationStatus: clip(o.verificationStatus, 32) }
             : {}),
@@ -139,6 +204,10 @@ export function toCardSnapshot(
     ...(clip(flow.failureMessage) ? { failureMessage: clip(flow.failureMessage) } : {}),
     startedAt: Number(flow.startedAt ?? 0),
     ...(clip(flow.waitingFor, 32) ? { waitingFor: clip(flow.waitingFor, 32) } : {}),
+    ...(cardWaiting(flow.waiting) ? { waiting: cardWaiting(flow.waiting) } : {}),
+    ...(cardAcceptanceMatrix(flow.acceptanceMatrix)
+      ? { acceptanceMatrix: cardAcceptanceMatrix(flow.acceptanceMatrix) }
+      : {}),
     ...(typeof flow.rounds === "number" ? { rounds: flow.rounds } : {}),
     ...(typeof flow.maxRounds === "number" ? { maxRounds: flow.maxRounds } : {}),
     ...((phase === "done" || phase === "awaiting-retry") && finishedAt > 0

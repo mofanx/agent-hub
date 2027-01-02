@@ -206,6 +206,14 @@ export function workerTaskPrompt(args: {
     '{"text":"你的总结","artifacts":[{"type":"file","path":"/path/to/file","summary":"改动摘要"},{"type":"command","summary":"运行的命令和结果"},{"type":"test","summary":"测试结果"}]}',
     '```',
     "",
+    "AI 间协作总线（成员之间可直接协作，不必事事经过用户或主持人）：",
+    "- 需要同伴澄清/复核/移交时，在输出末尾附协作块并结束本轮；Hub 会转给目标成员，并在需要时把答复转回给你继续：",
+    '  ```json',
+    '  {"collab":{"type":"clarify|review|handoff","to":"成员名或id","question":"具体问题或请求","context":"可选上下文"}}',
+    '  ```',
+    "- clarify=请同伴澄清或补充信息；review=请同伴独立复核；handoff=把任务移交更合适的成员（附已完成进展，不要附带未完成的外发动作）；",
+    "- 预算：同一对象不重复求助、协作有轮次与防环上限，超限会被 Hub 拦回让你自行决策；无合适成员时直接按现有信息继续。",
+    "",
     "若子任务涉及代码修改，强烈建议在 JSON 中附加可验证字段：baseline（修改前代码/状态）、diff（实际修改）、reproSteps（复现步骤）、verifyCommand（验证命令）。这些会直接进入验收证据，供其他成员或用户复查。",
     "请优先使用当前后端已有的工具、子代理与验证能力，报告实际执行的命令、退出码与关键输出；Hub 不会默认重复运行验证命令。只有管理员显式启用群聊隔离复跑时，才可能额外执行已批准的预设检查。",
     "如果没有 artifact，可以只输出文本，不必输出 JSON。",
@@ -256,6 +264,90 @@ export function helpResumePrompt(args: {
 /** 独立复核（质疑性验证）任务的任务描述 */
 export function peerReviewTaskDescription(doneIds: string[]): string {
   return `独立复核（质疑性验证）：请逐项审查已完成任务 ${doneIds.join("、")} 的交付内容与自报验证证据，主动挑战其假设、寻找遗漏的边界与负面用例；对每个被复核任务在报告 JSON 中输出结构化 verify 条目，evidence 必须基于该任务提交的 baseline/diff/verifyCommand 实际复核，仅当你确实运行过命令且有工具输出反馈时才填写 command/exitCode/stdout，不得编造执行记录或正向结论。`;
+}
+
+/** 成员间协作总线：澄清/复核请求 prompt（转给目标成员） */
+export function collabRequestPrompt(args: {
+  roomName: string;
+  fromName: string;
+  toName: string;
+  kind: "clarify" | "review" | "handoff";
+  question: string;
+  context?: string | undefined;
+  task?: string | undefined;
+}): string {
+  const label =
+    args.kind === "review"
+      ? "请你独立复核（质疑性验证）"
+      : args.kind === "handoff"
+        ? "请接手继续处理（移交）"
+        : "请你澄清/补充关键信息";
+  return [
+    `群聊「${sanitizeInline(args.roomName)}」成员 @${sanitizeInline(args.fromName)} ${label}：`,
+    ...(args.task ? [`相关任务：${sanitizeBlock(args.task)}`] : []),
+    "",
+    sanitizeBlock(args.question),
+    ...(args.context ? ["", `相关上下文：${sanitizeBlock(args.context)}`] : []),
+    "",
+    args.kind === "review"
+      ? "请直接给出结论与依据（通过/不通过 + 原因 + 证据），这属于独立复核而非重新执行任务。"
+      : args.kind === "handoff"
+        ? "请基于已有进展继续完成该任务并直接交付结果，不要重复已完成的外发动作。"
+        : "请直接给出结论与依据，这不是派工，无需执行完整任务。",
+  ].join("\n");
+}
+
+/** 协作答复转回原请求者 prompt */
+export function collabResumePrompt(args: {
+  kind: "clarify" | "review" | "handoff";
+  fromLabel: string;
+  question: string;
+  answer?: string | undefined;
+  task?: string | undefined;
+  remaining: number;
+}): string {
+  const kindLabel = args.kind === "review" ? "复核" : args.kind === "clarify" ? "澄清" : "移交";
+  return [
+    `你此前就任务「${sanitizeBlock(args.task ?? "")}」向 ${sanitizeInline(args.fromLabel)} 发起的${kindLabel}请求已有回复。`,
+    `你的请求：${sanitizeBlock(args.question)}`,
+    `${sanitizeInline(args.fromLabel)} 的回复：${sanitizeBlock(args.answer ?? "（未获得回复）")}`,
+    "",
+    "请据此继续完成任务；",
+    args.remaining > 0
+      ? `若仍有关键阻塞可再次发起协作（剩余 ${args.remaining} 次）；否则直接交付结果。`
+      : "协作预算已用完，请基于现有信息自行决策并交付结果，不要再发起协作请求。",
+  ].join("\n");
+}
+
+/** 复核结论回注给原执行者：修复任务描述 */
+export function peerFixTaskDescription(args: { reviewTaskId: string; findings: string[] }): string {
+  return [
+    `[复核修正] 独立复核任务 ${args.reviewTaskId} 未通过，请根据以下复核结论修正你此前的交付：`,
+    ...args.findings.slice(0, 6).map((f) => `- ${sanitizeBlock(f).slice(0, 300)}`),
+    "请先核对工作区现状只改必要部分，并给出修正后的验证证据。",
+  ].join("\n");
+}
+
+/** 自动遗留收敛任务描述：同房间里直接消化可解决的遗留/待跟进项，不向用户确认 */
+export function leftoverFollowUpDescription(items: readonly string[]): string {
+  return [
+    "[遗留自动收敛] 本轮验收已确认主目标达成，但交付/复核报告里还有以下可自行解决的遗留/待跟进事项：",
+    ...items.slice(0, 4).map((it) => `- ${sanitizeBlock(it).slice(0, 260)}`),
+    "请直接在同一工作区处理这些遗留项（只做必要改动，不重做已完成交付），并在回复中逐项说明处理结果与验证证据。",
+    "若其中某项确实需要用户拍板（需求取舍/资源/权限/是否发版等），不要擅自决定或向用户提问，直接写明原因交由用户决定即可；其余项无需任何确认，直接处理完成。",
+  ].join("\n");
+}
+
+/** 自动重规划时的约束说明（AI 内部先澄清/再分工，用户是最后一档） */
+export function internalReplanGuidance(kinds: readonly string[]): string {
+  const lines = ["子任务自动失败后的重规划约束：", "- 优先在 AI 内部自行澄清与重分工：按最合理假设推进并把假设写进任务，不要向用户提问（除非确实完全无法执行）；", "- 已完成节点不得重复执行或覆盖；"];
+  if (kinds.includes("ambiguous")) {
+    lines.push("- 失败原因涉及需求不明确：先在计划 goal/tasks 中写明你采用的澄清结论与假设，再派发可执行任务；");
+  }
+  if (kinds.includes("capability")) {
+    lines.push("- 失败原因涉及能力/会话不匹配：把任务重新分配给具备能力的成员，或拆成更小、可验证的步骤；");
+  }
+  return lines.join("\n");
 }
 
 /** 隔离检查结果的一行描述（注入验收/汇总 prompt） */
@@ -349,6 +441,8 @@ export function conductorSummarizePrompt(args: {
   unverifiedDone: string[];
   failedNames?: string | undefined;
   openTopics?: OpenTopicInput[] | undefined;
+  /** 遗留项处置说明行（已自动消化哪些遗留 / 仍需用户决定哪些） */
+  leftoverLines?: string[] | undefined;
 }): string {
   const promptLines: string[] = [
     `你是群聊「${sanitizeInline(args.roomName)}」的指挥家。`,
@@ -377,6 +471,14 @@ export function conductorSummarizePrompt(args: {
       : []),
     ...openTopicsSection(args.openTopics),
     "",
+    ...(args.leftoverLines && args.leftoverLines.length > 0
+      ? [
+          "遗留项处置情况（Hub 已在本房间内自动处理，汇总时直接说明，不要再要求用户确认是否处理）：",
+          ...args.leftoverLines.map((l) => `- ${sanitizeBlock(l)}`),
+          "汇总中必须单独说明「已自动消化的遗留项」与「仍需用户拍板的事项」（没有则写「无」），已自动消化的项不得再当作待用户确认事项列出。",
+          "",
+        ]
+      : []),
   ];
   if (args.hasFailures) {
     promptLines.push(
@@ -420,6 +522,8 @@ export function autoDecisionPrompt(args: {
   noteText?: string | undefined;
   sessionNoteText?: string | undefined;
   openTopics?: OpenTopicInput[] | undefined;
+  /** 系统按复杂度/可拆分性给出的落地方式预判（只作参考，最终由主持人决定） */
+  landingHint?: string | undefined;
 }): string {
   return [
     `你是群聊「${sanitizeInline(args.roomName)}」的主持人。请根据用户消息和成员信息，选择本轮最合适的协作模式。`,
@@ -442,6 +546,17 @@ export function autoDecisionPrompt(args: {
     "- 不可拆 → 量大也 self/mention：共享文件/共享类型定义/统一词汇表是收敛点，并行只会产生合并冲突；",
     "- 不确定 → 保守取 self/mention，并在 reason 中说明理由。",
     "- **明确讨论意图强制扇出（硬性）**：用户消息含『讨论/群友/大家/全员/一起』等明确多人讨论诉求时，禁止 self——至少 mention/parallel，哪怕问题看似简单。",
+    "",
+    "落地方式自动选择（不要要求用户先指定模式，你在本轮直接选出最合适的落地方式并说明理由）：",
+    "- 简单需求（问答/解释/单点小改/单一文件）→ self 或 mention：单人独立完成，不引入额外成员成本；",
+    "- 复杂或可拆分需求（多模块/多交付物/实现+验证+文档等）→ 自动选多人协作形式：",
+    "  · 可拆成多个子任务且有分工/依赖 → conductor 拆解派工；",
+    "  · 需要多个独立视角/方案对比/调研 → parallel；",
+    "  · 有明确先后依赖（实现 → 复核 → 测试）→ pipeline；",
+    "  · 存在方案取舍争议 → debate；",
+    "- 成员只有主持人 + 1 人时一律 self（协作无增量，直接完成）；",
+    "- reason 必须写出为什么选『单人』或『协作』以及为什么选这种协作形式（会展示给用户）。",
+    ...(args.landingHint ? ["", args.landingHint] : []),
     "",
     "⚠️ 输出要求（极其重要，违反将导致系统故障）：",
     "1. 只能输出一个 JSON 代码块，不能有任何其他文字",

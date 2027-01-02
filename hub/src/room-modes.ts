@@ -1,11 +1,13 @@
 import { randomUUID } from "node:crypto";
 import * as path from "node:path";
 import { isEventAction, RoomBudgetExceededError, roomExecutionLimits, type Room, type RoomManager, type RoomMode } from "./room.js";
-import { ConductorOrchestrator, extractTaskResult, flowOwnerOf, newFlowId, parseTasks, resolveMemberByString, taskGraphIssue, type IsolatedCheckResult } from "./conductor.js";
+import { ConductorOrchestrator, extractHelpRequest, extractTaskResult, flowOwnerOf, newFlowId, parseTasks, resolveMemberByString, taskGraphIssue, type IsolatedCheckResult } from "./conductor.js";
 import {
   SELF_MODE_NOTE,
   autoDecisionPrompt,
   autoHistorySection,
+  collabRequestPrompt,
+  collabResumePrompt,
   debateJudgePrompt,
   debateTurnTask,
   parallelSummarizerPrompt,
@@ -15,7 +17,7 @@ import {
 import { logError, logWarn } from "./logger.js";
 import { parseSlash, HUB_SLASH_COMMANDS } from "./slash.js";
 import { isSessionBusyError, type PromptOpts } from "./agent.js";
-import type { DecideInput, DecideVerdict, ModeDecider } from "./decide.js";
+import { landingHint, type DecideInput, type DecideVerdict, type ModeDecider } from "./decide.js";
 import type { Store } from "./store.js";
 import { clientMessageFlowState } from "./client-messages.js";
 
@@ -195,6 +197,23 @@ type AutoDecision = {
   via?: "llm" | "fallback" | undefined;
 };
 
+/** 房间级 AI↔AI 协作总线：澄清/复核请求的挂起交换（handoff 一次性转发不挂起） */
+type RoomCollabExchange = {
+  id: string;
+  roomId: string;
+  from: string;
+  to: string;
+  kind: "clarify" | "review";
+  question: string;
+  context?: string | undefined;
+  at: number;
+};
+const ROOM_COLLAB_WINDOW_MS = 10 * 60 * 1000;
+const ROOM_COLLAB_MAX_PER_WINDOW = 4;
+const ROOM_COLLAB_PAIR_TTL_MS = 5 * 60 * 1000;
+/** 房间级协作挂起交换 TTL：目标成员长期不回自动过期，避免 roomCollabs 残留内存 */
+const ROOM_COLLAB_TTL_MS = 30 * 60 * 1000;
+
 type ParallelFlow = {
   /** 编排实例 id：消息时间线卡片的配对键 */
   id: string;
@@ -333,6 +352,10 @@ export class RoomModeManager {
   private relevanceFilter?: (room: Room, text: string, note?: string) => Promise<boolean>;
   private conductor: ConductorOrchestrator;
   private autoDecisions = new Map<string, AutoDecisionContext>();
+  /** 房间级协作总线：按 `${roomId}:${目标 sessionId}` 挂起待回复的澄清/复核交换 */
+  private roomCollabs = new Map<string, RoomCollabExchange>();
+  private roomCollabBudget = new Map<string, { at: number; count: number }>();
+  private roomCollabPairs = new Map<string, Map<string, number>>();
   private parallelFlows = new Map<string, ParallelFlow>();
   private pipelineFlows = new Map<string, PipelineFlow>();
   private debateFlows = new Map<string, DebateFlow>();
@@ -1851,6 +1874,12 @@ export class RoomModeManager {
       return true;
     }
 
+    // AI 间协作总线（房间级，非 flow 成员也能主动澄清/复核/移交）：带轮次预算与防环
+    if (turnRoomId !== undefined && this.collabTurn(sessionId, turnRoomId, output)) {
+      this.emitFlowUpdate(turnRoomId);
+      return true;
+    }
+
     // mention / 普通点名 / 汇总者等：统一提取 artifact 写入房间 registry
     const endedRoomId = turnRoomId;
     this.captureArtifacts(sessionId, output, undefined, endedRoomId, ticket);
@@ -1880,6 +1909,143 @@ export class RoomModeManager {
       this.clearSubMode(endedRoomId);
     }
     return false;
+  }
+
+  /** 惰性清理过期协作状态：挂起交换超 TTL、过期防环对、过期预算窗口 */
+  private purgeStaleCollabState(now = Date.now()): void {
+    for (const [k, ex] of this.roomCollabs) {
+      if (now - ex.at >= ROOM_COLLAB_TTL_MS) this.roomCollabs.delete(k);
+    }
+    for (const [roomId, pairs] of this.roomCollabPairs) {
+      for (const [k, t] of pairs) if (now - t >= ROOM_COLLAB_PAIR_TTL_MS) pairs.delete(k);
+      if (pairs.size === 0) this.roomCollabPairs.delete(roomId);
+    }
+    for (const [roomId, b] of this.roomCollabBudget) {
+      if (now - b.at >= ROOM_COLLAB_WINDOW_MS) this.roomCollabBudget.delete(roomId);
+    }
+  }
+
+  /** 房间级协作总线预算校验：10 分钟窗口上限 + 同对/反向对 5 分钟内防环；返回拒绝原因 */
+  private roomCollabDeny(roomId: string, from: string, to: string): string | undefined {
+    const now = Date.now();
+    const b = this.roomCollabBudget.get(roomId);
+    if (b && now - b.at < ROOM_COLLAB_WINDOW_MS && b.count >= ROOM_COLLAB_MAX_PER_WINDOW) {
+      return `协作预算已用完（10 分钟内最多 ${ROOM_COLLAB_MAX_PER_WINDOW} 次）`;
+    }
+    const pairs = this.roomCollabPairs.get(roomId);
+    const recent = (t: number | undefined) => t !== undefined && now - t < ROOM_COLLAB_PAIR_TTL_MS;
+    if (pairs && (recent(pairs.get(`${from}->${to}`)) || recent(pairs.get(`${to}->${from}`)))) {
+      return `与 @${this.nameFor(roomId, to)} 刚协作过（防环）`;
+    }
+    return undefined;
+  }
+
+  private roomCollabRecord(roomId: string, from: string, to: string): void {
+    const now = Date.now();
+    const b = this.roomCollabBudget.get(roomId);
+    if (!b || now - b.at >= ROOM_COLLAB_WINDOW_MS) this.roomCollabBudget.set(roomId, { at: now, count: 1 });
+    else b.count += 1;
+    let pairs = this.roomCollabPairs.get(roomId);
+    if (!pairs) {
+      pairs = new Map<string, number>();
+      this.roomCollabPairs.set(roomId, pairs);
+    }
+    pairs.set(`${from}->${to}`, now);
+    for (const [k, t] of pairs) if (now - t >= ROOM_COLLAB_PAIR_TTL_MS) pairs.delete(k);
+  }
+
+  /**
+   * 房间级协作总线：成员输出中的 {"collab":{...}}（或 {"help":{"to":"成员"...}}）直接转给目标成员；
+   * 目标成员的下一轮输出作为答复转回原请求者继续（clarify/review）；handoff 一次性转交不回传。
+   * 返回 true 表示该回合已被总线消费。
+   */
+  private collabTurn(sessionId: string, roomId: string, output: string): boolean {
+    const room = this.rooms.get(roomId);
+    if (!room) return false;
+    this.purgeStaleCollabState();
+    const key = `${roomId}:${sessionId}`;
+    const pending = this.roomCollabs.get(key);
+    if (pending) {
+      this.roomCollabs.delete(key);
+      const requester = room.members.find((m) => m.sessionId === pending.from);
+      if (!requester) return false;
+      const helperName = this.nameFor(roomId, sessionId);
+      const prompt = collabResumePrompt({
+        kind: pending.kind,
+        fromLabel: `@${helperName}`,
+        question: pending.question,
+        answer: output.trim(),
+        task: pending.question,
+        remaining: 0,
+      });
+      this.notice({
+        roomId,
+        message: `🤝 @${helperName} 已回复 @${this.nameFor(roomId, pending.from)} 的${pending.kind === "review" ? "独立复核" : "澄清"}请求`,
+      });
+      this.sendPrompt(roomId, pending.from, prompt).catch((err) => {
+        logError("room-modes collab resume", err);
+        this.notice({
+          roomId,
+          message: `协作答复转回 @${this.nameFor(roomId, pending.from)} 失败：${err instanceof Error ? err.message : String(err)}`,
+        });
+      });
+      return true;
+    }
+    const req = extractHelpRequest(output);
+    if (!req) return false;
+    const toRaw = req.to.trim();
+    if (toRaw === "" || /^(user|用户|我)$/i.test(toRaw)) return false;
+    const target = resolveMemberByString(room, toRaw);
+    if (!target || target.sessionId === sessionId) return false;
+    const kind = req.kind ?? "clarify";
+    const deny = this.roomCollabDeny(roomId, sessionId, target.sessionId);
+    if (deny) {
+      this.notice({
+        roomId,
+        message: `🛑 @${this.nameFor(roomId, sessionId)} 向 @${this.nameFor(roomId, target.sessionId)} 的协作请求被拦回：${deny}，请基于现有信息自行决策继续`,
+      });
+      return false;
+    }
+    this.roomCollabRecord(roomId, sessionId, target.sessionId);
+    const fromName = this.nameFor(roomId, sessionId);
+    const toName = this.nameFor(roomId, target.sessionId);
+    const prompt = collabRequestPrompt({
+      roomName: room.name,
+      fromName,
+      toName,
+      kind,
+      question: req.question,
+      context: req.context ?? output.trim().slice(-1500),
+    });
+    if (kind === "handoff") {
+      this.notice({ roomId, message: `↪️ @${fromName} 将任务移交给 @${toName}：${req.question.slice(0, 140)}` });
+      this.sendPrompt(roomId, target.sessionId, prompt).catch((err) => {
+        logError("room-modes collab handoff", err);
+        this.notice({ roomId, message: `移交给 @${toName} 失败：${err instanceof Error ? err.message : String(err)}` });
+      });
+      return true;
+    }
+    const targetKey = `${roomId}:${target.sessionId}`;
+    this.roomCollabs.set(targetKey, {
+      id: randomUUID().slice(0, 8),
+      roomId,
+      from: sessionId,
+      to: target.sessionId,
+      kind,
+      question: req.question,
+      context: req.context,
+      at: Date.now(),
+    });
+    this.notice({
+      roomId,
+      message: `🤝 @${fromName} 请 @${toName} ${kind === "review" ? "独立复核" : "澄清"}：${req.question.slice(0, 160)}`,
+    });
+    this.sendPrompt(roomId, target.sessionId, prompt).catch((err) => {
+      logError("room-modes collab request", err);
+      this.roomCollabs.delete(targetKey);
+      this.notice({ roomId, message: `向 @${toName} 转达协作请求失败：${err instanceof Error ? err.message : String(err)}` });
+    });
+    return true;
   }
 
   /** 手动 compact 防撞窗口释放：房侧正规队列补一次 drain（中心 Agent 层无法感知房间 guard 队列） */
@@ -1924,6 +2090,11 @@ export class RoomModeManager {
     this.parallelFlows.delete(roomId);
     this.pipelineFlows.delete(roomId);
     this.debateFlows.delete(roomId);
+    for (const [k, ex] of this.roomCollabs) {
+      if (ex.roomId === roomId) this.roomCollabs.delete(k);
+    }
+    this.roomCollabBudget.delete(roomId);
+    this.roomCollabPairs.delete(roomId);
     this.conductor.dropRoom(roomId);
     this.dropFollowUpsForRoom(roomId);
     this.broadcast("room.flowUpdate", { roomId, flow: null });
@@ -3018,7 +3189,7 @@ export class RoomModeManager {
     }
     autoCtx.decideInput = decideInput;
     this.autoDecisions.set(room.roomId, autoCtx);
-    const prompt = this.buildAutoPrompt(room, text, options);
+    const prompt = this.buildAutoPrompt(room, text, options, landingHint(decideInput));
     this.notice({ roomId: room.roomId, message: "🎛️ 自动模式：主持人正在决策…" });
     // 决策回合专属 ACK 预算：到点不杀，降级转 stall 预算续等（extend）——
     // "后端慢但活着"的决策不该在 20s 处决，真卡死由 stall 判死走 fail-open self 现行兜底
@@ -3052,6 +3223,7 @@ export class RoomModeManager {
     room: Room,
     text: string,
     options?: PromptOptions,
+    landing?: string,
   ): string {
     const members = room.members.map((m) => `${m.name} (id: ${m.sessionId})`).join("、");
     // topic 条目不进普通黑板摘要，单独走「未结话题」段
@@ -3087,6 +3259,7 @@ export class RoomModeManager {
       noteText,
       sessionNoteText,
       openTopics,
+      ...(landing ? { landingHint: landing } : {}),
     });
   }
 

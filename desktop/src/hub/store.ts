@@ -416,6 +416,8 @@ const scopePageCursors = new Map<string, { at: number; id: number }>();
 let historyLoadSeq = 0;
 let anchorHistoryLoadSeq = 0;
 let historyRecovery: { client: HubClient; epoch: number; promise: Promise<void> } | null = null;
+let refreshAllInflight: { client: HubClient; epoch: number; promise: Promise<void> } | null = null;
+let refreshAllQueued: { client: HubClient; epoch: number; promise: Promise<void> } | null = null;
 const scopeDrafts = new Map<string, Map<number, number>>();
 const scopeRevisions = new Map<string, number>();
 const scopeCatchUpNeeded = new Set<string>();
@@ -3644,6 +3646,22 @@ export const useHubStore = create<State & Actions>((set, get) => {
       const client = get().client;
       if (!client || !client.isConnected) return;
       const epoch = connectionEpoch;
+      // 突发合并：同连接已有刷新在途时不叠发整套列表 RPC——排队等它收尾后再跑一轮
+      // （保证不吞掉调用前刚完成的变更），并发调用方共享同一个排队 promise
+      const inflight = refreshAllInflight;
+      if (inflight && inflight.client === client && inflight.epoch === epoch) {
+        if (refreshAllQueued && refreshAllQueued.client === client && refreshAllQueued.epoch === epoch) {
+          return refreshAllQueued.promise;
+        }
+        const promise = inflight.promise.catch(() => {}).then(() => {
+          if (refreshAllQueued?.promise === promise) refreshAllQueued = null;
+          if (refreshAllInflight?.promise === inflight.promise) refreshAllInflight = null;
+          if (get().client !== client || connectionEpoch !== epoch || !client.isConnected) return;
+          return get().refreshAll();
+        });
+        refreshAllQueued = { client, epoch, promise };
+        return promise;
+      }
       const stale = () => get().client !== client || epoch !== connectionEpoch || !client.isConnected;
       const call = async (method: string, params: Record<string, unknown> = {}) => {
         if (stale()) throw new Error("recovery_stale");
@@ -3651,86 +3669,100 @@ export const useHubStore = create<State & Actions>((set, get) => {
         if (stale()) throw new Error("recovery_stale");
         return result;
       };
-
+      // 互不依赖的列表并发拉取：串行 9 波 RTT 收成 2 波（connection.list → skill.list）
+      const connectionsTask = (async () => {
+        try {
+          const cList = await call("connection.list");
+          const conns = ((cList.connections as unknown[] | undefined) ?? []).map((it) =>
+            parseConnection(it as Record<string, unknown>),
+          );
+          set({ connections: conns });
+        } catch {}
+      })();
+      const sessionsTask = (async () => {
+        try {
+          const busyRequest = ++busySeq;
+          const sList = await call("session.list");
+          const rawSessions = (sList.sessions as unknown[] | undefined) ?? [];
+          collectSessionQuotas(rawSessions as Array<Record<string, unknown>>);
+          const list = rawSessions.map((it) =>
+            parseSession(it as Record<string, unknown>),
+          );
+          const curS = get().currentSession;
+          set({
+            sessions: list,
+            ...(curS
+              ? { currentSession: list.find((s) => s.sessionId === curS.sessionId) ?? curS }
+              : {}),
+          });
+          get().syncBusyIdsFromList(list, busyRequest);
+        } catch {}
+      })();
+      const rolesTask = (async () => {
+        try {
+          const rList = await call("role.list");
+          const list = ((rList.roles as unknown[] | undefined) ?? []).map((it) =>
+            parseRole(it as Record<string, unknown>),
+          );
+          set({ roles: list });
+        } catch {}
+      })();
+      const agentsTask = (async () => {
+        try {
+          const info = await call("agent.info");
+          const reported = ((info.agents as unknown[] | undefined) ?? [])
+            .map((a) => String(a))
+            .filter(Boolean);
+          set({ agentTypes: [...new Set([...KNOWN_AGENT_TYPES, ...reported])] });
+        } catch {}
+      })();
+      const roomsTask = (async () => {
+        try {
+          const rmList = await call("room.list");
+          const list = ((rmList.rooms as unknown[] | undefined) ?? []).map((it) =>
+            parseRoom(it as Record<string, unknown>),
+          );
+          const cur = get().currentRoom;
+          set({
+            rooms: list,
+            ...(cur ? { currentRoom: list.find((r) => r.roomId === cur.roomId) ?? cur } : {}),
+          });
+        } catch {}
+      })();
+      const tasksTask = (async () => {
+        try {
+          const tList = await call("task.list");
+          const tasks = ((tList.tasks as unknown[] | undefined) ?? []) as ScheduledTask[];
+          set({ scheduledTasks: tasks });
+        } catch {}
+      })();
+      const skillsTask = connectionsTask.then(async () => {
+        try {
+          const conns = get().connections;
+          const connId = conns.length ? conns[0].id : undefined;
+          const sList = await call("skill.list", connId ? { connectionId: connId } : {});
+          const skills = ((sList.skills as unknown[] | undefined) ?? []).map((it) => {
+            const s = it as Record<string, unknown>;
+            return {
+              name: String(s.name ?? ""),
+              description: String(s.description ?? ""),
+              location: String(s.location ?? ""),
+              scope: (s.scope === "project" ? "project" : "user") as "project" | "user",
+            } as SkillInfo;
+          });
+          set({ skills });
+        } catch {}
+      });
+      const promise = Promise.all([
+        connectionsTask, sessionsTask, rolesTask, agentsTask, roomsTask, tasksTask, skillsTask,
+        get().refreshMissions(), get().refreshDecisions(),
+      ]).then(() => {});
+      refreshAllInflight = { client, epoch, promise };
       try {
-        const cList = await call("connection.list");
-        const conns = ((cList.connections as unknown[] | undefined) ?? []).map((it) =>
-          parseConnection(it as Record<string, unknown>),
-        );
-        set({ connections: conns });
-      } catch {}
-
-      try {
-        const busyRequest = ++busySeq;
-        const sList = await call("session.list");
-        const rawSessions = (sList.sessions as unknown[] | undefined) ?? [];
-        collectSessionQuotas(rawSessions as Array<Record<string, unknown>>);
-        const list = rawSessions.map((it) =>
-          parseSession(it as Record<string, unknown>),
-        );
-        const curS = get().currentSession;
-        set({
-          sessions: list,
-          ...(curS
-            ? { currentSession: list.find((s) => s.sessionId === curS.sessionId) ?? curS }
-            : {}),
-        });
-        get().syncBusyIdsFromList(list, busyRequest);
-      } catch {}
-
-      try {
-        const rList = await call("role.list");
-        const list = ((rList.roles as unknown[] | undefined) ?? []).map((it) =>
-          parseRole(it as Record<string, unknown>),
-        );
-        set({ roles: list });
-      } catch {}
-
-      try {
-        const info = await call("agent.info");
-        const reported = ((info.agents as unknown[] | undefined) ?? [])
-          .map((a) => String(a))
-          .filter(Boolean);
-        set({ agentTypes: [...new Set([...KNOWN_AGENT_TYPES, ...reported])] });
-      } catch {}
-
-      try {
-        const conns = get().connections;
-        const connId = conns.length ? conns[0].id : undefined;
-        const sList = await call("skill.list", connId ? { connectionId: connId } : {});
-        const skills = ((sList.skills as unknown[] | undefined) ?? []).map((it) => {
-          const s = it as Record<string, unknown>;
-          return {
-            name: String(s.name ?? ""),
-            description: String(s.description ?? ""),
-            location: String(s.location ?? ""),
-            scope: (s.scope === "project" ? "project" : "user") as "project" | "user",
-          } as SkillInfo;
-        });
-        set({ skills });
-      } catch {}
-
-      try {
-        const rmList = await call("room.list");
-        const list = ((rmList.rooms as unknown[] | undefined) ?? []).map((it) =>
-          parseRoom(it as Record<string, unknown>),
-        );
-        const cur = get().currentRoom;
-        set({
-          rooms: list,
-          ...(cur ? { currentRoom: list.find((r) => r.roomId === cur.roomId) ?? cur } : {}),
-        });
-      } catch {}
-
-      try {
-        const tList = await call("task.list");
-        const tasks = ((tList.tasks as unknown[] | undefined) ?? []) as ScheduledTask[];
-        set({ scheduledTasks: tasks });
-      } catch {}
-
-      if (stale()) return;
-      await get().refreshMissions();
-      if (!stale()) await get().refreshDecisions();
+        await promise;
+      } finally {
+        if (refreshAllInflight?.promise === promise) refreshAllInflight = null;
+      }
     },
 
     refreshBusy: () => {
